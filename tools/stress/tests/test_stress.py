@@ -20,10 +20,14 @@ sys.path.insert(0, str(HERE))
 import run  # noqa: E402
 
 
-def record(tmp, suite, label, score, n, status="ok", partial=False, load=2.0, budget=None):
+def record(tmp, suite, label, score, n, status="ok", partial=False, load=2.0, budget=None, low_fps=None, complexity=None):
     r = {"schema": 1, "suite": suite, "engine": "hiwave", "label": label, "status": status, "score": score,
          "partial": partial, "binary_sha1": label * 5, "suite_sha": "0" * 40, "wall_s": 60.0,
          "load_avg_before": [load, 2.0, 2.0], "sub_scores": {}, "live_turn_budget_ms": budget}
+    if low_fps is not None:
+        # reporter.js's MotionMark frames: the ramp's complexity steps, lowest first.
+        r["frames"] = {"Multiply": {"steps": [{"from": 1, "to": 5, "fps": low_fps}, {"from": 5, "to": 40, "fps": low_fps - 5}]}}
+        r["complexity"] = complexity
     (tmp / ("%s_%s_%d.json" % (suite, label, n))).write_text(json.dumps(r))
 
 
@@ -77,10 +81,36 @@ def test_a_run_started_under_load_keeps_its_record_but_not_its_score(tmp_path):
 
 
 def test_nothing_starts_at_or_above_the_load_limit(monkeypatch):
-    monkeypatch.setattr(run.os, "getloadavg", lambda: (6.5, 6.0, 6.0))
+    monkeypatch.setattr(run, "load_avg", lambda: (6.5, 6.0, 6.0))
     assert run.wait_for_load(run.START_LOAD, 0) is False
-    monkeypatch.setattr(run.os, "getloadavg", lambda: (2.9, 6.0, 6.0))
+    monkeypatch.setattr(run, "load_avg", lambda: (2.9, 6.0, 6.0))
     assert run.wait_for_load(run.SCORE_LOAD, 0) is True
+
+
+def test_the_load_is_read_on_every_platform():
+    # STRESS-WINDOWS: macOS / Linux read the load average; Windows has none and reads the
+    # processors' use times the CPU count. Either way three finite numbers.
+    load = run.load_avg()
+    assert len(load) == 3 and all(0 <= x < float("inf") for x in load), load
+
+
+def test_windows_netstat_lines_read_as_lsof_names():
+    # STRESS-WINDOWS: `netstat -ano` stands in for `lsof -i`: this process's TCP connections,
+    # listening sockets and other processes left out.
+    text = "\n".join([
+        "Active Connections",
+        "  Proto  Local Address          Foreign Address        State           PID",
+        "  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       123",
+        "  TCP    127.0.0.1:5000         127.0.0.1:6000         ESTABLISHED     123",
+        "  TCP    192.168.1.5:50000      203.0.113.7:443        ESTABLISHED     123",
+        "  TCP    192.168.1.5:50001      198.51.100.9:443       ESTABLISHED     999",
+        "  TCP    [::1]:7000             [::1]:7001             ESTABLISHED     123",
+        "  UDP    0.0.0.0:5353           *:*                                    123",
+    ])
+    names = run.parse_netstat(text, 123)
+    assert names.splitlines() == ["n127.0.0.1:5000->127.0.0.1:6000", "n192.168.1.5:50000->203.0.113.7:443",
+                                  "n[::1]:7000->[::1]:7001"], names
+    assert run.off_machine_peers(names) == {"203.0.113.7:443"}
 
 
 def test_the_server_adds_the_reporter_and_takes_the_result(tmp_path):
@@ -929,3 +959,73 @@ def test_the_chrome_reader_splits_main_thread_self_time_and_counts_other_threads
     assert s["main_other"] == 1.1  # BeginMainFrame's own time: 5.0 - 3.9
     assert (s["compositor"], s["gpu_main"]) == (0.8, 0.3), out  # whole tasks, children once
     assert out["frame_interval_ms"] == 16.0 and out["frames"] >= 4
+
+
+def test_an_unreadable_load_is_null_in_the_record():
+    # Prometheus's R1 nit on #1445: json.dumps writes inf as Infinity, which strict readers reject.
+    assert run.finite_load((float("inf"), 1.234, 2.0)) == [None, 1.23, 2.0]
+    assert json.loads(json.dumps(run.finite_load((float("inf"),) * 3))) == [None, None, None]
+
+
+def test_the_real_window_arm_is_refused_off_macos(monkeypatch):
+    # Prometheus's R1 nit on #1445: off macOS there is no ioreg; the run is refused, not a traceback.
+    monkeypatch.setattr(run.sys, "platform", "win32")
+    try:
+        run.hid_idle_seconds()
+    except SystemExit as e:
+        assert "needs macOS" in str(e)
+    else:
+        raise AssertionError("hid_idle_seconds did not refuse off macOS")
+
+
+def test_frame_spares_read_the_engines_last_running_total(tmp_path):
+    # SPARE-COST: the engine logs running totals per spare built; the record keeps the last.
+    log = tmp_path / "app.log"
+    log.write_text(
+        "2026-11-26T02:00:00.000Z  INFO rustkit_engine: frames spare built: total 1 in 134.2 ms\n"
+        "2026-11-26T02:00:01.000Z  INFO rustkit_engine: frames spare built: total 2 in 270.04 ms\n"
+        "2026-11-26T02:00:02.000Z  INFO rustkit_engine: something else\n")
+    assert run.log_spares(log) == {"built": 2, "ms": 270.0}
+    none = tmp_path / "quiet.log"
+    none.write_text("no spares here\n")
+    assert run.log_spares(none) == {"built": 0, "ms": 0.0}
+    assert run.log_spares(tmp_path / "missing.log") is None
+
+
+# FRAME-FLOOR-HEADLESS: MotionMark's ramp score is the knee of a frame-time-vs-complexity fit around the
+# 60 fps target. When the ramp's lowest-complexity samples (reporter.js's first complexity bin) are already
+# below the target, the fit has no at-target segment, and the score lands at either end (1 or ~220 on the
+# same binary). Such a run is not a score.
+def test_a_motionmark_ramp_below_target_fps_is_not_a_score(tmp_path):
+    for i, s in enumerate([1.0, 223.0, 210.0]):
+        record(tmp_path, "motionmark", "base", s, i, low_fps=45.7)
+    for i, s in enumerate([220.0, 221.0, 222.0]):
+        record(tmp_path, "motionmark", "cand", s, i, low_fps=45.0)
+    code, rows = compare(tmp_path)
+    r = rows["motionmark"]
+    assert code == 1 and r["verdict"].startswith("NOT AT TARGET FPS"), rows
+    assert r["base"]["not_at_target"] == 3 and "median" not in r["base"], rows
+
+
+def test_a_motionmark_ramp_at_target_fps_still_compares(tmp_path):
+    for i, s in enumerate([220.0, 221.0, 222.0]):
+        record(tmp_path, "motionmark", "base", s, i, low_fps=59.5)
+        record(tmp_path, "motionmark", "cand", s, i + 10, low_fps=60.0)
+    code, rows = compare(tmp_path)
+    assert code == 0 and rows["motionmark"]["verdict"] == "within noise", rows
+
+
+def test_a_fixed_complexity_motionmark_run_is_not_flagged(tmp_path):
+    for i, s in enumerate([30.0, 30.5, 31.0]):
+        record(tmp_path, "motionmark", "base", s, i, low_fps=30.0, complexity=100)
+        record(tmp_path, "motionmark", "cand", s, i + 10, low_fps=30.0, complexity=100)
+    code, rows = compare(tmp_path)
+    assert code == 0 and rows["motionmark"]["verdict"] == "within noise", rows
+
+
+def test_the_table_says_not_at_target_fps_instead_of_a_score(tmp_path):
+    for i, s in enumerate([1.0, 223.0, 150.0]):
+        record(tmp_path, "motionmark", "base", s, i, low_fps=19.0)
+    p = subprocess.run([sys.executable, str(HERE / "report.py"), str(tmp_path)], capture_output=True, text=True)
+    line = [l for l in p.stdout.splitlines() if l.startswith("motionmark")][0]
+    assert "not at target fps" in line and "223" not in line, p.stdout

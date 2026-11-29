@@ -18,7 +18,7 @@ checked is in section 7 and in `docs/GATES.md`.
 1. Licences with source or file-level obligations (MPL-2.0)
 2. Works that are not Cargo crates (Chart.js, Unicode CLDR data, SQLite, the Rust standard library)
 3. Vendored and modified source (`third_party/`: Boa, with code ported from V8 and atoi_simd)
-4. Rust crates in the dependency closure of the `hiwave` binary (465 crates), by licence, with each licence text once
+4. Rust crates in the dependency closure of the `hiwave` binary (471 crates), by licence, with each licence text once
 5. Crates under more than one licence at once, and licence files reproduced in full
 6. What is in the repository but does not ship
 7. How this file was made, and what was not verified
@@ -215,7 +215,7 @@ in section 4.
 
 Every crate `cargo tree -p hiwave-app -e normal` reports for
 `x86_64-unknown-linux-gnu`, HiWave's own crates left out.
-429 of them are compiled and linked into the binary. The other 36 are
+435 of them are compiled and linked into the binary. The other 36 are
 procedural macros (marked in their entries): they run at build time and are
 not linked, but the code they generate is, so they are listed too.
 
@@ -226,7 +226,7 @@ copied from the licence files inside each published crate; where a crate ships
 none, the entry says so and gives the `authors` field of its `Cargo.toml`
 instead.
 
-### MIT License (`MIT`): 416 crates
+### MIT License (`MIT`): 422 crates
 
 - **addr 0.15.6** (declared `MIT/Apache-2.0`). Copyright (c) 2016 Rushmore Mushambi. <https://github.com/addr-rs/addr>
 - **addr2line 0.25.1** (declared `Apache-2.0 OR MIT`). Copyright (c) 2016-2018 The gimli Developers. <https://github.com/gimli-rs/addr2line>
@@ -537,6 +537,7 @@ instead.
 - **socket2 0.6.1** (declared `MIT OR Apache-2.0`). Copyright (c) 2014 Alex Crichton. <https://github.com/rust-lang/socket2>
 - **soup3 0.5.0** (declared `MIT`). Copyright (c) 2013-2017, The Gtk-rs Project Developers. <https://gitlab.gnome.org/World/Rust/soup3-rs>
 - **soup3-sys 0.5.0** (declared `MIT`). Copyright (c) 2013-2017, The Gtk-rs Project Developers. <https://gitlab.gnome.org/World/Rust/soup3-rs>
+- **spin 0.9.9** (declared `MIT`). Copyright (c) 2014 Mathijs van de Nes. <https://github.com/mvdnes/spin-rs.git>
 - **stable_deref_trait 1.2.1** (declared `MIT OR Apache-2.0`). Copyright (c) 2017 Robert Grosse. <https://github.com/storyyeller/stable_deref_trait>
 - **static_assertions 1.1.0** (declared `MIT OR Apache-2.0`). Copyright (c) 2017 Nikolai Vazquez. <https://github.com/nvzqz/static-assertions-rs>
 - **strict-num 0.1.1** (declared `MIT`). Copyright (c) 2022 Yevhenii Reizner. <https://github.com/RazrFalcon/strict-num>
@@ -598,6 +599,11 @@ instead.
 - **utf16_iter 1.0.5** (declared `Apache-2.0 OR MIT`). Copyright Mozilla Foundation. <https://github.com/hsivonen/utf16_iter>
 - **utf8_iter 1.0.4** (declared `Apache-2.0 OR MIT`). Copyright Mozilla Foundation. <https://github.com/hsivonen/utf8_iter>
 - **uuid 1.19.0** (declared `Apache-2.0 OR MIT`). Copyright (c) 2014 The Rust Project Developers; Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon. <https://github.com/uuid-rs/uuid>
+- **wasmi 2.0.0** (declared `MIT/Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Robin Freyler. <https://github.com/wasmi-labs/wasmi>
+- **wasmi_collections 2.0.0** (declared `MIT/Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Robin Freyler. <https://github.com/wasmi-labs/wasmi>
+- **wasmi_core 2.0.0** (declared `MIT/Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Robin Freyler. <https://github.com/wasmi-labs/wasmi>
+- **wasmi_ir 2.0.0** (declared `MIT/Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Robin Freyler. <https://github.com/wasmi-labs/wasmi>
+- **wasmparser 0.228.0** (declared `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`). No copyright line in the published crate; Cargo.toml authors: Yury Delendik. <https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser>
 - **wayland-backend 0.3.12** (declared `MIT`). Copyright (c) 2015 Elinor Berger. <https://github.com/smithay/wayland-rs>
 - **wayland-client 0.31.12** (declared `MIT`). Copyright (c) 2015 Elinor Berger. <https://github.com/smithay/wayland-rs>
 - **wayland-protocols 0.32.10** (declared `MIT`). Copyright (c) 2015 Elinor Berger. <https://github.com/smithay/wayland-rs> [a further licence file inside the crate is reproduced in section 5]
@@ -3053,8 +3059,8 @@ does not repeat that search.
 
 Not verified:
 
-- Copyright lines are what each crate's own licence files say (341 crates).
-  117 crates ship no copyright line; their entries give the `authors` field
+- Copyright lines are what each crate's own licence files say (342 crates).
+  122 crates ship no copyright line; their entries give the `authors` field
   instead, which names authors, not necessarily copyright holders. Their
   upstream repositories were not read, except Boa's.
 - Licence expressions are the crates' own declarations. No crate's source was

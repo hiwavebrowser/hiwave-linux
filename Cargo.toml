@@ -33,6 +33,7 @@ members = [
     "crates/rustkit-webgl",
     "crates/rustkit-renderer",
     "crates/rustkit-media",
+    "crates/rustkit-wasm",
     "crates/rustkit-sw",
     "crates/rustkit-idb",
     "crates/rustkit-worker",
@@ -123,6 +124,20 @@ rustkit-image = { path = "crates/rustkit-image" }
 rustkit-engine = { path = "crates/rustkit-engine" }
 rustkit-test = { path = "crates/rustkit-test" }
 rustkit-bench = { path = "crates/rustkit-bench" }
+rustkit-html = { path = "crates/rustkit-html" }
+rustkit-codecs = { path = "crates/rustkit-codecs" }
+rustkit-animation = { path = "crates/rustkit-animation" }
+rustkit-svg = { path = "crates/rustkit-svg" }
+rustkit-canvas = { path = "crates/rustkit-canvas" }
+rustkit-webgl = { path = "crates/rustkit-webgl" }
+rustkit-wasm = { path = "crates/rustkit-wasm" }
+rustkit-idb = { path = "crates/rustkit-idb" }
+rustkit-sw = { path = "crates/rustkit-sw" }
+rustkit-worker = { path = "crates/rustkit-worker" }
+rustkit-media = { path = "crates/rustkit-media" }
+rustkit-text = { path = "crates/rustkit-text" }
+rustkit-renderer = { path = "crates/rustkit-renderer" }
+rustkit-a11y = { path = "crates/rustkit-a11y" }
 
 # Test and dev builds run the page's JavaScript and the engine's own startup in UNOPTIMIZED code, and a
 # test builds a fresh engine and loads a page per case. Measured on a trivial `load_html` (T41, 12-core Linux,
@@ -135,6 +150,18 @@ rustkit-bench = { path = "crates/rustkit-bench" }
 # checks and debug assertions are unchanged (they are not tied to opt-level).
 [profile.dev.package."*"]
 opt-level = 2
+
+# wasmi's tail-call dispatch (rustkit-wasm) keeps the native stack flat only
+# when LLVM turns its calls into jumps. In this dev profile it did not at
+# opt-level 2, nor at 3 with debug assertions and overflow checks on (a long
+# wasm loop overflowed a 16 MiB thread); with all three below it does, as in
+# parity and release.
+# rustkit-js's wasm_tests::a_long_wasm_loop_does_not_grow_the_native_stack
+# guards it; the batch also runs it in a parity build.
+[profile.dev.package.wasmi]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.rustkit-js]
 opt-level = 2
