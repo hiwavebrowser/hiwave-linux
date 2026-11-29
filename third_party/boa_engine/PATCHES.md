@@ -24,7 +24,7 @@ can set.
 | `src/vm/mod.rs` | `Vm` gains `interrupt: Option<Arc<AtomicU64>>` and `interrupt_turn: u64`; `Context::check_interrupt` stops when the word is nonzero and equals `interrupt_turn` or `u64::MAX`; `check_runtime_limits` calls it first |
 | `src/vm/opcode/iteration/loop_ops.rs` | `IncrementLoopIteration` (every loop back-edge) calls `check_interrupt` |
 | `src/error/mod.rs` | `RuntimeLimitError::Interrupted` |
-| `src/context/mod.rs` | `Context::set_interrupt_word`, `Context::set_interrupt_turn` |
+| `src/context/mod.rs` | `Context::set_interrupt_word`, `Context::set_interrupt_turn`, and `Context::check_interrupt_now` (the same check, public, for code Boa doesn't run: rustkit-wasm checks it between WebAssembly fuel slices) |
 
 `check_runtime_limits` runs on every ordinary and native function call
 (`builtins/function/mod.rs`, `native_function/mod.rs`), and
@@ -1418,3 +1418,53 @@ returns each class's exact source text, and `true` for the Polymer test.
 constructor and a `}` inside a comment; a class without a constructor; an anonymous, a named and a
 parenthesized class expression; a class nested in a method; a class from direct `eval`; and the
 Polymer test. All four tests fail without the patch (`function Rect() { [native code] }`).
+
+## Patch: the legacy RegExp statics (`regexp-legacy-statics`)
+
+**Why.** JetStream 2.2's first test, WSL, stopped at 5.2 s with `TypeError: cannot convert 'null'
+or 'undefined' to object`: its lexer does `this._index += RegExp.lastMatch.length` after each
+`test`, and Boa 0.22 has none of the legacy RegExp statics. JetStream also reads
+`RegExp.rightContext`, `RegExp.$1` and `RegExp.leftContext` (WSL, Basic, mandreel,
+code-first-load). Every shipping engine has them (TC39 "RegExp legacy features", Annex B in
+practice).
+
+**What.** `src/builtins/regexp/legacy_statics.rs`: `input`/`$_`, `lastMatch`/`$&`,
+`lastParen`/`$+`, `leftContext`/`` $` ``, `rightContext`/`$'`, `$1`..`$9` as configurable,
+non-enumerable accessors on the `RegExp` constructor. A successful `RegExpBuiltinExec` records the
+input, the match range and the captures (`mod.rs`, before step 17); a failed one leaves them. Each
+has a setter; only `input`/`$_` changes anything. Before any match every value is `""`; an
+unmatched capture reads `""`.
+
+**Where it differs from the proposal, following Chrome.** No TypeError when the `this` value is
+not `%RegExp%`, and every static has a setter (Chrome 148, measured).
+
+**Per realm.** The state lives in the current realm's host-defined slot: a match updates the realm
+that is current when it runs, and the getters read their own realm's, so realms on one thread
+(frames) do not share it. Pinned by `a_match_in_one_realm_is_not_visible_from_another`.
+
+**Gap (stated).** Subclass instances update the statics too (the proposal skips them).
+
+**Receipt.** Chrome for Testing 148.0.7778.216, `docs/diagnostics/2026-11-24/regexp_legacy_statics_cft148.txt`.
+
+**Pin.** `crates/rustkit-js/tests/regexp_legacy_statics.rs`: the Chrome values, the descriptor
+shape, and the WSL lexer's own pattern; all three tests fail without the patch.
+
+## Patch: typed array element conversion wraps (ToInt8 ... ToUint32) and rounds half to even (ToUint8Clamp)
+
+**Why.** Converting one typed array into another of a different element type
+(the `TypedArray` constructor, `%TypedArray%.prototype.set`, `slice`) goes
+through `TypedArrayKind::to_element_f64`, which used Rust `as` casts. They
+saturate: `new Uint8Array(new Int8Array([-56]))` gave 0, not 200, and
+`new Int32Array(new Float64Array([1e10]))` gave 2147483647, not 1410065408.
+`Uint8Clamped` used `f64::round`, half away from zero (2.5 -> 3; the spec and
+Chrome give 2). emscripten's in-memory file system writes files with
+`new Uint8Array(HEAP8.subarray(...))`, so JetStream 2.2's tsf-wasm read back
+files whose bytes above 127 were 0 and aborted.
+
+**What.** `src/builtins/typed_array/mod.rs`, `to_element_f64`: the integer
+kinds take the low bits of ToUint32 (non-finite is 0, truncate, modulo 2^32);
+`Uint8Clamped` clamps (NaN is 0) and uses `round_ties_even`. Marked
+`HIWAVE PATCH (typed array conversion)`.
+
+**Tests.** `crates/rustkit-js/tests/typed_array_conversion.rs`, against Chrome
+for Testing 148's numbers (`docs/diagnostics/2026-11-24/typed_array_conversion_cft148.json`).
