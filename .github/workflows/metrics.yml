@@ -62,9 +62,11 @@ jobs:
 
       - name: Install guard deps
         # pyyaml: two guards import it at module level (they then skip on Linux).
+        # pytest: scripts/tests/test_stress_tool.py runs tools/stress/tests with it (S34, from
+        # hiwave-macos #1528, which added it to parity.yml; this repo's guards run here).
         # numpy only in the reference step below, never here: the guards and the scripts
         # must keep running without it.
-        run: python3 -m pip install --disable-pip-version-check pyyaml
+        run: python3 -m pip install --disable-pip-version-check pyyaml pytest
 
       - uses: actions/setup-node@v4
         with:
