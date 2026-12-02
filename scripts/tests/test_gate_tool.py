@@ -137,6 +137,9 @@ class ScriptsStage(unittest.TestCase):
         self.assertTrue(stages.stage_scripts(ctx))
         self.assertIn("tools/site_ab/tests", [a[-1] for a in ctx.argvs])
 
+    # LINUX DIVERGENCE (S36): parity.yml is macOS's CI and is not synced to hiwave-linux.
+    @unittest.skipUnless((GATE.parents[1] / ".github/workflows/parity.yml").exists(),
+                         "macOS CI workflow (parity.yml) is not in this repository")
     def test_ci_runs_the_site_ab_tests_with_numpy_required(self):
         wf = (GATE.parents[1] / ".github/workflows/parity.yml").read_text(encoding="utf-8")
         self.assertIn("SITE_AB_REQUIRE_NUMPY=1", wf)
