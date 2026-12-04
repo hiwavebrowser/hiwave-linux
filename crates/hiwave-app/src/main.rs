@@ -4993,6 +4993,51 @@ mod url_log_tests {
 }
 
 #[cfg(test)]
+mod tab_selection_event_tests {
+    //! The S36 hand port (#171 R1 nit): the synced `ipc::commands` stopped saving the workspace on
+    //! tab activation and left that to two events macOS's main.rs added; Linux's main.rs is not
+    //! synced, so these pin that its arms are the ported ones and not the old navigate-and-save.
+    const MAIN_RS: &str = include_str!("main.rs");
+
+    /// The text of the first `match` arm that starts with `head`, up to the next arm of `next`.
+    fn arm(head: &str, next: &str) -> &'static str {
+        let start = MAIN_RS.find(head).unwrap_or_else(|| panic!("no arm {head}"));
+        let rest = &MAIN_RS[start + head.len()..];
+        &rest[..rest.find(next).unwrap_or(rest.len())]
+    }
+
+    /// Activating a tab shows it through `ShowSelectedTab` (which checks it is still the one to
+    /// show) and saves the selection through `PersistTabSelection`; it does not navigate directly.
+    #[test]
+    fn activating_a_tab_shows_and_saves_it_through_the_events() {
+        let activate = arm("IpcMessage::ActivateTab { ref id } =>", "IpcMessage::");
+        assert!(activate.contains("UserEvent::ShowSelectedTab(id)"), "{activate}");
+        assert!(activate.contains("UserEvent::PersistTabSelection(id)"), "{activate}");
+        assert!(!activate.contains("UserEvent::Navigate("), "{activate}");
+    }
+
+    /// Closing a tab shows the next one through `ShowSelectedTab`, not by navigating to whatever
+    /// is active when the handler runs.
+    #[test]
+    fn closing_a_tab_shows_the_next_through_the_event() {
+        let close = arm("IpcMessage::CloseTab { .. } =>", "IpcMessage::");
+        assert!(close.contains("UserEvent::ShowSelectedTab(id)"), "{close}");
+        assert!(!close.contains("UserEvent::Navigate("), "{close}");
+    }
+
+    /// The event arms: `ShowSelectedTab` takes the URL only while that tab is still the one to
+    /// show; `PersistTabSelection` saves only while that selection is still pending.
+    #[test]
+    fn the_event_arms_check_the_selection_is_still_current() {
+        let show = arm("UserEvent::ShowSelectedTab(id) =>", "UserEvent::");
+        assert!(show.contains("take_selected_tab_url(id)"), "{show}");
+        let persist = arm("UserEvent::PersistTabSelection(id) =>", "UserEvent::");
+        assert!(persist.contains("tab_selection_save_pending"), "{persist}");
+        assert!(persist.contains("save_workspace_state()"), "{persist}");
+    }
+}
+
+#[cfg(test)]
 mod content_ipc_scope_tests {
     const MAIN_RS: &str = include_str!("main.rs");
 
