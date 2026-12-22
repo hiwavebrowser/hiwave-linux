@@ -1113,6 +1113,21 @@ fn probe_10mib_stack_recursion(depth: usize) -> u8 {
     }
 }
 
+/// `--check-script-depth N`: what a script gets on this thread for `JSON.stringify` of arrays nested N deep,
+/// the length of the text or the name of the error. `main` runs it on the window thread after its own
+/// stack setup, so the answer is the one a page gets there (`tests/main_thread_stack.rs`).
+#[cfg(all(target_os = "linux", feature = "rustkit"))]
+fn script_depth_probe(depth: u32) -> String {
+    let source = format!(
+        "var a = []; for (var i = 0; i < {depth}; i++) a = [a]; \
+         var out; try {{ out = String(JSON.stringify(a).length); }} catch (e) {{ out = e.name; }} out"
+    );
+    match rustkit_js::JsRuntime::new().and_then(|mut runtime| runtime.evaluate_script(&source)) {
+        Ok(rustkit_js::JsValue::String(text)) => text,
+        other => format!("unexpected: {other:?}"),
+    }
+}
+
 // ---- Logging that never writes a secret (ported from hiwave-macos CH3.A6/#946, S3 sync 2026-11-06) ----
 // A URL in a log line is scheme, host and path only; an IPC message is its `cmd` and size unless
 // HIWAVE_DEBUG=1 / HIWAVE_TEST_HOOKS=1. Linux logged both whole before this.
@@ -1276,6 +1291,11 @@ fn main() {
     if std::env::args().any(|a| a == "--check-stack") {
         let _ = probe_10mib_stack_recursion(10);
         println!("{}", main_thread_stack_size());
+        return;
+    }
+    #[cfg(all(target_os = "linux", feature = "rustkit"))]
+    if let Some(depth) = std::env::args().skip_while(|a| a != "--check-script-depth").nth(1) {
+        println!("{}", script_depth_probe(depth.parse().expect("--check-script-depth takes a number")));
         return;
     }
 
