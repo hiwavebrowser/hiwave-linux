@@ -10,6 +10,8 @@ under its own number, and the next batch's config names `previous = N` to read t
       bank/batch<N>/wpt.json                   the candidate's WPT last-run.json (the next WPT baseline)
       bank/batch<N>/test262-runner             the candidate's test262 runner (the next base runner)
       bank/batch<N>/board-work/                the candidate's chrome-board work dir (RustKit bytes per row)
+      bank/batch<N>/rulings.toml               the rulings the banked run used (rulings.py)
+      rulings/batch<N>.toml                    ruled board / campaign / anim movers (rulings.py); not in the digest
       tools/hwdrive-pre                        the real-window preflight (display asleep / screen locked)
       har/<site>/...                           HAR archives for offline replay (site-specific: never in git)
       known-failures/<os>/batch<N>.json        each run's known failures, and latest.json
@@ -18,7 +20,7 @@ under its own number, and the next batch's config names `previous = N` to read t
 machine.toml (all optional, with these defaults):
 
     chrome = "<main checkout>/.browsers/chrome/mac_arm-148.0.7778.216/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-    replay_server = "~/Repos/.worktrees/handtest-runs/replay-tools-727/tools/replay/server.py"
+    replay_server = "<this checkout>/tools/replay/server.py"   # never an out-of-tree copy (see below)
     cargo = "~/.claude/bin/cargo-serial"       # the cross-checkout cargo serialiser
     wallclock = "~/.claude/bin/wallclock"      # the wall-clock limiter
     lock = "~/.claude/realwindow.lock"         # the real-window lock (a directory)
@@ -65,7 +67,10 @@ class Store:
 
     @property
     def replay_server(self) -> Path:
-        return self._m("replay_server", Path.home() / "Repos/.worktrees/handtest-runs/replay-tools-727/tools/replay/server.py")
+        # The repo's own server. The old default, an out-of-tree copy under handtest-runs, lacked
+        # request_queue_size = 256: request bursts were refused at the default backlog of 5, and each
+        # replay lost a different set of script chunks, which looked like run-to-run variance.
+        return self._m("replay_server", Path(__file__).resolve().parents[2] / "tools/replay/server.py")
 
     @property
     def cargo(self) -> Path:

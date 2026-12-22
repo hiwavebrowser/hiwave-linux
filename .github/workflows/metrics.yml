@@ -16,7 +16,7 @@ name: Linux Metrics
 # wire the pixel-diff then and not before.
 
 on:
-  # PETE-DIRECT (2026-07-30, via Atlas; Prometheus countersigned): stop the
+  # OWNER-DIRECT (2026-07-30, via Atlas; Prometheus countersigned): stop the
   # duplicate metric-reporting notifications.
   #
   # `push: branches:['**']` PLUS `pull_request` fired TWO runs on every PR-branch
@@ -295,7 +295,7 @@ jobs:
           # NO `|| echo` fallback. Atlas found that pattern on hiwave-macos and
           # recorded it on BOARD as a decorative-green defect — a failed push
           # printed a line and the step stayed GREEN, silently ending metrics
-          # collection. Pete's "no result should be decorative" ruling applies:
+          # collection. The owner's "no result should be decorative" ruling applies:
           # if master cannot publish history, this step must go RED.
           if [ "${{ github.ref }}" = "refs/heads/master" ] \
             || [ "${{ github.ref }}" = "refs/heads/main" ]; then

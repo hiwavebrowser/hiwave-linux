@@ -14,9 +14,9 @@ This guard holds the `capture-suites` lane (F2c) to:
 2. It does not pass `--no-run`.
 3. It is BLOCKING: no `continue-on-error`.
 4. It runs on macos-15 (same CoreText / headless surface as F2/F2b). Since
-   2026-12-02 `runs-on` may be the batch-PR routing expression: its fallback
+   2026-12-02 `runs-on` may be the PR routing expression: its fallback
    must be macos-15 and its self-hosted branch (macOS arm64, same surface)
-   must be behind the four conditions batch_runner_routing.py names.
+   must be behind the conditions batch_runner_routing.py names.
 5. It publishes receipts to `$GITHUB_STEP_SUMMARY`.
 6. It is not conditioned away on pull requests.
 
@@ -86,8 +86,8 @@ def test_the_lane_is_blocking():
 
 
 def test_the_lane_runs_on_macos15():
-    # A plain label is compared as it is; the batch-PR routing expression is
-    # checked (four conditions, self-hosted labels) and its fallback compared.
+    # A plain label is compared as it is; the PR routing expression is
+    # checked (three conditions, self-hosted labels) and its fallback compared.
     assert github_hosted_runner(_lane()["runs-on"], "capture-suites") == "macos-15", (
         "capture-suites must run on macos-15"
     )
@@ -99,15 +99,16 @@ def test_the_receipt_reaches_the_job_summary():
     )
 
 
-def test_the_lane_is_not_skipped_on_pull_requests():
-    # Batch-level CI (Pete 2026-11-13, #1125): the heavy lane runs on push,
-    # schedule, dispatch and on the batch PR (head batch/NN), not on every
-    # member PR. Exactly that condition is allowed; anything else that keeps
-    # the lane off pull_request (or off the batch PR) still fails.
+def test_the_lane_runs_where_the_batch_gate_does_not():
+    # Batch-level CI (the owner, 2026-11-13, #1125) ran the heavy lane on the batch
+    # PR; TEST-CADENCE (2026-12-17) moved it off pull requests altogether: the
+    # batch gate runs the same crates' suites on the very tree that lands. It
+    # still runs on push to master/main, the daily schedule and dispatch.
+    # Exactly that condition is allowed; anything narrower still fails.
     cond = str(_lane().get("if", "")).strip()
-    allowed = "github.event_name != 'pull_request' || startsWith(github.head_ref, 'batch/')"
+    allowed = "github.event_name != 'pull_request'"
     assert cond in ("", allowed), (
-        f"lane condition changed from the batch-level rule (if: {cond})"
+        f"lane condition changed from the TEST-CADENCE rule (if: {cond})"
     )
 
 if __name__ == "__main__":

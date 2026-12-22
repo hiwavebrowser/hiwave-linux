@@ -51,3 +51,11 @@ def test_no_known_file_means_every_failure_is_unexpected(tmp_path):
 def test_the_repo_list_is_well_formed():
     data = json.loads(cm.KNOWN_FAILURES.read_text())
     assert data["known"] and all(e["test"].count("::") >= 1 and e["reason"] for e in data["known"])
+
+
+if __name__ == "__main__":
+    # CI runs each guard as `python3 <file>`: without this the file defines its tests and runs none.
+    # These take pytest fixtures (capsys, tmp_path), so pytest is the runner.
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))

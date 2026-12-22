@@ -58,11 +58,28 @@ class Config(unittest.TestCase):
         self.assertEqual(light.tier, "light")
         names = [n for n, _, _ in stages.stages(light)]
         self.assertIn("campaign", names)
-        for full in ("board", "ab", "wpt", "test262", "realwindow"):
+        for full in ("board", "ab", "anim", "wpt", "test262", "realwindow"):
             self.assertNotIn(full, names)
         self.assertEqual(cfg(member_tier="full").tier, "full")
         self.assertIn("realwindow", [n for n, _, _ in stages.stages(cfg(member_tier="full"))])
         self.assertEqual(cfg('tier = "full"').tier, "full")
+
+    def test_a_member_resolve_reaches_the_member_and_does_not_set_allow_draft(self):
+        # Batch 173 (2026-12-04): Member was built with `resolve` as a positional argument after allow_draft and
+        # allow_no_r1 were added before it, so the resolve dict landed in allow_draft and resolve stayed empty: the
+        # dry run stopped on a conflict the config resolves, and a member with a resolve passed preflight as a draft.
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "res").mkdir()
+            (d / "res" / "lib.rs").write_text("x\n", encoding="utf-8")
+            text = ('number = 9\nbase = "%s"\nbase_tree = "%s"\nworktree = "/nonexistent/wt"\n'
+                    '[[member]]\npr = 1\nhead = "%s"\n'
+                    '  [member.resolve]\n  "crates/x/src/lib.rs" = "res/lib.rs"\n') % (SHA_A, SHA_B, SHA_A)
+            (d / "b.toml").write_text(text, encoding="utf-8")
+            m = config.load(d / "b.toml").members[0]
+            self.assertEqual(m.resolve, {"crates/x/src/lib.rs": d / "res" / "lib.rs"})
+            self.assertIs(m.allow_draft, False)
+            self.assertIs(m.allow_no_r1, False)
 
     def test_a_short_sha_a_repeated_pr_and_an_unknown_tier_are_refused(self):
         with self.assertRaises(config.ConfigError):
@@ -74,7 +91,7 @@ class Config(unittest.TestCase):
             cfg(member_tier="medium")
 
     def test_skipped_stages_are_left_out(self):
-        self.assertNotIn("app2", [n for n, _, _ in stages.stages(cfg('stages_skip = ["app2"]'))])
+        self.assertNotIn("app1", [n for n, _, _ in stages.stages(cfg('stages_skip = ["app1"]'))])
 
     # DETERMINISTIC-AB (Atlas 2026-11-30): the A/B's clock is a batch setting, the real clock until a batch
     # side by side has shown the pinned one's flake count and wall time.
@@ -172,6 +189,18 @@ class Readers(unittest.TestCase):
         self.assertEqual(parse.failed_tests(self.LOG), ["a::b::third"])
         self.assertEqual(parse.ignored_tests(self.LOG), ["a::b::fourth"])
 
+    def test_a_custom_harness_short_summary_counts(self):
+        # GATE-PARSER-SHORT-SUMMARY: a `harness = false` test binary (batch 203's rustkit-media media_host) prints
+        # its summary without cargo's `ignored; measured; filtered out` fields. It was read as no results, so a
+        # member whose 9 tests passed counted 0 and the gate went RED.
+        log = "test a::one ... ok\ntest result: ok. 9 passed; 0 failed\n"
+        self.assertEqual(parse.results(log), [("ok", 9, 0, 0)])
+        self.assertEqual(parse.passed(log), 9)
+        self.assertEqual(parse.results("test result: FAILED. 8 passed; 1 failed\n"), [("FAILED", 8, 1, 0)])
+        self.assertEqual(parse.passed("test result: FAILED. 8 passed; 1 failed\n"), 0)
+        # A longer word that only starts like the field is not the short form.
+        self.assertEqual(parse.results("test result: ok. 9 passed; 0 failedx\n"), [])
+
     def test_pytest_names_and_summary(self):
         t = "scripts/tests/x.py::C::test_one PASSED\nscripts/tests/x.py::C::test_two FAILED\n===== 1 failed, 5 passed in 0.2s ====="
         self.assertTrue(parse.pytest_named_ok(t, "test_one"))
@@ -215,6 +244,128 @@ class Readers(unittest.TestCase):
         self.assertEqual(g["bad"], 1)
         head["cases"].append({"id": "d", "status": "PASS"})
         self.assertEqual(parse.wpt_gate(base, head)["new"], ["d"])
+
+    # accepted_moves (batch 170: #1611's accepted 007b move had to be hand-marked; the config now carries it)
+    WPT_BASE = {"cases": [{"id": "x/007b", "status": "FAIL", "diff_pct": 5.5687}, {"id": "y", "status": "FAIL", "diff_pct": 3.6996},
+                          {"id": "z", "status": "FAIL", "diff_pct": 1.0}]}
+    @property
+    def ACCEPT(self):
+        return [config.AcceptedMove("x/007b", 5.5687, 5.6917, "https://github.com/o/r/pull/1#issuecomment-2")]
+
+    def wpt_head(self, d007b=5.6917, dz=1.0):
+        return {"cases": [{"id": "x/007b", "status": "FAIL", "diff_pct": d007b}, {"id": "y", "status": "FAIL", "diff_pct": 3.5487},
+                          {"id": "z", "status": "FAIL", "diff_pct": dz}]}
+
+    def test_an_accepted_move_that_matches_exactly_passes_and_is_reported_as_accepted(self):
+        g = parse.wpt_gate(self.WPT_BASE, self.wpt_head(), accepted=self.ACCEPT)
+        self.assertEqual(g["bad"], 0)
+        self.assertEqual(g["away"], [])
+        self.assertEqual([(x[0], x[5]) for x in g["accepted"]], [("x/007b", "https://github.com/o/r/pull/1#issuecomment-2")])
+        self.assertEqual([x[0] for x in g["toward"]], ["y"])
+
+    def test_an_accepted_case_that_moved_by_a_different_number_is_still_red(self):
+        for d in (5.7000, 5.6930):
+            g = parse.wpt_gate(self.WPT_BASE, self.wpt_head(d007b=d), accepted=self.ACCEPT)
+            self.assertEqual(g["bad"], 1, d)
+            self.assertEqual([x[0] for x in g["away"]], ["x/007b"])
+            self.assertEqual(g["accepted"], [])
+        moved_base = {"cases": [dict(c, diff_pct=5.0) if c["id"] == "x/007b" else c for c in self.WPT_BASE["cases"]]}
+        g = parse.wpt_gate(moved_base, self.wpt_head(), accepted=self.ACCEPT)   # same `to`, different `from`
+        self.assertEqual((g["bad"], g["accepted"]), (1, []))
+
+    def test_an_extra_away_beside_an_accepted_move_is_red(self):
+        g = parse.wpt_gate(self.WPT_BASE, self.wpt_head(dz=1.2), accepted=self.ACCEPT)
+        self.assertEqual(g["bad"], 1)
+        self.assertEqual([x[0] for x in g["away"]], ["z"])
+        self.assertEqual([x[0] for x in g["accepted"]], ["x/007b"])
+
+    def test_a_lost_pass_is_never_accepted(self):
+        base = {"cases": [{"id": "p", "status": "PASS", "diff_pct": 0.1}]}
+        head = {"cases": [{"id": "p", "status": "FAIL", "diff_pct": 0.1}]}
+        acc = [config.AcceptedMove("p", 0.1, 0.1, "https://github.com/o/r/pull/1#issuecomment-2")]
+        self.assertEqual(parse.wpt_gate(base, head, accepted=acc)["bad"], 1)
+
+    def test_accepted_moves_parse_from_the_batch_config_and_need_a_link(self):
+        b = cfg('accepted_moves = [{case = "x/007b", from = 5.5687, to = 5.6917, link = "https://github.com/o/r/pull/1"}]')
+        self.assertEqual(b.accepted_moves, [config.AcceptedMove("x/007b", 5.5687, 5.6917, "https://github.com/o/r/pull/1")])
+        self.assertEqual(cfg().accepted_moves, [])
+        with self.assertRaises(config.ConfigError):
+            cfg('accepted_moves = [{case = "x/007b", from = 5.5687, to = 5.6917}]')
+        with self.assertRaises(config.ConfigError):
+            cfg('accepted_moves = [{case = "x/007b", from = 5.5687, to = 5.6917, link = "not a link"}]')
+        with self.assertRaises(config.ConfigError):
+            cfg('accepted_moves = [{case = "x/007b", from = "5.5", to = 5.6917, link = "https://github.com/o/r/pull/1"}]')
+
+    # Prometheus's R1 on #1643 (nit 4): the cases the first tests left out
+    def test_a_missing_or_new_case_beside_an_accepted_move_is_red(self):
+        head = self.wpt_head()
+        head["cases"] = [c for c in head["cases"] if c["id"] != "z"]
+        g = parse.wpt_gate(self.WPT_BASE, head, accepted=self.ACCEPT)
+        self.assertEqual((g["bad"], g["missing"], [x[0] for x in g["accepted"]]), (1, ["z"], ["x/007b"]))
+        head = self.wpt_head()
+        head["cases"].append({"id": "n", "status": "PASS", "diff_pct": 0.0})
+        g = parse.wpt_gate(self.WPT_BASE, head, accepted=self.ACCEPT)
+        self.assertEqual((g["bad"], g["new"]), (1, ["n"]))
+
+    def test_a_status_change_on_an_accepted_case_is_red(self):
+        for d in (5.6917, None):   # FAIL -> TIMEOUT, with the accepted numbers or with no diff at all
+            head = self.wpt_head()
+            head["cases"][0] = {"id": "x/007b", "status": "TIMEOUT", "diff_pct": d}
+            g = parse.wpt_gate(self.WPT_BASE, head, accepted=self.ACCEPT)
+            self.assertEqual((g["bad"], [x[0] for x in g["away"]], g["accepted"]), (1, ["x/007b"], []), d)
+
+    def judge(self, head, accepted):
+        class Ctx:
+            def __init__(self):
+                self.notes, self.logs = [], []
+                self.dir = Path(tempfile.mkdtemp())
+                self.batch = cfg(movers="toward-chrome")
+                self.batch.accepted_moves = accepted
+            def note(self, msg):
+                self.notes.append(msg)
+            def log(self, msg):
+                self.logs.append(msg)
+        ctx = Ctx()
+        ok = stages.wpt_judge(ctx, parse.wpt_gate(self.WPT_BASE, head, accepted=accepted))
+        return ctx, ok
+
+    def test_the_stage_prints_accepted_moves_and_a_loud_line_for_an_unused_one(self):
+        unused = config.AcceptedMove("q/never", 1.0, 2.0, "https://github.com/o/r/issues/3")
+        ctx, ok = self.judge(self.wpt_head(), self.ACCEPT + [unused])
+        self.assertTrue(ok)   # an unused entry warns; the expected move simply did not occur
+        self.assertIn("ACCEPTED x/007b FAIL -> FAIL diff 5.5687 -> 5.6917 (accepted_moves, this batch only: "
+                      "https://github.com/o/r/pull/1#issuecomment-2)", ctx.notes)
+        self.assertIn("ACCEPTED-MOVE UNUSED: q/never 1.0 -> 2.0 (https://github.com/o/r/issues/3)", ctx.logs)
+        self.assertEqual(stages.accepted_summary(ctx.batch, ctx.dir),
+                         " · accepted: x/007b (https://github.com/o/r/pull/1#issuecomment-2)"
+                         " · ACCEPTED-MOVE UNUSED: q/never (https://github.com/o/r/issues/3)")
+        ctx, ok = self.judge(self.wpt_head(d007b=5.7), self.ACCEPT)
+        self.assertFalse(ok)
+        self.assertIn("ACCEPTED-MOVE UNUSED: x/007b 5.5687 -> 5.6917 (https://github.com/o/r/pull/1#issuecomment-2)", ctx.logs)
+
+    def test_the_gate_done_summary_names_every_entry_unused_when_wpt_did_not_run(self):
+        b = cfg(movers="toward-chrome")
+        b.accepted_moves = self.ACCEPT
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(stages.accepted_summary(b, Path(d)),
+                             " · ACCEPTED-MOVE UNUSED: x/007b (https://github.com/o/r/pull/1#issuecomment-2) (WPT did not run)")
+        self.assertEqual(stages.accepted_summary(cfg(), Path("/nonexistent")), "")
+
+    def test_accepted_moves_reject_duplicates_unknown_keys_and_links_that_are_not_github_approvals(self):
+        e = 'case = "x/007b", from = 5.5687, to = 5.6917, link = "%s"'
+        for link in ("https://github.com/o/r/pull/1", "https://github.com/o/r/pull/1#issuecomment-2",
+                     "https://github.com/o/r/issues/3", "https://github.com/o/r/pull/1#pullrequestreview-4",
+                     "https://github.com/o/r/pull/1#discussion_r5"):
+            self.assertEqual(cfg("accepted_moves = [{%s}]" % (e % link)).accepted_moves[0].link, link)
+        for link in ("https://example.invalid/a", "https://github.com/o/r", "https://github.com/o/r/blob/x/y",
+                     "http://github.com/o/r/pull/1", "https://github.com/o/r/pull/1/../../x"):
+            with self.assertRaises(config.ConfigError, msg=link):
+                cfg("accepted_moves = [{%s}]" % (e % link))
+        ok = e % "https://github.com/o/r/pull/1"
+        with self.assertRaises(config.ConfigError):   # the same case twice
+            cfg("accepted_moves = [{%s}, {%s}]" % (ok, ok.replace("5.6917", "5.7")))
+        with self.assertRaises(config.ConfigError):   # an unknown key is refused, not silently ignored
+            cfg("accepted_moves = [{%s, tolerance = 0.5}]" % ok)
 
     def test_layout_numbers_within_8_ulps_are_equal_and_beyond_are_not(self):
         import struct
@@ -300,6 +451,208 @@ class RunMachinery(unittest.TestCase):
             self.assertFalse(any("base arm" in m for m in miss))
             self.assertTrue(any("WPT baseline" in m for m in missing(store.inputs(b, "full"))))
 
+
+
+class OfflinePullHeads(unittest.TestCase):
+    # Batch 188 try 1 (2026-12-07): a test-only commit moved #1750's head after the cut; the offline preflight
+    # passed and the merge stage stopped ("fetched head of #1750 is not f63954ae") after base gate 0.
+    def test_a_moved_pull_head_stops_an_offline_preflight(self):
+        members = [config.Member(1, SHA_A), config.Member(2, SHA_B)]
+        live = {1: SHA_A, 2: "c" * 40}
+        probs = stages.pull_head_problems(members, live.get)
+        self.assertEqual(len(probs), 1)
+        self.assertTrue(probs[0].startswith("#2 pull/2/head is cccccccc, not the batch file's bbbbbbbb"), probs[0])
+
+    def test_pull_heads_at_the_batch_heads_or_unreadable_pass(self):
+        members = [config.Member(1, SHA_A), config.Member(2, SHA_B)]
+        self.assertEqual(stages.pull_head_problems(members, {1: SHA_A, 2: SHA_B}.get), [])
+        self.assertEqual(stages.pull_head_problems(members, lambda pr: ""), [])
+
+    def test_gated_head_accepts_a_later_head_its_file_head_leads_to(self):
+        # #1773 (batch 196) and #1754 (batch 197): a seat pushed R1 nits after the cut. With `gated_head = true` the
+        # file's head is gated when the live pull head is a descendant of it; a head that does not lead from it, or
+        # a member without the option, still stops.
+        a, b, c = SHA_A, SHA_B, "c" * 40
+        later = {(a, b)}   # a is an ancestor of b; c is unrelated
+        ancestor = lambda x, y: x == y or (x, y) in later
+        for_pr = lambda pr: ancestor
+        m = config.Member(1, a)
+        m.gated_head = True
+        self.assertEqual(stages.pull_head_problems([m], {1: b}.get, for_pr), [])
+        self.assertEqual(len(stages.pull_head_problems([m], {1: c}.get, for_pr)), 1)
+        plain = config.Member(1, a)
+        self.assertEqual(len(stages.pull_head_problems([plain], {1: b}.get, for_pr)), 1)
+        self.assertTrue(stages.head_accepted(m, a, ancestor))
+        self.assertFalse(stages.head_accepted(m, "", ancestor))
+
+    def test_gated_head_is_read_from_the_config_and_is_off_by_default(self):
+        text = ('number = 9\nbase = "%s"\nbase_tree = "%s"\nworktree = "/nonexistent/wt"\n'
+                '[[member]]\npr = 1\nhead = "%s"\ngated_head = true\n'
+                '[[member]]\npr = 2\nhead = "%s"\n') % (SHA_A, SHA_B, SHA_A, SHA_B)
+        ms = config.parse(text).members
+        self.assertIs(ms[0].gated_head, True)
+        self.assertIs(ms[1].gated_head, False)
+
+    def test_is_ancestor_reads_the_checkout(self):
+        with tempfile.TemporaryDirectory() as d:
+            wt = Path(d)
+            git(wt, "init", "-q", "-b", "main")
+            git(wt, "config", "user.email", "t@example.invalid")
+            git(wt, "config", "user.name", "t")
+            (wt / "f.txt").write_text("1\n")
+            git(wt, "add", "f.txt")
+            git(wt, "commit", "-q", "-m", "one")
+            one = git(wt, "rev-parse", "HEAD")
+            (wt / "f.txt").write_text("2\n")
+            git(wt, "commit", "-q", "-am", "two")
+            two = git(wt, "rev-parse", "HEAD")
+            self.assertTrue(stages.is_ancestor(wt, one, two))
+            self.assertFalse(stages.is_ancestor(wt, two, one))
+
+    def test_the_pull_head_is_read_from_origin_with_ls_remote(self):
+        with tempfile.TemporaryDirectory() as d:
+            origin, wt = Path(d) / "origin", Path(d) / "wt"
+            origin.mkdir()
+            git(origin, "init", "-q", "-b", "main")
+            git(origin, "config", "user.email", "t@example.invalid")
+            git(origin, "config", "user.name", "t")
+            (origin / "f.txt").write_text("1\n")
+            git(origin, "add", "f.txt")
+            git(origin, "commit", "-q", "-m", "base")
+            head = git(origin, "rev-parse", "HEAD")
+            git(origin, "update-ref", "refs/pull/7/head", head)
+            subprocess.run(["git", "clone", "-q", str(origin), str(wt)], check=True, capture_output=True)
+            self.assertEqual(stages.pull_head(wt, 7), head)
+            self.assertEqual(stages.pull_head(wt, 8), "")
+
+
+
+class GatedHeadMovedHead(unittest.TestCase):
+    # #1786 R1 (Prometheus 6237019771): the nits a seat pushes after the cut are not in the gate worktree yet. These
+    # run on real repos: origin's pull/7/head moves to a second commit the worktree has never fetched.
+    def repos(self, d):
+        origin, wt = Path(d) / "origin", Path(d) / "wt"
+        origin.mkdir()
+        git(origin, "init", "-q", "-b", "main")
+        git(origin, "config", "user.email", "t@example.invalid")
+        git(origin, "config", "user.name", "t")
+        (origin / "f.txt").write_text("base\n")
+        git(origin, "add", "f.txt")
+        git(origin, "commit", "-q", "-m", "base")
+        base = git(origin, "rev-parse", "HEAD")
+        git(origin, "checkout", "-q", "-b", "member")
+        (origin / "m.txt").write_text("reviewed\n")
+        git(origin, "add", "m.txt")
+        git(origin, "commit", "-q", "-m", "reviewed head")
+        reviewed = git(origin, "rev-parse", "HEAD")
+        git(origin, "update-ref", "refs/pull/7/head", reviewed)
+        subprocess.run(["git", "clone", "-q", str(origin), str(wt)], check=True, capture_output=True)
+        git(wt, "config", "user.email", "t@example.invalid")
+        git(wt, "config", "user.name", "t")
+        git(wt, "fetch", "-q", "origin", "pull/7/head")
+        git(wt, "checkout", "-q", "--detach", base)
+        (origin / "m.txt").write_text("reviewed\nnit\n")
+        git(origin, "commit", "-q", "-am", "nits after the cut")
+        later = git(origin, "rev-parse", "HEAD")
+        git(origin, "update-ref", "refs/pull/7/head", later)
+        return origin, wt, base, reviewed, later
+
+    def test_pr_ancestor_fetches_a_later_head_the_checkout_lacks(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, wt, _, reviewed, later = self.repos(d)
+            self.assertFalse(stages.is_ancestor(wt, reviewed, later))   # not fetched: merge-base exits 128
+            self.assertTrue(stages.pr_ancestor(wt, 7)(reviewed, later))
+            m = config.Member(7, reviewed)
+            m.gated_head = True
+            self.assertEqual(stages.pull_head_problems([m], {7: later}.get, lambda pr: stages.pr_ancestor(wt, pr)), [])
+
+    def merge(self, d, gated, online=False, labels=("r1-clear",), r2="PASS"):
+        import unittest.mock as mock
+        import review
+        _, wt, base, reviewed, later = self.repos(d)
+        # GATE-R2-FROM-REVIEWS: online, the merge stage reads R2 from the reviews on the member's head.
+        doc = {"reviews": [{"body": "R2 %s (head %s)" % (r2, reviewed), "commit": {"oid": reviewed},
+                            "submittedAt": "2026-12-01T10:00:00Z", "state": "COMMENTED",
+                            "author": {"login": "reviewer-account"}, "authorAssociation": "COLLABORATOR"}]}
+
+        def review_doc(pr):
+            if r2 == "GH-ERROR":
+                raise RuntimeError("gh pr view %d (reviews): HTTP 502" % pr)
+            return doc
+        run = Path(d) / "run"
+        (run / "bins").mkdir(parents=True)
+        want = git(wt, "merge-tree", "--write-tree", base, reviewed)
+        (run / "plan.json").write_text(json.dumps({"trees": {"7": want}}))
+        m = config.Member(7, reviewed)
+        m.gated_head = gated
+        batch = types_ns(number=9, previous=8, renderer_warnings=0, base=base, base_tree=git(wt, "rev-parse", base + "^{tree}"), members=[m])
+        logs = []
+
+        class Ctx:
+            pass
+        ctx = Ctx()
+        ctx.batch, ctx.wt, ctx.dir, ctx.offline, ctx.dry = batch, wt, run, not online, True
+        ctx.store = types_ns(bank=lambda n: run)
+        ctx.log = ctx.note = logs.append
+        ctx.cargo = lambda *a, **k: 0
+
+        def pcbank(c, tag):
+            (run / "bins" / ("pc-" + tag)).write_bytes(b"bin")
+            return True
+        (run / "parity-capture").write_bytes(b"bin")
+        with mock.patch.object(stages, "gate0", lambda c, t: True), mock.patch.object(stages, "warn_check", lambda *a: True), \
+                mock.patch.object(stages, "pcbank", pcbank), mock.patch.object(stages, "test_builds", lambda *a: True), \
+                mock.patch.object(stages, "gh_pr", lambda pr: {"head": later, "labels": list(labels), "base": "develop"}), \
+                mock.patch.object(review, "gh_review_doc", review_doc):
+            ok = stages.stage_merge(ctx)
+        return ok, logs, wt, reviewed, later
+
+    def test_stage_merge_gates_the_files_head_when_the_pull_head_moved_on(self):
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, wt, reviewed, later = self.merge(d, gated=True)
+            self.assertTrue(ok, logs)
+            self.assertEqual(git(wt, "rev-parse", "HEAD^2"), reviewed)   # the file's head is merged, not the later one
+            self.assertTrue(any("gated_head: merging the file's head" in l and later[:8] in l for l in logs), logs)
+
+    def test_stage_merge_online_fetches_before_checking_the_live_head(self):
+        # the GitHub live head (gh_pr) names the later commit before the worktree has it (#1786 R1 nit 1)
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, wt, reviewed, later = self.merge(d, gated=True, online=True)
+            self.assertTrue(ok, logs)
+            self.assertEqual(git(wt, "rev-parse", "HEAD^2"), reviewed)
+
+    def test_stage_merge_reads_r2_from_the_reviews_not_the_labels(self):
+        # GATE-R2-FROM-REVIEWS red case: a bot flipped the label to r2-pass, the latest R2 review on the head FAILs.
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, *_ = self.merge(d, gated=True, online=True, labels=["r2-pass"], r2="FAIL")
+            self.assertFalse(ok)
+            self.assertTrue(any("STOP: #7" in l and "R2 FAIL" in l for l in logs), logs)
+        # ... and with no label at all, an R2 PASS review on the head is enough.
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, *_ = self.merge(d, gated=True, online=True, labels=[], r2="PASS")
+            self.assertTrue(ok, logs)
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, *_ = self.merge(d, gated=True, online=True, labels=["r2-pass", "no-check"], r2="PASS")
+            self.assertFalse(ok)
+            self.assertTrue(any("no-check" in l for l in logs), logs)
+
+    def test_stage_merge_stops_on_a_github_error_reading_the_reviews(self):
+        # R2 on #1978: a gh failure is a STOP line, as in preflight, not a traceback.
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, *_ = self.merge(d, gated=True, online=True, labels=[], r2="GH-ERROR")
+            self.assertFalse(ok)
+            self.assertTrue(any(l.startswith("STOP: #7 review check") and "HTTP 502" in l for l in logs), logs)
+
+    def test_stage_merge_still_stops_on_a_moved_head_without_the_option(self):
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, *_ = self.merge(d, gated=False)
+            self.assertFalse(ok)
+            self.assertTrue(any("STOP: fetched head of #7" in l for l in logs), logs)
+
+
+def types_ns(**k):
+    import types
+    return types.SimpleNamespace(**k)
 
 def git(cwd, *a):
     return subprocess.run(["git", "-C", str(cwd), *a], capture_output=True, text=True, check=True).stdout.strip()
@@ -408,6 +761,46 @@ class T262Progressions(unittest.TestCase):
             self.assertEqual(ns["progressions"](str(f)), {("test/a.js", "*"), ("test/b.js", "strict")})
         self.assertEqual(ns["progressions"](""), set())
 
+class T262DeclaredFailure(unittest.TestCase):
+    """A failure the head's expectations.txt lists (a deliberate V8 match, #1681) is not a new failure."""
+    def _cmp(self, listed):
+        import types
+        src = (GATE / "t262.py").read_text()
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            (repo / "trench/test262").mkdir(parents=True)
+            (repo / "trench/test262/expectations.txt").write_text("".join("FAIL\t%s\t%s\n" % k for k in listed))
+            base, head = repo / "b.json", repo / "h.json"
+            base.write_text(json.dumps({"x.js\tstrict": ["PASS", ""], "y.js\tstrict": ["PASS", ""]}))
+            head.write_text(json.dumps({"x.js\tstrict": ["FAIL", "e"], "y.js\tstrict": ["PASS", ""]}))
+            def run_chunk(binp, files, *_):
+                return {("x.js", "strict"): ("FAIL" if binp.name == "head" else "PASS", "")}
+            def read_list(path):
+                out = {}
+                for line in path.read_text().splitlines():
+                    st, test, mode = line.split("\t")
+                    out[(test, mode)] = st
+                return out
+            t = types.SimpleNamespace(run_chunk=run_chunk, read_list=read_list, DEFAULT_MEM_MB=1)
+            ns = {"pathlib": __import__("pathlib"), "json": json, "os": os, "t": t, "REPO": repo}
+            exec(src[src.index("def load"):src.index('if __name__')], ns)
+            import io, contextlib
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = ns["cmp"](str(base), str(head), "base", "head")
+            return rc, buf.getvalue()
+
+    def test_an_unlisted_new_failure_is_red(self):
+        rc, out = self._cmp([])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NEW FAILURE x.js [strict]", out)
+
+    def test_a_failure_listed_in_the_head_expectations_is_declared(self):
+        rc, out = self._cmp([("x.js", "strict")])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("DECLARED (listed in head expectations) x.js [strict]", out)
+        self.assertIn("T262 OK: new failures standing 0", out)
+
 class MachineSettings(unittest.TestCase):
     def test_machine_toml_sets_cargo_jobs_and_a_path_suffix(self):
         with tempfile.TemporaryDirectory() as d:
@@ -426,7 +819,11 @@ class MachineSettings(unittest.TestCase):
             ctx = runner.Ctx(cfg(), s, Path(d) / "run")
             ctx.wt = Path(d)
             ctx._waits = {"load": 0.0, "lock": 0.0, "hid": 0.0, "linux": 0.0}
-            ctx.cargo("envdump", "build", env={"PATH": "/stub:/usr/bin:/bin"})
+            # Ctx.sh waits for the load gate first: with this machine's real load at or over load_max, the test slept
+            # in 30 s steps (150 s on a busy seat). What is tested here is the env Ctx.cargo() passes, not the gate.
+            import unittest.mock as mock
+            with mock.patch.object(runner, "load1", lambda: 0.0):
+                ctx.cargo("envdump", "build", env={"PATH": "/stub:/usr/bin:/bin"})
             path, jobs = out.read_text().splitlines()
             self.assertEqual(jobs, "14")                                # Ctx.cargo() -> store.cargo_jobs
             self.assertEqual(ctx.load_max, 6.0)                         # no machine load_max: the old limit
@@ -474,5 +871,21 @@ class Cli(unittest.TestCase):
         self.assertIn("realwindow", out.stdout)
 
 
+class ReplayServerDefault(unittest.TestCase):
+    # 12-07: the old default was an out-of-tree copy without request_queue_size,
+    # whose refused bursts showed up as fake run-to-run variance in mover replays.
+    def test_default_is_this_checkouts_own(self):
+        sys.path.insert(0, str(GATE.parent))
+        import realsite_har
+        import store
+        repo = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as d:
+            server = store.Store(Path(d)).replay_server
+        self.assertEqual(server, repo / "tools/replay/server.py")
+        self.assertIn("request_queue_size = 256", server.read_text())
+        self.assertEqual(realsite_har.DEFAULT_SERVER, repo / "tools/replay/server.py")
+
+
 if __name__ == "__main__":
     unittest.main()
+

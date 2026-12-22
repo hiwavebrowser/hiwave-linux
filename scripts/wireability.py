@@ -131,7 +131,7 @@ def classify(fields: list[str]) -> dict[str, dict]:
     return out
 
 
-REFERENCE = Path("/home/petec/repos/hiwave/hiwave-macos/crates/rustkit-engine/src/lib.rs")
+REFERENCE = (Path.home() / "repos/hiwave/hiwave-macos/crates/rustkit-engine/src/lib.rs")
 
 
 def reference_can_set(fields: list[str]) -> dict[str, bool | None]:

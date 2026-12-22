@@ -28,7 +28,7 @@ Be kind. Be respectful. Assume good intentions. We're all here to build somethin
 
 ### 🐛 Report Bugs
 
-Found a bug? Please [open an issue](https://github.com/petecopeland/hiwave/issues/new) with:
+Found a bug? Please [open an issue](https://github.com/hiwavebrowser/hiwave/issues/new) with:
 - Steps to reproduce
 - Expected behavior
 - Actual behavior
@@ -37,7 +37,7 @@ Found a bug? Please [open an issue](https://github.com/petecopeland/hiwave/issue
 
 ### 💡 Suggest Features
 
-Have an idea? [Start a discussion](https://github.com/petecopeland/hiwave/discussions/new) or open an issue tagged with `enhancement`.
+Have an idea? [Start a discussion](https://github.com/hiwavebrowser/hiwave/discussions/new) or open an issue tagged with `enhancement`.
 
 ### 📖 Improve Documentation
 
@@ -283,7 +283,7 @@ Prefixes:
 
 ### 1. Open a Pull Request
 
-- Go to [GitHub Pull Requests](https://github.com/petecopeland/hiwave/pulls)
+- Go to [GitHub Pull Requests](https://github.com/hiwavebrowser/hiwave/pulls)
 - Click "New Pull Request"
 - Select your branch
 - Fill in the template
@@ -436,7 +436,7 @@ cargo doc --workspace --open
 
 ## Questions?
 
-- Open a [GitHub Discussion](https://github.com/petecopeland/hiwave/discussions)
-- Check existing [Issues](https://github.com/petecopeland/hiwave/issues)
+- Open a [GitHub Discussion](https://github.com/hiwavebrowser/hiwave/discussions)
+- Check existing [Issues](https://github.com/hiwavebrowser/hiwave/issues)
 
 Thank you for contributing to HiWave! 🎉

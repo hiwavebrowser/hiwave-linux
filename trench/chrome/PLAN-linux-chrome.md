@@ -1,8 +1,8 @@
 # Linux RustKit chrome: staged plan
 
 Owner: Talos. Review of record per stage: Castor (R1 at the exact head SHA). Merge: Atlas. A stage's author never merges it.
-Direction: Pete, 2026-11-06 ("Build the RustKit-drawn chrome on X11 at first opportunity"; "the story similar on Linux" to the macOS all-RustKit chrome).
-Status: S0 done (evidence below). **Flipping any Linux default waits for Pete's word.**
+Direction: the owner, 2026-11-06 ("Build the RustKit-drawn chrome on X11 at first opportunity"; "the story similar on Linux" to the macOS all-RustKit chrome).
+Status: S0 done (evidence below). **Flipping any Linux default waits for the owner's word.**
 
 ## Where Linux is today (corrects the earlier assumption, verbatim)
 
@@ -45,11 +45,11 @@ macOS first overlaid the chrome with `region = window - hole + overlays` (`A3-co
 | S2 | RustKit chrome view behind `HIWAVE_RUSTKIT_CHROME=1` (default off): `chrome.html` in a `RustKitView`, IPC both ways, xlib `place`/`keep_on_top`, XShape region with the page hole | Xvfb screenshot; default-off proof; non-X11 fallback; alpha gap in the PR body |
 | S3 | Region growth for overlays (dropdowns, find, palette, modals), keyboard routing (`take_keyboard`), hit-test through the shape, cursor; panels as lazy RustKit views | Xvfb interaction checks |
 | S4 | Chrome board on Linux: RustKit render of HiWave's own UI HTML vs Chromium 148 of the same HTML (pixelmatch port, `renders` baselines), alpha pixels masked; frame-time check | board numbers; **gates on Castor's L4/L5 glyph cache** (real text cost ~160 ms/frame on Linux today) |
-| S5 | Flip the default to the RustKit chrome with `HIWAVE_RUSTKIT_CHROME=0` as the escape hatch | **Pete's word only** |
+| S5 | Flip the default to the RustKit chrome with `HIWAVE_RUSTKIT_CHROME=0` as the escape hatch | **the owner's word only** |
 
 ## Method and constraints
 
-- Real-window checks run on a **private Xvfb** (`:99`, Ubuntu `xvfb` 2:21.1.18, apt-verified, unpacked without root; see `gate-runner/README.md` for the package, sha256 and recipe). Nothing appears on the live screen. The live display only if Pete says so.
+- Real-window checks run on a **private Xvfb** (`:99`, Ubuntu `xvfb` 2:21.1.18, apt-verified, unpacked without root; see `gate-runner/README.md` for the package, sha256 and recipe). Nothing appears on the live screen. The live display only if the owner says so.
 - Every harness or gate run sets `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` under a scratch dir: a test run never touches the saved profile or loads a saved session.
 - No live-site work. Logging is shapes-only (no query strings, no IPC bodies): the log helpers ported in S3 apply to everything new.
 - No environment-supplied script runs in the privileged chrome in a release build (macOS #907 R1 nit 2).

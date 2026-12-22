@@ -70,7 +70,11 @@ def run(cmd: list[str], label: str = "") -> tuple[int, str]:
     return code, "".join(lines)
 
 
+# The applier. Since the 2026-12 engine split its body is `apply_style_property_with_weight_impl` in
+# style_apply.rs, and `apply_style_property_impl` forwards to it; both names are matched and the
+# largest body is the applier (see `_applier_body`).
 APPLIER_FN = "fn apply_style_property_impl"
+APPLIER_RE = r"fn apply_style_property(?:_with_weight)?_impl"
 
 # ComputedStyle fields the layout reads that are ENGINE-INTERNAL STATE, not CSS properties: nothing in
 # the applier can set them because no author declaration maps to them. Each is set by the cascade or the
@@ -108,7 +112,7 @@ def _applier_body(engine: str) -> tuple[str, bool]:
     # first match scoped the body to that forwarder, which writes no field, so every field the layout
     # reads counted as unreachable (a whole-tree REGRESSION on every PR, 2026-11-09). The applier is
     # the definition with the largest body; a forwarder is never where a CSS arm lives.
-    starts = [m.start() for m in re.finditer(re.escape(APPLIER_FN) + r"\s*[(<]", engine)]
+    starts = [m.start() for m in re.finditer(APPLIER_RE + r"\s*[(<]", engine)]
     if not starts:
         print(
             f"WARNING: could not find `{APPLIER_FN}` - reachability is falling "
@@ -147,6 +151,7 @@ def _helper_bodies(applier: str, sources: dict) -> str:
     """
     names = set(re.findall(r"\b([a-z_][a-z_0-9]*)\(\s*(?:&mut\s+)?(?:style|s)\b", applier))
     names.discard("apply_style_property_impl")
+    names.discard("apply_style_property_with_weight_impl")
     out = []
     for text in sources.values():
         for name in names:
@@ -197,8 +202,11 @@ def reachability() -> dict:
         return {"error": "ComputedStyle not found"}
     fields = sorted(set(re.findall(r"pub ([a-z_0-9]+):", _brace_body(css_code, i))))
 
-    layout = "".join(p.read_text() for p in sorted(Path("crates/rustkit-layout/src").glob("*.rs")))
-    engine = Path("crates/rustkit-engine/src/lib.rs").read_text()
+    # rglob: both crates have subdirectories since the 2026-12 split (layout `paint/`, engine `css_values/`).
+    layout = "".join(p.read_text() for p in sorted(Path("crates/rustkit-layout/src").rglob("*.rs")))
+    # The applier moved out of lib.rs into style_apply.rs in that split.
+    _applier_file = Path("crates/rustkit-engine/src/style_apply.rs")
+    engine = (_applier_file if _applier_file.exists() else Path("crates/rustkit-engine/src/lib.rs")).read_text()
 
     read = [f for f in fields if re.search(r"\." + f + r"\b", layout)]
 
@@ -232,8 +240,8 @@ def reachability() -> dict:
     MUTATORS = "push|clear|insert|extend|remove|pop|truncate|retain|append|push_str|set|apply|reset"
     # What the applier delegates to is part of the applier: see `_helper_bodies`.
     engine_dir = Path("crates/rustkit-engine/src")
-    sources = {p.name: p.read_text() for p in sorted(engine_dir.glob("*.rs"))
-               if not p.name.endswith("_tests.rs")}
+    sources = {str(p.relative_to(engine_dir)): p.read_text() for p in sorted(engine_dir.rglob("*.rs"))
+               if not p.name.endswith("_tests.rs") and "tests" not in p.relative_to(engine_dir).parts[:-1]}
     scope = applier + "\n" + _helper_bodies(applier, sources)
 
     def _writes(f: str) -> bool:

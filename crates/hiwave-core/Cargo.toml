@@ -14,3 +14,5 @@ serde_json = { workspace = true }
 log = { workspace = true }
 url = { workspace = true }
 dirs = { workspace = true }
+# The network identity profile (docs/NETWORK_IDENTITY.md).
+rustkit-common = { path = "../rustkit-common" }

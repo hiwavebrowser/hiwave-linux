@@ -99,11 +99,11 @@ pub fn choose(window: &tao::window::Window) -> Engagement {
 pub fn create(
     window: &tao::window::Window,
     bounds: Bounds,
-    blocked_counter: Option<Arc<AtomicU64>>,
+    shield: (Arc<AtomicU64>, Arc<std::sync::atomic::AtomicBool>),
 ) -> Result<(Arc<RustKitView>, Instant), String> {
     let started = Instant::now();
     info!(?bounds.x, ?bounds.y, ?bounds.width, ?bounds.height, "RustKit content view: creating");
-    let view = RustKitView::with_shield_counter(window, bounds, blocked_counter).map_err(|e| e.to_string())?;
+    let view = RustKitView::content(window, bounds, shield).map_err(|e| e.to_string())?;
     info!(elapsed_ms = started.elapsed().as_millis() as u64, "RustKit content view: created");
     Ok((Arc::new(view), Instant::now()))
 }

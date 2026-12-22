@@ -2,7 +2,8 @@
 
 Batch 44 (develop 28c79bff) failed both checks seven times, and none of
 the seven was the engine's: the headless pins in `webview_rustkit.rs`
-(`content_thread_a_load_script_that_never_ends_is_stopped_at_the_15_s_budget_and_logged`
+(`content_thread_a_load_script_that_never_ends_is_stopped_at_the_15_s_budget_and_logged`, now
+`..._at_the_30_s_live_stop_and_logged` since #1612,
 and the `content_thread_after_a_budget_stop_*` ones) pass on that tree.
 
 - h19_spin waited for `Navigation finished` after the page's script
@@ -102,25 +103,25 @@ def status(d, check, name):
 
 # The order batch 44's h19_spin.app.log has: the content page's script
 # starts, the chrome's own load finishes beside it, and the page's stop
-# and load end come 15 s later.
+# and load end come 15 s later (30 s since #1612: the values below).
 H19_LOG = """\
 INFO rustkit_engine: Root box built total_children=1
 INFO rustkit_engine: Running page script source=inline#1 bytes=205
 INFO rustkit_engine: Running inline script of an HTML load source=inline#1 bytes=4954
 INFO rustkit_core: Navigation finished navigation_id=NavigationId(1) elapsed_ms=164
 WARN rustkit_engine::wgate: Content thread hold entry=load_html ms=164
-WARN rustkit_js::control: Watchdog: a script turn ran past its budget; interrupting it turn=1 ran_ms=15010 budget_ms=15000
-WARN rustkit_engine: Script stopped at the script budget source=inline#1 elapsed_ms=15010 late_ms=0
-INFO rustkit_core: Navigation finished navigation_id=NavigationId(2) elapsed_ms=16222
+WARN rustkit_js::control: Watchdog: a script turn ran past its budget; interrupting it turn=1 ran_ms=30010 budget_ms=30000
+WARN rustkit_engine: Script stopped at the live stop source=inline#1 elapsed_ms=30010 late_ms=0
+INFO rustkit_core: Navigation finished navigation_id=NavigationId(2) elapsed_ms=31222
 """
 
 
 def test_h19_reads_the_page_s_stop_not_the_chrome_s_load(tmp_path, monkeypatch):
     d = driver_at(tmp_path, monkeypatch, H19_LOG)
     d.h19_spin()
-    for name in ("the load finished within 45 s of the script's start",
-                 "the script was given its budget before it was stopped",
-                 "the window was not held much past the 15 s budget",
+    for name in ("the load finished within 60 s of the script's start",
+                 "the script ran to the live stop before it was stopped",
+                 "the page thread was not held much past the 30 s stop",
                  "the app log names the stopped script and how long it ran"):
         assert status(d, "h19_spin", name)[0] == "PASS", (name, status(d, "h19_spin", name))
 
@@ -129,13 +130,13 @@ def test_h19_still_fails_a_load_that_was_never_stopped(tmp_path, monkeypatch):
     log = H19_LOG.split("WARN rustkit_js::control")[0]
     d = driver_at(tmp_path, monkeypatch, log)
     d.h19_spin()
-    assert status(d, "h19_spin", "the load finished within 45 s of the script's start")[0] == "FAIL"
+    assert status(d, "h19_spin", "the load finished within 60 s of the script's start")[0] == "FAIL"
 
 
 def test_h19_still_fails_a_stop_before_the_budget(tmp_path, monkeypatch):
-    d = driver_at(tmp_path, monkeypatch, H19_LOG.replace("elapsed_ms=15010", "elapsed_ms=900"))
+    d = driver_at(tmp_path, monkeypatch, H19_LOG.replace("elapsed_ms=30010", "elapsed_ms=900"))
     d.h19_spin()
-    assert status(d, "h19_spin", "the script was given its budget before it was stopped")[0] == "FAIL"
+    assert status(d, "h19_spin", "the script ran to the live stop before it was stopped")[0] == "FAIL"
 
 
 I0A_LOG = """\
@@ -185,3 +186,37 @@ def test_i0a_close_still_opens_a_new_tab_while_the_script_runs(tmp_path, monkeyp
     d.i0a_close()
     keys = [argv for argv in d.sent if argv and argv[0] == "key"]
     assert any(argv[2] == 17 for argv in keys), "i0a_close no longer presses Cmd+T: %s" % keys
+
+
+def test_a_window_thread_hold_is_a_timing_row(tmp_path, monkeypatch):
+    # Report-only in the pre-merge smoke (smoke.py reads kind "timing"); still a FAIL row that gates elsewhere.
+    d = driver_at(tmp_path, monkeypatch, "INFO hiwave: Window thread held ms=480\n")
+    d.app = LogApp(None, tmp_path, None).start()
+    d.expect_no_hold("i0a_script", "while the script runs", 0)
+    row = [r for r in d.results if "never held" in r[1]][-1]
+    assert (row[2], row[5]) == ("FAIL", "timing"), row
+    hang = [r for r in d.results if "never hung" in r[1]][-1]
+    assert (hang[2], hang[5]) == ("PASS", None), hang   # 480 ms is not a hang
+
+
+def hang_row(tmp_path, monkeypatch, log):
+    d = driver_at(tmp_path, monkeypatch, log)
+    d.app = LogApp(None, tmp_path, None).start()
+    d.expect_no_hold("i0a_script", "5 s of the script running", 0)
+    return [r for r in d.results if "never hung" in r[1]][-1]
+
+
+def test_a_hold_of_two_seconds_or_more_is_a_gating_hang(tmp_path, monkeypatch):
+    row = hang_row(tmp_path, monkeypatch, "INFO hiwave: Window thread held ms=2400\n")
+    assert (row[2], row[5]) == ("FAIL", None), row
+
+
+def test_a_hold_still_going_at_the_end_is_a_gating_hang(tmp_path, monkeypatch):
+    row = hang_row(tmp_path, monkeypatch, "INFO hiwave: Window thread held ms=300\nINFO hiwave: Window thread holding ms=600\n")
+    assert (row[2], row[5]) == ("FAIL", None), row
+    assert "still held at the end" in row[3], row
+
+
+def test_a_hold_that_ended_under_two_seconds_is_not_a_hang(tmp_path, monkeypatch):
+    row = hang_row(tmp_path, monkeypatch, "INFO hiwave: Window thread holding ms=900\nINFO hiwave: Window thread held ms=1900\n")
+    assert row[2] == "PASS", row

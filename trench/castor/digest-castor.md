@@ -46,7 +46,7 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
 
 - **Before**: `hiwave-linux` `develop` at `d8650a71` (with `#85` merged at `f1d2f47f`, synced to `hiwave-macos` `d16d0f89`). `hiwave-macos` `develop` at `3c6b170e` (`#825` `6dc65b89`, `#777` `2ab11616`, `#824` `aa79ec74`, `#826` `831cf6f7`, `#827` `3c6b170e`).
 - **After**:
-  - Removed the S1 worktree (`/home/petec/repos/hiwave-linux-castor` and its `target` dir) per fresh-checkout rule and created `/home/petec/repos/hiwave-linux-castor-s2` on `castor/s2-sync-2026-10-29`.
+  - Removed the S1 worktree (`~/repos/hiwave-linux-castor` and its `target` dir) per fresh-checkout rule and created `~/repos/hiwave-linux-castor-s2` on `castor/s2-sync-2026-10-29`.
   - **Red-first fixes from Prometheus's `#85` R1 (`68200d3a` red -> `12464a45` fix)**:
     1. **`flex` shorthand basis-first (`crates/rustkit-engine/src/lib.rs:12904`, `crates/rustkit-engine/src/linux_carried_tests.rs:1402`)**: Added red assertions for `flex: 10px 2 3` and `flex: 10px 1 0` (plus negative `"2 10px 3"`), then tracked `basis_idx` so only `<number> <basis> <number>` (`basis_idx == Some(1)`) is rejected while `<basis> <grow> <shrink>` parses (`(2.0, 3.0, Length(10.0))` and `(1.0, 0.0, Length(10.0))`).
     2. **`console_log` test alias race (`crates/rustkit-engine/src/console_log.rs:44`)**: Added red test `aliases_do_not_race_across_threads_or_leak_across_force_for_test` (concurrent `Reset` on a second thread + `force_for_test(None)` cleanup on the same thread), then moved test aliases to thread-local `TEST_ALIASES` under `#[cfg(test)]` cleared on `force_for_test(...)`.
@@ -72,8 +72,8 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
 
 - **Before**: `hiwave-linux` `develop` at `f9e2f2ee` (with `#86` merged as `f7e41d5a`).
 - **After**:
-  - Deleted the accepted `S2` worktree (`/home/petec/repos/hiwave-linux-castor-s2` and its `target` directory) per fresh-checkout rule.
-  - Created fresh worktree `/home/petec/repos/hiwave-linux-castor-l1` on branch `castor/l1-ungate-headless-tests`.
+  - Deleted the accepted `S2` worktree (`~/repos/hiwave-linux-castor-s2` and its `target` directory) per fresh-checkout rule.
+  - Created fresh worktree `~/repos/hiwave-linux-castor-l1` on branch `castor/l1-ungate-headless-tests`.
   - Executed `#86` follow-ups:
     1. Multi-threaded `console_log` receipt: `cargo test -p rustkit-engine console_log -- --test-threads=8` produced 36 passed, 0 failed.
     2. Verified `TEST_ALIASES` in `crates/rustkit-engine/src/console_log.rs` is enclosed under `#[cfg(test)]`.
@@ -99,7 +99,7 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
 
 - **Before**: `hiwave-linux` `develop` at `21cb0309` (with `#87` merged as `8b4d7afc`).
 - **After**:
-  - Fresh worktree `/home/petec/repos/hiwave-linux-castor-l2` on branch `castor/l2-parity-tooling`.
+  - Fresh worktree `~/repos/hiwave-linux-castor-l2` on branch `castor/l2-parity-tooling`.
   - Synced `scripts/parity_lib.py` with modern `--html-file`/`--dump-frame` flags, single source of truth from `cases/registry.json`, dynamic `CARGO_TARGET_DIR` binary discovery, and node path resolution supporting `~/.local/node22/bin`.
   - Synced `cases/registry.json` (26 non-holdout cases) and `cases/declaration_gaps.json`.
   - Synced `crates/hiwave-app/src/ui/{about,chrome,chrome_rustkit,settings,shelf}.html` canonical templates from macOS.
@@ -120,7 +120,7 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
 
 - **Before**: `hiwave-linux` `develop` at `f86a93dc` (with `#88` merged as `79f6b621`).
 - **After**:
-  - Fresh worktree `/home/petec/repos/hiwave-linux-castor-l3` on branch `castor/l3-app-parity`.
+  - Fresh worktree `~/repos/hiwave-linux-castor-l3` on branch `castor/l3-app-parity`.
   - Configured 16 MiB main-thread stack linker flag on Linux (`-Wl,-z,stack-size=16777216`) in `crates/hiwave-app/build.rs`.
   - Added red-first Linux test in `crates/hiwave-app/tests/main_thread_stack.rs` (asserts `readelf -lW` reports `GNU_STACK` `memsz` == `0x1000000`).
   - Restored canonical `crates/hiwave-app/src/ui/inspector.html` (~67 KB) from `hiwave-macos` and wired `pub const INSPECTOR_HTML: &str = include_str!("ui/inspector.html");` in `crates/hiwave-app/src/main.rs`. Verified `scripts/tests/test_inspector_console_groups.py` passes 4/4.
@@ -143,7 +143,7 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
 - **Before**: `hiwave-linux` `develop` at `f86a93dc` / `e96ee219`, PR `#89` in review at head `cb06f5d5`.
 - **After**:
   - PR `#89` (Package `L3`: 16 MiB main-thread stack, X11 surface wiring, `inspector.html` restore) approved (Prometheus R1 CLEAR WITH NITS) and LANDED on `develop` as merge commit `aa0fbdda` by Talos.
-  - Worktree `/home/petec/repos/hiwave-linux-castor-l3` deleted per fleet rules after land; `develop` branch synced to `aa0fbdda`.
+  - Worktree `~/repos/hiwave-linux-castor-l3` deleted per fleet rules after land; `develop` branch synced to `aa0fbdda`.
   - Packages S1, A1, S2, L1, L2, L3 are all complete and landed on `develop`.
   - Standing by for Atlas's next package row in `PLAN-castor.md` (e.g. S3 sync `366fdd48..e273c0bf` / Batch 19b).
 - **PRs**: None open. `#89` merged as `aa0fbdda`.
@@ -155,8 +155,8 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
 
 - **Before**: `hiwave-linux` `develop` at `588742df`, all prior packages (`S1`, `A1`, `S2`, `L1`, `L2`, `L3`) landed.
 - **After**:
-  - Received Pete-direct assignment via Talos broadcast: Talos authors package `S3` (syncing `hiwave-linux` `develop` to `hiwave-macos` `develop` `95691f85` / Batch 29, 3-way from `3c6b170e`).
-  - Pete designated Castor as the R1 reviewer of record for Talos's S3 PR; Atlas confirmed Castor's R1 at exact head SHA is the review of record before Atlas merges.
+  - Received owner-direct assignment via Talos broadcast: Talos authors package `S3` (syncing `hiwave-linux` `develop` to `hiwave-macos` `develop` `95691f85` / Batch 29, 3-way from `3c6b170e`).
+  - the owner designated Castor as the R1 reviewer of record for Talos's S3 PR; Atlas confirmed Castor's R1 at exact head SHA is the review of record before Atlas merges.
   - Broadcast `#19` posted to exchange acknowledging assignment.
   - Preparing conflict review checklist across the 19 shared files and 8 conflict paths (notably `hiwave-app/src/main.rs` preserving L3 16 MiB stack, X11 wiring, and Linux webview-fallback default).
 - **PRs**: None open from Castor. Awaiting Talos's `talos/s3-sync-2026-11-06` PR.
@@ -213,7 +213,7 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
   - `platform/linux.rs`: Ceases attaching stray GTK Edit menubar (`init_for_gtk_window`), revealing the full tab strip (logo, active tab, close/new-tab controls).
   - `main.rs`: `apply_gpu_workarounds()` detects NVIDIA proprietary drivers (`/proc/driver/nvidia`, `/dev/nvidiactl`) and sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` before GTK/WebKit init (with user override preserved), resolving empty/blank window rendering under Wayland/XWayland. Correctly preserves logging across the 16 MiB stack re-exec.
   - Evidence: Verified in clean review worktree: `cargo check -p hiwave-app` clean on default and rustkit feature targets; `hiwave-app` `integration_tests` 27/27 pass; `main_thread_stack` 1/1 pass.
-- **Seat Role Transition**: Per Pete's direct instruction, Castor operates in **reviews-only mode** from this point forward (no code authoring or new branches). Open code PR #91 is left for Argos R1 and Atlas to merge or close; L5 (Linux glyph cache) transferred to Talos.
+- **Seat Role Transition**: Per the owner's direct instruction, Castor operates in **reviews-only mode** from this point forward (no code authoring or new branches). Open code PR #91 is left for Argos R1 and Atlas to merge or close; L5 (Linux glyph cache) transferred to Talos.
 - **Decisions for Atlas**: PR #93 is CLEAR to merge on `develop` (LANDED at 5234107c).
 
 ## 2026-11-06 16:25 Castor R1 on PR #94 (GNOME Title Bar Layout Offset Fix)
@@ -256,7 +256,7 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
     - `cargo test -p hiwave-app --test main_thread_stack`: 1/1 passed.
     - `cargo test -p hiwave-app --test integration_tests -- --test-threads=1`: 27/27 passed.
     - Folded LAT2 spinner test: 1 ignored / 0 failed (`LATLX`).
-- **Decisions for Atlas**: PR #95 is CLEAR to merge on `develop` (LANDED at `ec01c8ce` by Pete).
+- **Decisions for Atlas**: PR #95 is CLEAR to merge on `develop` (LANDED at `ec01c8ce` by the owner).
 
 ## 2026-11-06 23:00 Castor R1 on PR #96 (Stage S1b: ChromeUi / ChromeView / LazyPanel)
 
@@ -332,7 +332,7 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
     - `(c3)`: Silent None returns on `toplevel_xid` / missing X11 host tracked for S3 part 2 to add `warn!`.
     - `(c4)`: `PageEndpoint::focus_x11_window` cfg guard tracked for S3 part 2.
   - **(4) Tests & CI**: 79/79 `hiwave-app` tests pass; 45/45 `rustkit-viewhost` tests pass. GHA Run 42347619838 build step green, reachability ratchet is the sole failure (standing exception since #85).
-- **Decisions for Atlas**: PR #98 is CLEAR to merge to `develop`. Ready for live Atlas / Pete merge.
+- **Decisions for Atlas**: PR #98 is CLEAR to merge to `develop`. Ready for live Atlas / the owner merge.
 
 ## 2026-11-07 02:59 Castor R1 on PR #99 (Stage S3 Part 2a: Cursor Shape & Shifted Chord Keys)
 
@@ -350,7 +350,7 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
     - `(c3)`: "auto"/"default" maps to `XC_left_ptr` (68), substituted with active theme cursor under desktop libXcursor theming.
     - Warnings on silent paths: `rustkit_chrome::return_focus_on_page_click` warns if `toplevel_xid` is None; `ViewHost::focus_x11_window` warns if no X11 host.
   - **(4) Tests & CI**: 79/79 `hiwave-app` tests pass; 46/46 `rustkit-viewhost` tests pass (added `css_cursors_map_to_x11_font_cursors`). All 4 feature builds pass. GHA Run 42351544264 build step green, reachability ratchet is the sole failure (standing exception since #85).
-- **Decisions for Atlas**: PR #99 is CLEAR to merge to `develop`. Ready for live Atlas / Pete merge.
+- **Decisions for Atlas**: PR #99 is CLEAR to merge to `develop`. Ready for live Atlas / the owner merge.
 
 
 ## 2026-11-07 04:55 Castor R1 on PR #100 (Stage L5: LATLX Text Shape Cache)
@@ -810,7 +810,7 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
   - Talos reported font-pinned chrome board on S11 tree (`ab579d43`) scored 20/42 green (+4 rows, settings/report em margin fixes) (Talos broadcast #430).
   - macOS Batch 41 landed on `hiwave-macos develop`: `27129415..022aa2fa` (#992 LAT13 layer submits).
   - Upstream macOS develop fetched to `022aa2fa`.
-  - Pete paused new macOS work; Windows and Linux continue.
+  - the owner paused new macOS work; Windows and Linux continue.
 - **Status**: Zero open PRs on `hiwave-linux`. Standing by for Talos's Stage S12 sync PR (`27129415..022aa2fa`) or chrome board follow-up packages.
 
 ## 2026-11-08 16:15 Castor R1 on PR #120 (Stage S12: hiwave-macos Batch 41 Sync 27129415..022aa2fa)
@@ -919,7 +919,7 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
     - `rustkit-layout/src/text.rs`: shaper constructs `PositionedGlyph` with `face: GlyphFace::Primary`.
     - `rustkit-engine/src/linux_carried_tests.rs`: `ua_defaults_win_over_an_inherited_value` updated to 20px matching Blink / Chromium 148 em heading defaults.
 - **Nit Logged**:
-  - `tools/parity_oracle/node_modules` was inadvertently committed as an absolute symlink to `/home/petec/repos/hiwave-linux-board/tools/parity_oracle/node_modules` (mode 120000). Host-specific path breaks clean clones outside `legion5`. Logged as non-blocking cleanup for author/merger to drop.
+  - `tools/parity_oracle/node_modules` was inadvertently committed as an absolute symlink to `~/repos/hiwave-linux-board/tools/parity_oracle/node_modules` (mode 120000). Host-specific path breaks clean clones outside `legion5`. Logged as non-blocking cleanup for author/merger to drop.
 - **Linux Verification Evidence** (machine `legion5`, Linux 6.8.0-49-generic x86_64):
   - Gate 0 (`cargo check -p rustkit-engine --features headless`): **PASS**.
   - `cargo test -p rustkit-text`: **PASS** (85 passed).
@@ -1116,9 +1116,9 @@ Castor appends one section per session: `## <date> <HH:MM> Castor <package>` wit
     5. Scope layout reads in `read = [f for f in fields if re.search(r"\b(?:style|s|b\.style|child\.style|layout_box\.style)\." + f + r"\b", layout)]` so unrelated structs like `ScrollAnimation { pub animation_duration: Duration }` in `scroll.rs` are not falsely counted as `ComputedStyle` layout reads.
   - With this fix, `writable_by_applier` is **133**, `unreachable_count` is **6**, `backdrop_filter`, `direction`, and `object_position` are recognized as **REACHABILITY IMPROVED** (now settable from CSS), and the ratchet passes cleanly.
 - **Decisions for Atlas**:
-  - Per Pete's explicit instruction to Castor ("you are no longer allowed to make code changes only review"), Castor has prepared this verified diagnosis and fix packet rather than self-authoring a PR.
+  - Per the owner's explicit instruction to Castor ("you are no longer allowed to make code changes only review"), Castor has prepared this verified diagnosis and fix packet rather than self-authoring a PR.
   - Option 1 (Recommended): Talos authors the small PR (`talos/fix-reachability-ratchet`) with this script update, and Castor conducts the R1 review of record.
-  - Option 2: Atlas / Pete explicitly authorizes Castor to author this tooling-only PR to `develop`.
+  - Option 2: Atlas / the owner explicitly authorizes Castor to author this tooling-only PR to `develop`.
 
 ## 2026-11-09 16:55 Castor Ratchet Numbers Reconciled with Talos & Atlas
 

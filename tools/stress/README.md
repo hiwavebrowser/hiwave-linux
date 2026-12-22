@@ -1,6 +1,6 @@
 # Stress category: Speedometer, MotionMark, JetStream
 
-A separate measurement category (Pete, 2026-11-11). Three public benchmark
+A separate measurement category (owner, 2026-11-11). Three public benchmark
 suites, pinned, served from this machine only, scored per binary. Its
 numbers live in their own report (`report.py`); they are not part of the
 chrome board, RS1, WPT or the parity campaign.
@@ -25,7 +25,11 @@ Full shas, licences and build notes are in `pins.json`.
   page it serves (the checkout on disk is not edited, and `run.py` refuses a
   checkout that is dirty or off its pin). It wraps the suite's own client
   callbacks and POSTs progress, errors and the result to the serving origin.
-- `report.py`: median, min-max and N per suite, and base vs candidate.
+- `report.py`: median, min-max and N per suite, and base vs candidate;
+  `--paired` and `--make-control` for paired sessions.
+- `paired.py`: one paired session (base and candidate interleaved by round).
+- `controls/`: base-vs-base controls, one per suite, engine and machine.
+- `census2x.py`: the fourth suite, our own pages (below).
 
 ## Commands
 
@@ -45,11 +49,50 @@ python3 tools/stress/run.py --suite speedometer --engine hiwave-headless --binar
 CFT="<repo>/.browsers/chrome/mac_arm-148.0.7778.216/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
 python3 tools/stress/run.py --suite speedometer --engine chrome --binary "$CFT" --label cft148
 
+# Ladybird reference (a release build from source; headless, loopback-only sandbox over its whole
+# process tree). The binary is --binary or STRESS_LADYBIRD; the record's `ladybird_build` (commit,
+# preset, CMake options, compiler) comes from build-receipt.json above the binary, or STRESS_LADYBIRD_RECEIPT
+STRESS_LADYBIRD="<Ladybird.app>/Contents/MacOS/ladybird" python3 tools/stress/run.py --suite motionmark --engine ladybird
+
 # Report
 python3 tools/stress/report.py                          # median, min-max, N
 python3 tools/stress/report.py --subs                   # with per-subtest medians
 python3 tools/stress/report.py --compare develop cand   # exit 1 on a regression
 ```
+
+Paired sessions (perf-measurement track, Step 4): base and candidate interleaved
+by round, judged on the per-round paired difference against a base-vs-base
+control from the same machine:
+
+```bash
+# one session: 5 rounds, base first in odd rounds, candidate first in even ones
+python3 tools/stress/paired.py --suite speedometer --engine hiwave-headless \
+    --base base/parity-capture --cand cand/parity-capture --pairs 5 --session b167 --out runs -- --env HIWAVE_NESTED_CONTEXTS=1
+# the verdict: score regression below -max(1%, the control's score range);
+# a workload is a mover only outside the control's per-round range
+python3 tools/stress/report.py --paired base-b167 cand-b167 \
+    --control tools/stress/controls/speedometer-hiwave-headless-aftermath.json runs
+# a control: one binary under two labels, interleaved (10 rounds), on the machine that will use it
+python3 tools/stress/report.py --make-control ctlA ctlB --host-name aftermath \
+    --control-out tools/stress/controls/<suite>-<engine>-<host>.json <runs>
+```
+
+`controls/` holds the committed controls. A control applies only on the machine
+it was made on: run.py records `host.hw_id`, an HMAC-sha256 of the platform id
+keyed with a random salt made once per machine and kept only on it
+(`~/.config/hiwave/hwid-salt`, mode 600; never copy or commit it; a salt file
+with another mode or not 64 hex digits is not used, and the run records no
+`hw_id` and says why in `hw_id_problem`), so the same
+machine keeps its id and the id cannot be linked to the platform id elsewhere.
+The report refuses another machine's control; an OS update
+since the control is a warning. Records older than `hw_id` match on the model
+(cores, architecture) with a warning. paired.py labels each session
+`base-<session>` / `cand-<session>`, and the report refuses a label whose round
+was recorded twice or an arm run with two binaries (two sessions mixed). The
+Speedometer control on Aftermath (2026-12-02, develop a6500714, 10 pairs): score
+per round -0.45..+0.47%; most workloads within +-1.5%, Angular -3.2..+6.2% and
+ES6-Webpack -7.8..+3.9%. MotionMark and JetStream controls accumulate from the
+nightly's head-vs-head control run (`~/periodic/control.jsonl` on Aftermath).
 
 Finding where a suite stops:
 
@@ -97,6 +140,47 @@ at a time, and none beside a cargo job. Do not `nice` a suite run: a niced
 run measures the scheduler, not the browser (builds are niced; benchmarks
 are not).
 
+None beside a CI job either, and that is read from the CI runners' own job
+records, not sampled (CI-OVERLAP-DETECT: a 7 s compile between two 5 s
+samples went unseen twice on 2026-12-17). Each runner writes one
+`_diag/Worker_<YYYYMMDD-HHMMSS>-utc.log` per job, named for its start and
+last written at its end; `ci_windows.py` lists the jobs whose span meets a
+window (`--from`/`--to`, epoch seconds; exit 1 when there is one, 2 when the
+records cannot all be read). `HIWAVE_CI_DIAG` names the runners' `_diag`
+folders (':'-separated, globs allowed). It fails closed: a named folder that
+is missing or has no listener log (`Runner_*-utc.log`: a live runner always
+keeps one there, so an empty folder or a runner's root fails too), a glob that
+finds none, a folder that cannot be listed and searched, a record that cannot
+be inspected or has no real date in its name, or any other error is exit 2,
+never "no CI". A runner's newest record without its closing `Job completed.`
+line, written in the last two minutes, is a job still running and counts
+until now (a running job's log is written only about every 10 s). A job on a
+runner with the pre-job hook works in two spans: from its arrival to the
+hook's start (the runner downloads and unpacks the job's actions before the
+hook runs), which always counts, and from the hook's release to its end. While
+the hook holds the job (a live process whose command is the hook) nothing else
+counts; a hook that cannot be shown to hold it (its process gone or not the
+hook, no finish line) leaves the job counted from arrival to end. Every record
+carries `ci_overlap` (the jobs, each with its `spans`; `[]` none; `null` when
+the check was not made), and `report.py` leaves a run with any out, or with
+`null`, and counts both in `disc` (the `null` ones also in `ci?`, labelled "ci
+not checked"); `run.py` never stops on a failed check, it keeps the record.
+
+On Aftermath, `scripts/gate/gate_busy.sh` (deployed as `~/gate_busy.sh`) runs
+the same check over each timed run's window when its watch stops, so the
+gate's timed stages, the c2x passes and the periodic runs set such a run aside
+too, and set it aside when the check cannot be made. Its host values (the
+runner folders, the runners' account) come from a host-local file, not the
+repo (see the script's header).
+
+**Fail closed can starve the measurements.** A runner removed or re-registered
+while `HIWAVE_CI_DIAG` still names it, a glob that stops matching, one stray
+bad `Worker_` record, or records the measuring account cannot search make
+every run "not checked": the gate sets each aside and `report.py` scores none
+until the setting is fixed. Each such run is logged, and the gate job prints
+`CI NOT CHECKED: N timed runs since HH:MM ...` in its summary
+(`gate_ci_unchecked_summary`), so a day of them is seen that day.
+
 ## The run record
 
 One JSON file per run in `--out` (default `~/zg-measure/stress-runs`):
@@ -105,7 +189,7 @@ One JSON file per run in `--out` (default `~/zg-measure/stress-runs`):
 the page threw or logged with `console.error`), `last_progress`,
 `log_findings` (lines of the app's log that say a script was stopped or the
 process died), `engine_errors`, `engine_errors_refused`, `frames`,
-`off_machine`, `offline_checks`,
+`off_machine`, `offline_checks`, `ci_overlap`,
 `engine_flags` and, when the run did not finish, `log_tail`.
 
 `errors` is what the page heard: the window's `error` and
@@ -144,7 +228,7 @@ at the suite without it) and under the offline checks' own settings.
 | suite | variable | why |
 |---|---|---|
 | motionmark | `HIWAVE_NESTED_CONTEXTS=1` | MotionMark's runner loads each test in an iframe and waits for its `load` event. The engine issues no request for a frame unless nested browsing contexts are on (off by default), so without the flag the suite never starts. |
-| speedometer | `HIWAVE_NESTED_CONTEXTS=1` | The same: Speedometer 3.1 runs every workload in an iframe. Without the flag a headless run reports `client-ready` and then idles until its timeout (legion5, 2026-11-30; the batch gate passed the flag itself, so the Mac never hit it). |
+| speedometer | `HIWAVE_NESTED_CONTEXTS=1` | The same: Speedometer 3.1 runs every workload in an iframe. Without the flag a headless run reports `client-ready` and then idles until its timeout (a Linux lane machine, 2026-11-30; the batch gate passed the flag itself, so the Mac never hit it). |
 
 JetStream and the control page get none. Speedometer scores are comparable across the change: the batch gate's runs always passed the flag, and a direct `run.py` Speedometer run without it never produced a score (it idled to its timeout), so no earlier record needs rebasing.
 
@@ -189,6 +273,24 @@ how. How each engine is observed:
   log has no `net start` line for the runner page, or whose app did not
   start with `Chrome: RustKit`, is `invalid` (`unobserved`). The request
   log costs a log line per request, on both arms alike.
+- **every sandboxed engine** (hiwave, hiwave-headless, ladybird): after the
+  run, the kernel's sandbox deny log (`log show`, sender `Sandbox`,
+  `network-outbound`) is read for the run's window. Any refused outbound
+  connect from a process of the run's tree (the main process and every
+  helper seen while it lived) makes the run `invalid`, listed under
+  `off_machine.sandbox_denials`. The log is trusted only when this run's
+  canary (a connect to TEST-NET-3 under the same profile, outside the run's
+  tree) is itself seen refused there; then `offline_checks` lists
+  `sandbox deny log (canary seen)`. When the canary is not seen (the log
+  cannot be read, or the machine does not report sandbox denials, as on
+  some laptops) the check says nothing either way and is not listed.
+  Measured 2026-12-17 on aftermath: the kernel logs no deny for this
+  profile's refused connects (the canary's connect fails with EPERM and no
+  `network-outbound` line appears; SBPL refuses `(with report)` on a deny),
+  so there the check is never listed and costs its canary wait
+  (`DENY_CANARY_WAIT_S`). The Ladybird control is caught by its own log
+  instead: `--suite control --engine ladybird` ends `invalid` with
+  `engine_log_urls: 203.0.113.1`.
 - **positive control**: `--suite control` serves a page that tries one
   off-machine fetch (TEST-NET-3) and then reports a score. It must end
   `invalid` on every engine; run it when the harness or the app's logging
@@ -234,9 +336,39 @@ wake on it), so headless load-to-script latencies (`scripts/diagnose.py`,
 `tools/parity_oracle/img_load_log.mjs`) can move by up to one 50 ms tick
 against earlier runs.
 
+**No timer horizon (TOPLEVEL-CLOCK-REAL).** Before #1637 the engine ran a
+page's timers ahead after `load` on a virtual clock up to `--timer-horizon-ms`
+(5 s by default, the app's too): at top level, 2.5 s of a page's timed work
+after `load` ran in 1-2 ms of real time, and `performance.now()` jumped with it
+(`docs/diagnostics/2026-12-03/toplevel_clock_real/findings.txt`). An iframe
+had no such pass. Since #1637 a live page (the app's content views,
+`parity-capture --live-ms`) has no horizon; a capture without `--live-ms`
+keeps the 5 s as its settle. `run.py` starts the headless engine with
+`--timer-horizon-ms 0`, so every timer and frame waits for real time, and
+records it (`timer_horizon_ms`). `report.py` labels a headless record without
+the field `<label> (pre-fix clock)` and never compares it with a later one.
+A paired session (`--paired`, `--make-control`) keeps its labels as recorded,
+so a session taken before the fix still pairs within itself; arms from both
+sides of the fix are NOT ONE SESSION. A control says which clock its runs had
+(`clock`; the committed controls predate the field and count as `pre-fix`),
+and a session held to a control from the other clock gets a warning to remake
+it.
+The app's webview runs on the engine's live horizon (`LIVE_TIMER_HORIZON_MS`,
+0 since #1637), so the app and a headless run keep the same clock after
+`load`. App records carry `timer_horizon_ms` too (`run.APP_TIMER_HORIZON_MS`),
+and an app record without it is labelled pre-fix the same way: that is every
+app run before #1637, and also any app run taken between #1637 and the change
+that added the field (CLOCK-FOLLOWUP).
+
+Figures taken before #1637 (scores, timings and latencies after `load` in
+this file's history, the committed controls, and the diagnostics they cite)
+are pre-fix-clock figures: a page's timers and frames after `load` ran ahead
+of real time, so anything a page timed across them read short. They stand
+as receipts of their date; compare new runs only with runs taken since.
+
 ## Raising the live-turn watchdog (blocker hunts only)
 
-Since 2026-11-21 (Pete) a running live script is stopped at 30 s (`rustkit_engine::LIVE_SCRIPT_STOP_MS`,
+Since 2026-11-21 (owner) a running live script is stopped at 30 s (`rustkit_engine::LIVE_SCRIPT_STOP_MS`,
 `EngineConfig::live_script_stop_ms`; the app and parity-capture with `--interrupt-scripts`), apart from
 the turn's 5000 ms allowance of script time (`EngineConfig::live_turn_budget_ms`), which only decides
 whether another callback starts in the turn (frame pacing). Until then the allowance was also the stop:
@@ -283,3 +415,58 @@ Real-window runs check that the seat is idle (HID idle >= 180 s) when they
 take the lock, waiting for it if need be, and once more immediately before
 the app starts, after the load wait. There is no time-of-day rule: the
 owner removed the evening no-window rule on 2026-11-16.
+
+## Census2x: our own pages, 2x the heaviest site
+
+The design is `docs/design/CENSUS2X_BENCH.md`. The pages are generated, not pinned:
+`tests/stress/census2x/generate.js` (node) writes them from `targets.json` and its seed under
+`$STRESS_SUITES/census2x/<page-set sha>/`, and the page-set sha stands in for the pin. The pages
+time themselves (`bench.js`, performance.now(), phase by phase) and post each run's record to this
+server as progress (`c2x-run`); `census2x.py` turns the records into the result.
+The result carries the page set's sha (`page_set`) and the git tree of `tests/stress/census2x` it
+came from (`page_set_tree`, `+dirty` for uncommitted changes), and the verdict line prints both
+(`pages <sha> (tree <tree>)`). When they differ between two results the pages changed, so a score
+move between them is not an engine move.
+
+```bash
+python3 tools/stress/run.py --suite census2x --engine chrome --binary "<CfT 148>" --quick
+python3 tools/stress/run.py --suite census2x --engine hiwave-headless --binary target/parity/parity-capture \
+    --quick --chrome-ref <chrome census2x result>.json
+python3 tools/stress/run.py --suite census2x --engine hiwave-headless --binary <parity-capture> --counters
+python3 tools/stress/run.py --suite census2x --engine hiwave-headless --ab <base> <head> --chrome-ref <chrome>.json
+python3 tools/stress/run.py --suite census2x --engine ladybird --quick --chrome-ref <chrome>.json
+```
+
+- Ladybird (`--engine ladybird`) takes `--chrome-ref` like the HiWave engines, but not `--counters`
+  or `--ab`. On Aftermath the c2x job records whether the Ladybird build is there (`ladybird.txt`,
+  with its commit); it does not run it on every pass. A weekly job does (Sundays from 03:00, queued by
+  the c2x trigger behind any gate, same idle and CI rules as a pass): one census2x quick run against the
+  newest Chrome reference and one MotionMark run.
+
+- `--quick` (the default): 1x and 2x, 3 iterations. `--full`: every scale, 10 iterations.
+  `--counters` (HiWave): 1x once, each page top-level with `HIWAVE_BENCH_HOOKS=1` and `RUSTKIT_WORK_COUNTERS=1` (the engine's `window.__hiwaveBench.snapshot()` reads the work counters); a counter pass,
+  never scored. `--only svg-inline` (or a page file stem) runs part of the set.
+- The result opens with a flat `summary` block whose keys are a contract (`census2x.py` lists them;
+  the Aftermath c2x job reads them): `score`, `totals`, `cold`, `status`, `broken`, `flags`, the
+  build, page set, mode and machine. The detail follows under `census2x`.
+- `score` = 100 x geomean over the 2x pages of (Chrome warm ms / this engine's), pages broken on
+  either side left out and listed. It needs `--chrome-ref`, which is refused (exit 2) when that
+  result ran another page set.
+- An engine launch runs at most five runs of one page file: HiWave allows a page 500
+  script-initiated requests in its life (rustkit-net `FetchLimits`), shared with its frames, and a
+  run posts about 50 times. Warm times leave out a launch's first run. A page that posts nothing
+  for 60 s is a HANG in its last phase, an engine that exits a CRASH; the next launch goes on from
+  the next run, and a page file that loses two launches is left (NOT RUN, `census2x_abandoned`).
+  A script-mode page that breaks is retried at half the size, one launch each, until one passes
+  (`last_passed_n`, `first_broke_n`).
+- Clock check: the page posts right before and right after each timed span, each post carrying the
+  page clock as it went and as the post before it returned, and the server stamps every arrival on
+  its own clock. A post arrives between its going and its return, so if the page clock keeps time,
+  the server's gap between a span's two posts lies inside the range the page clock gives (start
+  post back to end post going, at least; start post going to end post back, at most). A slow post
+  widens the range; a page clock running fast or slow falls outside it. Per phase (scroll steps
+  summed), a gap outside the range by more than max(5%, 2 ms) is CLOCK SUSPECT, and the run's
+  score is void (`score_void`, `clock_suspect`). `Date.now()` rides along for diagnosis only.
+- Exit code: 0 the set ran (broken pages are in the summary), 1 the run failed (hung, crashed or
+  timed out past the relaunches), 2 it could not start.
+

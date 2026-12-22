@@ -36,3 +36,11 @@ def test_the_captured_output_still_parses_into_per_binary_failures(capsys):
 def test_the_phase_length_is_recorded():
     cm.run([sys.executable, "-c", "pass"], "x")
     assert cm.run.last_seconds >= 0
+
+
+if __name__ == "__main__":
+    # CI runs each guard as `python3 <file>`: without this the file defines its tests and runs none.
+    # These take pytest fixtures (capsys, tmp_path), so pytest is the runner.
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))

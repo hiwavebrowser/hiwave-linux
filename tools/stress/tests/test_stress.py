@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 
 import pytest
@@ -25,7 +26,9 @@ import run  # noqa: E402
 def record(tmp, suite, label, score, n, status="ok", partial=False, load=2.0, budget=None, low_fps=None, complexity=None):
     r = {"schema": 1, "suite": suite, "engine": "hiwave", "label": label, "status": status, "score": score,
          "partial": partial, "binary_sha1": label * 5, "suite_sha": "0" * 40, "wall_s": 60.0,
-         "load_avg_before": [load, 2.0, 2.0], "sub_scores": {}, "live_turn_budget_ms": budget}
+         "load_avg_before": [load, 2.0, 2.0], "sub_scores": {}, "live_turn_budget_ms": budget,
+         # An app record from after TOPLEVEL-CLOCK-REAL (run.timer_horizon_ms).
+         "timer_horizon_ms": 0}
     if low_fps is not None:
         # reporter.js's MotionMark frames: the ramp's complexity steps, lowest first.
         r["frames"] = {"Multiply": {"steps": [{"from": 1, "to": 5, "fps": low_fps}, {"from": 5, "to": 40, "fps": low_fps - 5}]}}
@@ -530,6 +533,20 @@ def test_a_raised_turn_budget_raises_the_job_queue_budget_with_it(tmp_path):
     assert budget(run.headless_argv(pathlib.Path("pc"), "http://127.0.0.1:1/", tmp_path, 60, 5000)) == 15000
 
 
+def test_a_headless_run_runs_no_timer_ahead_of_real_time_and_its_record_says_so(monkeypatch, tmp_path):
+    # TOPLEVEL-CLOCK-REAL (docs/diagnostics/2026-12-03/toplevel_clock_real): after `load` the engine ran up
+    # to 5 s of a top-level page's timers and animation frames in about 0 ms of real time (its timer
+    # horizon), and performance.now() jumped with them: a 1000 ms deadline loop, 60 frames and a 500 ms
+    # timeout all finished in 1-2 ms of real time. A stress or Census2x run times its page on that clock,
+    # so the headless engine runs with no horizon: every timer waits for real time, as in an iframe and in
+    # Chrome. The record says which horizon a score was taken with; one without the field is from before.
+    # Runs in: python3 -m pytest tools/stress/tests -q (CI: scripts/tests/test_stress_tool.py).
+    argv = run.headless_argv(pathlib.Path("pc"), "http://127.0.0.1:1/", tmp_path, 60, None)
+    assert argv[argv.index("--timer-horizon-ms") + 1] == "0", argv
+    code, rec = run_with_fake_engine(monkeypatch, tmp_path / "h0", "")
+    assert code == 0 and rec["timer_horizon_ms"] == 0, rec
+
+
 def test_a_raised_budget_run_never_enters_a_default_comparison(tmp_path):
     # Same suite, engine and label: a raised-budget run is still not folded into the default median.
     record(tmp_path, "motionmark", "base", 100.0, 0)
@@ -543,6 +560,63 @@ def test_a_raised_budget_run_never_enters_a_default_comparison(tmp_path):
                        capture_output=True, text=True)
     rows = json.loads(p.stdout)
     assert [(r["label"], r["n"], r["median"]) for r in rows] == [("cand", 2, 5000.0)], rows
+
+
+def test_a_headless_score_from_before_the_clock_fix_is_labelled_and_never_compared_with_one_after(tmp_path):
+    # TOPLEVEL-CLOCK-REAL: a hiwave-headless record without `timer_horizon_ms` was taken with the engine's
+    # 5 s load horizon, whose top-level page clock jumped at the load. Its scores are reported under the
+    # label with " (pre-fix clock)" after it, apart from runs with the field, and a comparison never
+    # mixes the two. Chrome's records are untouched (the app's: the next test).
+    # Runs in: python3 -m pytest tools/stress/tests -q (CI: scripts/tests/test_stress_tool.py).
+    def headless(label, score, n, horizon):
+        record(tmp_path, "jetstream", label, score, n)
+        f = tmp_path / ("jetstream_%s_%d.json" % (label, n))
+        r = json.loads(f.read_text())
+        r["engine"] = "hiwave-headless"
+        r.pop("timer_horizon_ms")
+        if horizon is not None:
+            r["timer_horizon_ms"] = horizon
+        f.write_text(json.dumps(r))
+    headless("base", 100.0, 0, None)
+    headless("base", 100.0, 1, None)
+    headless("cand", 50.0, 2, 0)
+    code, rows = compare(tmp_path)
+    assert code == 1 and rows["jetstream"]["base"]["n"] == 0, rows
+    p = subprocess.run([sys.executable, str(HERE / "report.py"), "--json", str(tmp_path)], capture_output=True, text=True)
+    got = sorted((r["label"], r["n"]) for r in json.loads(p.stdout))
+    assert got == [("base (pre-fix clock)", 2), ("cand", 1)], got
+    # Chrome's records have no such field and keep their label.
+    record(tmp_path, "speedometer", "base", 10.0, 3)
+    f = tmp_path / "speedometer_base_3.json"
+    r = json.loads(f.read_text())
+    r["engine"] = "chrome"
+    r.pop("timer_horizon_ms")
+    f.write_text(json.dumps(r))
+    p = subprocess.run([sys.executable, str(HERE / "report.py"), "--json", str(tmp_path)], capture_output=True, text=True)
+    assert ("base", "speedometer") in [(r["label"], r["suite"]) for r in json.loads(p.stdout)]
+
+
+def test_an_app_record_carries_its_clock_and_one_from_before_the_clock_fix_is_labelled(tmp_path):
+    # CLOCK-FOLLOWUP (#1634 R1, nit 2): the app's webview runs on the engine's live horizon, 0 since
+    # TOPLEVEL-CLOCK-REAL (#1637); before it the app's top-level page clock ran 5 s ahead at the load as the
+    # headless engine's did, and its records said nothing. An app record states its horizon now, and one
+    # without it is reported pre-fix and never compared with one that has it, as a headless record is.
+    # Runs in: python3 -m pytest tools/stress/tests -q (CI: scripts/tests/test_stress_tool.py).
+    assert run.timer_horizon_ms("hiwave") == run.APP_TIMER_HORIZON_MS == 0
+    assert run.timer_horizon_ms("hiwave-headless") == run.HEADLESS_TIMER_HORIZON_MS == 0
+    assert run.timer_horizon_ms("chrome") is None
+    for n in (0, 1):
+        record(tmp_path, "speedometer", "base", 100.0, n)
+        f = tmp_path / ("speedometer_base_%d.json" % n)
+        r = json.loads(f.read_text())
+        r.pop("timer_horizon_ms")
+        f.write_text(json.dumps(r))
+    record(tmp_path, "speedometer", "cand", 50.0, 2)
+    code, rows = compare(tmp_path)
+    assert code == 1 and rows["speedometer"]["base"]["n"] == 0, rows
+    p = subprocess.run([sys.executable, str(HERE / "report.py"), "--json", str(tmp_path)], capture_output=True, text=True)
+    got = sorted((r["label"], r["n"]) for r in json.loads(p.stdout))
+    assert got == [("base (pre-fix clock)", 2), ("cand", 1)], got
 
 
 def test_the_turn_budget_takes_plain_digits_up_to_an_hour(monkeypatch):
@@ -658,12 +732,15 @@ def test_a_raised_budget_run_says_so_and_records_it(monkeypatch, tmp_path, capsy
 def test_the_suites_that_run_in_frames_are_given_the_frames_flag_and_the_others_are_not():
     # MotionMark's and Speedometer's runners load each test in an iframe and wait for its load event;
     # the engine makes no request for a frame unless HIWAVE_NESTED_CONTEXTS=1, so without it neither
-    # suite starts. Speedometer (HEADLESS-SPEEDO-LINUX, 2026-11-30): on legion5, without the flag, a
+    # suite starts. Speedometer (HEADLESS-SPEEDO-LINUX, 2026-11-30): on a Linux lane machine, without the flag, a
     # headless run reported client-ready and then idled to its timeout every time; with it, TodoMVC-ES5
     # scored. The batch gate passed the flag itself, which is why the Mac never saw it.
-    for framed in ("motionmark", "speedometer"):
+    # JetStream runs each test in a frame made inside a frame (`magic` > `magicframe`, document.open/write);
+    # without the flag a headless run reports `test <name>` and then sits idle at 0% CPU (legion5, 2026-12-15:
+    # every test, V1.7.0 to develop). The nightly passed the flag itself with --env.
+    for framed in ("motionmark", "speedometer", "jetstream"):
         assert run.suite_env(framed, {}) == {"HIWAVE_NESTED_CONTEXTS": "1"}, framed
-    for other in ("jetstream", "control"):
+    for other in ("control",):
         assert run.suite_env(other, {}) == {}, other
     # The caller's --env is applied over the suite's (a run that looks at the suite without frames) ...
     assert run.suite_env("motionmark", {"HIWAVE_NESTED_CONTEXTS": "0", "KEEP": "me"}) == \
@@ -711,12 +788,11 @@ def test_a_motionmark_run_starts_the_engine_with_the_frames_flag_and_records_it(
     assert code == 0 and rec["status"] == "ok", outcome(code, rec)
     assert rec["engine_flags"]["HIWAVE_NESTED_CONTEXTS"] == "1" and rec["engine_flags"]["HIWAVE_RUSTKIT_CHROME"] == "1", rec
     assert engine_saw(tmp_path / "sp") == ["fake engine sees nested=1"]
-    # a suite that is not framed (jetstream): not set, and the record says so by not listing it
-    # (Prometheus's #1548 nit: the end-to-end test keeps a run without the flag).
+    # jetstream (frames made inside frames, JETSTREAM-EXIT, 2026-12-15): on as well, with no --env from the caller.
     code, rec = run_with_fake_engine(monkeypatch, tmp_path / "js", FLAG_ECHO, suite_name="jetstream", more_argv=("--keep",))
     assert code == 0 and rec["status"] == "ok", outcome(code, rec)
-    assert "HIWAVE_NESTED_CONTEXTS" not in rec["engine_flags"] and rec["engine_flags"]["HIWAVE_RUSTKIT_CHROME"] == "1", rec
-    assert engine_saw(tmp_path / "js") == ["fake engine sees nested=unset"]
+    assert rec["engine_flags"]["HIWAVE_NESTED_CONTEXTS"] == "1" and rec["engine_flags"]["HIWAVE_RUSTKIT_CHROME"] == "1", rec
+    assert engine_saw(tmp_path / "js") == ["fake engine sees nested=1"]
     # motionmark with the flag switched off by the caller: off, and recorded as off.
     code, rec = run_with_fake_engine(monkeypatch, tmp_path / "off", FLAG_ECHO, suite_name="motionmark",
                                      more_argv=("--keep", "--env", "HIWAVE_NESTED_CONTEXTS=0"))
@@ -1129,3 +1205,331 @@ def test_the_server_takes_a_burst_of_parallel_connects_without_refusing():
         for s in socks:
             s.close()
         srv.server_close()
+
+
+def _ab(monkeypatch, tmp_path, rounds, page_sets=None):
+    """run.main() with census2x --ab on two stand-in binaries; each arm's run writes a result whose page set is
+    the next of `page_sets` (one per run, in order)."""
+    for b in ("base-bin", "head-bin"):
+        (tmp_path / b).write_bytes(b.encode())
+    out = tmp_path / "out"
+    calls = []
+
+    def fake_run(cmd, *a, **k):
+        n = len(calls)
+        calls.append(cmd)
+        ps, tree = (page_sets or [])[n] if page_sets else ("p" * 64, "t" * 40)
+        (out / ("census2x_hiwave-headless_%02d.json" % n)).write_text(json.dumps(
+            {"summary": {"page_set": ps, "page_set_tree": tree, "score": None, "totals": {}, "status": {}, "broken": []}}))
+        return subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(run.subprocess, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--suite", "census2x", "--engine", "hiwave-headless", "--out", str(out),
+                                      "--ab", str(tmp_path / "base-bin"), str(tmp_path / "head-bin"),
+                                      "--rounds", str(rounds)])
+    return run.main(), calls
+
+
+def test_census2x_ab_refuses_fewer_than_one_round(monkeypatch, tmp_path, capsys):
+    # --rounds 0 ran one round and recorded 0. Runs in: python3 -m pytest tools/stress/tests -q.
+    rc, calls = _ab(monkeypatch, tmp_path, 0)
+    assert rc == 2 and calls == [] and "at least 1" in capsys.readouterr().err
+
+
+def test_census2x_ab_refuses_arms_or_rounds_on_other_pages(monkeypatch, tmp_path, capsys):
+    # Every arm and round must run one page set from one source tree, or the delta is the pages'.
+    # Runs in: python3 -m pytest tools/stress/tests -q.
+    same = ("p" * 64, "t" * 40)
+    rc, calls = _ab(monkeypatch, tmp_path, 2, [same, same, same, ("p" * 64, "u" * 40)])
+    err = capsys.readouterr().err
+    assert rc == 2 and len(calls) == 4 and "page_set_tree" in err and "not compared" in err, err
+    assert not list((tmp_path / "out").glob("census2x_ab_*.json"))
+
+
+# MEMORY-CUT-NAMED (2026-12-15): parity-capture ends itself at --max-rss-mb (default 6144) with a `cut: memory`
+# line on stdout and exit code 0. The 12-15 nightly's JetStream arm "exited" at 1481 s, rc 0, no engine errors, max
+# resident 6461800448 bytes (6162 MiB, 18 over the cap): a run that looked like the app quitting.
+MEMORY_CUT_LINE = ('{"cut":"memory","error":"cut: memory (resident 6162 MB over the 6144 MB cap, --max-rss-mb)",'
+                   '"max_rss_mb":6144,"rss_mb":6162,"settle_stats":{"cut":"memory","cut_short":true,"fell_back":false},'
+                   '"status":"cut"}')
+
+
+def test_a_run_ended_by_the_engines_memory_cap_says_so(tmp_path):
+    log = tmp_path / "app.log"
+    log.write_text("2026-12-15T04:20:01Z  INFO hiwave::console: net end GET http://127.0.0.1:1/x status=200\n"
+                   "parity-capture: cut: memory, resident 6162 MB over the 6144 MB cap\n" + MEMORY_CUT_LINE + "\n")
+    assert run.log_memory_cut(log) == {"rss_mb": 6162, "max_rss_mb": 6144}
+    # A log with no such line, a page that prints the words, and a missing log are not a cut.
+    log.write_text('2026-12-15T04:20:01Z  INFO hiwave::console: {"cut":"memory"} is what the cap prints\n')
+    assert run.log_memory_cut(log) is None
+    log.write_text("")
+    assert run.log_memory_cut(log) is None
+    assert run.log_memory_cut(tmp_path / "missing.log") is None
+
+
+def test_the_memory_cap_can_be_set_for_a_run_and_is_the_engines_own_otherwise(tmp_path):
+    base = run.headless_argv(pathlib.Path("pc"), "http://127.0.0.1:1/", tmp_path, 60, None)
+    assert "--max-rss-mb" not in base, base
+    argv = run.headless_argv(pathlib.Path("pc"), "http://127.0.0.1:1/", tmp_path, 60, None, max_rss_mb=12288)
+    assert argv[argv.index("--max-rss-mb") + 1] == "12288", argv
+    assert argv[:len(base)] == base
+
+
+# JS-HEAP-GROWTH: which tests hold on to memory. Each `test` progress event carries the engine's resident MB at that
+# moment; a test's growth is the next test's start minus its own.
+def test_rss_growth_is_the_difference_between_consecutive_test_starts():
+    progress = [{"event": "reporter-loaded", "rss_mb": 100.0}, {"event": "test", "test": "a", "t": 5, "rss_mb": 200.0},
+                {"event": "test", "test": "b", "t": 9, "rss_mb": 260.5}, {"event": "test-done", "test": "b", "rss_mb": 999.0},
+                {"event": "test", "test": "c", "t": 20, "rss_mb": 250.0}]
+    assert run.rss_growth(progress) == [
+        {"test": "a", "t": 5, "rss_mb": 200.0, "grew_mb": 60.5},
+        {"test": "b", "t": 9, "rss_mb": 260.5, "grew_mb": -10.5},
+        {"test": "c", "t": 20, "rss_mb": 250.0, "grew_mb": None}]
+    # An event with no reading is skipped, and nothing at all is an empty list.
+    assert run.rss_growth([{"event": "test", "test": "x", "rss_mb": None}, {"event": "test", "test": "y"}]) == []
+    assert run.rss_growth([]) == []
+
+
+def test_process_rss_reads_this_process_and_none_for_a_missing_one():
+    mine = run.process_rss_mb(os.getpid())
+    assert isinstance(mine, float) and mine > 5, mine
+    assert run.process_rss_mb(2 ** 22 + 12345) is None
+
+
+def test_the_resident_memory_probe_is_for_jetstream_runs_only():
+    # Atlas's R2 nit on #1924: a `ps` launch per progress event has no place inside a timed Speedometer run.
+    assert run.rss_probe_wanted("jetstream", "hiwave-headless") and run.rss_probe_wanted("jetstream", "hiwave")
+    for suite in ("speedometer", "motionmark", "census2x", "control"):
+        assert not run.rss_probe_wanted(suite, "hiwave-headless"), suite
+    assert not run.rss_probe_wanted("jetstream", "chrome")
+
+
+# STRESS-LADYBIRD-ARM: Ladybird, a release build from source, as a third arm. Its binary comes from --binary or
+# STRESS_LADYBIRD (no host path in the repository); its build (commit, preset, CMake options) from the build
+# receipt the build job wrote beside its source.
+def test_the_ladybird_arm_takes_its_binary_from_the_environment(monkeypatch, tmp_path):
+    base = ["run.py", "--suite", "motionmark", "--engine", "ladybird", "--out", str(tmp_path / "out")]
+    monkeypatch.delenv(run.TURN_BUDGET_ENV, raising=False)
+    monkeypatch.delenv("STRESS_LADYBIRD", raising=False)
+    monkeypatch.setattr(sys, "argv", base)
+    with pytest.raises(SystemExit) as e:
+        run.main()
+    assert "STRESS_LADYBIRD" in str(e.value.code), e.value.code
+    monkeypatch.setenv("STRESS_LADYBIRD", str(tmp_path / "nothing"))
+    with pytest.raises(SystemExit) as e:
+        run.main()
+    assert "no binary at" in str(e.value.code) and "nothing" in str(e.value.code), e.value.code
+    # It has no HiWave watchdog to raise, as Chrome has none.
+    monkeypatch.setenv(run.TURN_BUDGET_ENV, "60000")
+    with pytest.raises(SystemExit) as e:
+        run.main()
+    assert "HiWave engines only" in str(e.value.code), e.value.code
+    assert not (tmp_path / "out").exists()
+
+
+def test_census2x_on_ladybird_takes_a_chrome_reference_but_no_hiwave_only_option(monkeypatch, tmp_path):
+    monkeypatch.delenv(run.TURN_BUDGET_ENV, raising=False)
+    base = ["run.py", "--suite", "census2x", "--engine", "ladybird", "--binary", str(tmp_path / "nothing"),
+            "--out", str(tmp_path / "out")]
+    for extra in (["--counters"], ["--ab", "a", "b"]):
+        monkeypatch.setattr(sys, "argv", base + extra)
+        assert run.main() == 2, extra
+    monkeypatch.setattr(sys, "argv", base + ["--chrome-ref", str(tmp_path / "ref.json")])
+    with pytest.raises(SystemExit) as e:
+        run.main()
+    assert "no binary at" in str(e.value.code), e.value.code
+
+
+def test_ladybird_is_started_headless_on_a_fresh_profile_with_its_own_sandbox_off():
+    argv = run.ladybird_argv("/l/sandboxed-ladybird", "http://127.0.0.1:1/index.html", "/w/profile-1")
+    assert argv[0] == "/l/sandboxed-ladybird" and argv[-1] == "http://127.0.0.1:1/index.html", argv
+    for arg in ("--headless=manual", "--profile-path", "/w/profile-1", "--window-width", "1280",
+                "--window-height", "800", "--disable-sandbox"):
+        assert arg in argv, (arg, argv)
+    # The record lists what it was started with, less the run's own paths.
+    assert run.LADYBIRD_ARGS == [a for a in argv[1:-1] if a != "/w/profile-1" and a != "--profile-path"]
+
+
+def test_ladybird_build_is_read_from_its_receipt(monkeypatch, tmp_path):
+    binary = tmp_path / "src" / "Build" / "release" / "bin" / "Ladybird.app" / "Contents" / "MacOS" / "ladybird"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"not really ladybird")
+    receipt = {"engine": "ladybird", "sha": "f" * 40, "preset": "Release",
+               "options": {"LADYBIRD_ENABLE_UPDATE_CHECK": "OFF"}, "compiler": "clang 21",
+               "built": "2026-12-04T01:16:06-05:00", "executable_sha1": run.sha1(binary)}
+    (tmp_path / "build-receipt.json").write_text(json.dumps(receipt))
+    monkeypatch.delenv("STRESS_LADYBIRD_RECEIPT", raising=False)
+    build = run.ladybird_build(binary)
+    assert build == {"commit": "f" * 40, "preset": "Release", "options": {"LADYBIRD_ENABLE_UPDATE_CHECK": "OFF"},
+                     "compiler": "clang 21", "built": "2026-12-04T01:16:06-05:00", "receipt_matches_binary": True}, build
+    assert run.browser_build("ladybird", binary, "abc") == "ladybird %s Release" % ("f" * 12)
+    # A binary the receipt does not describe (rebuilt since) says so; the commit is then only the receipt's word.
+    binary.write_bytes(b"rebuilt")
+    assert run.ladybird_build(binary)["receipt_matches_binary"] is False
+    # STRESS_LADYBIRD_RECEIPT names a receipt kept elsewhere; with none found, the build is unknown, not guessed.
+    other = tmp_path / "elsewhere.json"
+    other.write_text(json.dumps(dict(receipt, sha="e" * 40)))
+    monkeypatch.setenv("STRESS_LADYBIRD_RECEIPT", str(other))
+    assert run.ladybird_build(binary)["commit"] == "e" * 40
+    monkeypatch.setenv("STRESS_LADYBIRD_RECEIPT", str(tmp_path / "missing.json"))
+    assert run.ladybird_build(binary) == {"commit": None, "receipt": "not found"}
+
+
+def test_the_socket_watch_follows_a_multi_process_engine_to_its_helpers():
+    # Ladybird's network, renderer and GPU are child processes of the one run.py starts (and theirs).
+    ps = "  PID  PPID\n  10     1\n  11    10\n  12    10\n  13    11\n  14     1\n  15    14\n"
+    assert run.descendants([10], ps) == [10, 11, 12, 13]
+    assert run.descendants([14], ps) == [14, 15]
+    assert run.descendants([99], ps) == [99]
+
+
+def test_stopping_a_multi_process_engine_ends_its_helpers_too(tmp_path):
+    # A helper left running after its run (a Ladybird renderer) would load every run after it.
+    spawn = ("import subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', "
+             "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)']); "
+             "print(c.pid, flush=True); time.sleep(120)")
+    proc = run.Proc([sys.executable, "-c", spawn], tmp_path / "app.log", tree=True)
+    deadline = __import__("time").time() + 20
+    while not (tmp_path / "app.log").read_text().strip() and __import__("time").time() < deadline:
+        __import__("time").sleep(0.1)
+    helper = int((tmp_path / "app.log").read_text().split()[0])
+    assert run.pid_alive(helper)
+    proc.stop()
+    for _ in range(50):
+        if not run.pid_alive(helper):
+            break
+        __import__("time").sleep(0.1)
+    alive = run.pid_alive(helper)
+    if alive:
+        os.kill(helper, 9)  # this test's own helper, by pid
+    assert not alive, "the helper outlived its run"
+
+
+def _wait(cond, secs=20):
+    t = __import__("time")
+    end = t.time() + secs
+    while not cond() and t.time() < end:
+        t.sleep(0.1)
+    return cond()
+
+
+def test_helpers_are_ended_even_when_the_engine_s_main_process_died_first(tmp_path):
+    # R2 on #1999 (6392869480): helpers were collected only while the main process was alive, so a Ladybird whose
+    # ui process died first left its (reparented) helpers running. They are tracked while the run goes.
+    spawn = ("import subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', "
+             "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)']); "
+             "print(c.pid, flush=True); time.sleep(3)")
+    proc = run.Proc([sys.executable, "-c", spawn], tmp_path / "app.log", tree=True)
+    assert _wait(lambda: (tmp_path / "app.log").read_text().strip())
+    helper = int((tmp_path / "app.log").read_text().split()[0])
+    assert _wait(lambda: not proc.alive())  # the main process ends on its own; the helper is reparented
+    assert run.pid_alive(helper)
+    proc.stop()
+    gone = _wait(lambda: not run.pid_alive(helper), 5)
+    if not gone:
+        os.kill(helper, 9)  # this test's own helper, by pid
+    assert gone, "a helper of a main process that died first outlived its run"
+
+
+def test_a_helper_is_killed_only_while_it_is_still_the_same_process(tmp_path):
+    # R2 on #1999: a pid listed during the run may belong to another process by the time it is killed. Each helper's
+    # identity (its start time; an exec keeps it) is recorded when it is seen and checked again just before the kill.
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        ident = run.process_identity(other.pid)
+        assert ident and str(other.pid) not in ident
+        assert run.same_process(other.pid, ident)
+        assert not run.same_process(other.pid, "Thu Jan  1 00:00:00 1970 not-this-one")
+        proc = run.Proc([sys.executable, "-c", "pass"], tmp_path / "app.log", tree=True)
+        proc.helpers[other.pid] = "Thu Jan  1 00:00:00 1970 not-this-one"  # its pid, recorded for another process
+        proc.stop()
+        assert other.poll() is None, "a process that took a helper's pid was killed"
+    finally:
+        other.kill()
+        other.wait()
+
+
+
+def test_a_helper_that_execs_into_another_command_is_still_the_same_process(tmp_path):
+    # Gate 246 on #2010: a process that execs (aftermath's venv python re-execs into Python.app; a real helper may
+    # exec too) keeps its pid and start time but changes its command. It is the same process, so it is still killed.
+    helper = subprocess.Popen([sys.executable, "-c",
+                               "import os, time; time.sleep(1.0); os.execv('/bin/sleep', ['sleep', '61'])"])
+    try:
+        ident = run.process_identity(helper.pid)
+        deadline = time.time() + 10
+        while "sleep 61" not in (subprocess.run(["ps", "-p", str(helper.pid), "-o", "command="], capture_output=True,
+                                                text=True).stdout) and time.time() < deadline:
+            time.sleep(0.1)
+        assert run.same_process(helper.pid, ident), "the exec'd helper no longer counts as itself"
+        proc = run.Proc([sys.executable, "-c", "pass"], tmp_path / "app.log", tree=True)
+        proc.helpers[helper.pid] = ident
+        proc.stop()
+        helper.wait(timeout=10)
+        assert helper.returncode is not None, "an exec'd helper was left running"
+    finally:
+        if helper.poll() is None:
+            helper.kill()
+            helper.wait()
+
+# #1999 follow-up (coordinator 12-17): the sandbox's own deny log is a detector for every sandboxed engine. Any
+# outbound connect the loopback-only sandbox refused to a process of the run's tree, during the run, makes it invalid.
+DENY_LOG = """Timestamp               Ty Process[PID:TID]
+2026-12-17 10:43:44.076 E  kernel[0:108072a] (Sandbox) Sandbox: RequestServer(4242) deny(1) network-outbound remote:*:80
+2026-12-17 10:43:45.001 E  kernel[0:144c] (Sandbox) 12 duplicate reports for Sandbox: WebContent(4243) deny(1) network-outbound /private/var/run/mDNSResponder
+2026-12-17 10:43:45.500 E  kernel[0:144c] (Sandbox) Sandbox: nsattributedstringagent(24971) deny(1) network-outbound /private/var/run/mDNSResponder
+2026-12-17 10:43:46.661 E  kernel[0:144c] (Sandbox) Sandbox: RequestServer(4242) deny(1) file-read-data /etc/hosts
+"""
+
+
+def test_the_sandbox_deny_log_names_the_run_s_refused_connects_and_nothing_else():
+    got = run.sandbox_denials_from(DENY_LOG, {4242, 4243})
+    assert got == ["RequestServer(4242) network-outbound remote:*:80",
+                   "WebContent(4243) network-outbound /private/var/run/mDNSResponder"], got
+    assert run.sandbox_denials_from(DENY_LOG, {1}) == []
+
+
+def test_a_refused_connect_makes_the_run_off_machine():
+    left = run.off_machine("ladybird", None, [], [], None, denials=["RequestServer(4242) network-outbound remote:*:80"])
+    assert left == {"sandbox_denials": ["RequestServer(4242) network-outbound remote:*:80"]}
+    assert run.off_machine("ladybird", None, [], [], None, denials=[]) == {}
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the loopback-only sandbox is macOS sandbox-exec")
+def test_a_process_under_the_stress_sandbox_that_tries_to_leave_is_seen_in_the_deny_log(tmp_path):
+    # 203.0.113.1 is TEST-NET-3 (RFC 5737): the sandbox refuses the connect, nothing leaves the machine.
+    t0 = __import__("time").time()
+    probe = tmp_path / "leave.py"
+    probe.write_text("import socket\ns = socket.socket()\ns.settimeout(3)\n"
+                     "try:\n    s.connect(('203.0.113.1', 80))\nexcept OSError:\n    pass\n")
+    launcher = run.sandboxed(sys.executable, tmp_path)
+    p = subprocess.Popen([str(launcher), str(probe)])
+    p.wait(timeout=30)
+    got = []
+    for _ in range(20):  # the kernel's report reaches the log asynchronously
+        got = run.sandbox_denials(t0, __import__("time").time(), {p.pid}) or []
+        if got:
+            break
+        __import__("time").sleep(1)
+    if not got and not (run.sandbox_denials(t0, __import__("time").time(), set(range(1, 1 << 22))) or []):
+        pytest.skip("this machine logs no sandbox network denials at all (the kernel's sandbox reports are off here)")
+    assert got and "network-outbound" in got[0], got
+
+
+def test_the_deny_log_counts_only_when_this_run_s_own_canary_is_seen_in_it(tmp_path, monkeypatch):
+    # A machine whose kernel does not report sandbox denials would read as "nothing refused" for a run it never saw
+    # (fail open). Each run's check starts a canary under the same sandbox, outside the run's tree; only if the
+    # canary's own refused connect is in the log does the run's answer stand.
+    calls = []
+
+    def log(t0, t1, pids):
+        calls.append(set(pids))
+        return []  # the log answers, but shows nothing: not even the canary
+    monkeypatch.setattr(run, "sandbox_denials", log)
+    monkeypatch.setattr(run, "DENY_CANARY_WAIT_S", 0.2)
+    assert run.deny_log_check(0, 1, {4242}, tmp_path) == (None, False)
+
+    def log2(t0, t1, pids):
+        return ["Python(%d) network-outbound remote:*:80" % next(iter(pids))] if 4242 not in pids else ["x(4242) network-outbound remote:*:80"]
+    monkeypatch.setattr(run, "sandbox_denials", log2)
+    denials, ok = run.deny_log_check(0, 1, {4242}, tmp_path)
+    assert ok and denials == ["x(4242) network-outbound remote:*:80"], (denials, ok)

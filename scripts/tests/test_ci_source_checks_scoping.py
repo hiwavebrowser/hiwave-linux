@@ -47,5 +47,13 @@ def test_baseline_matches_by_text_not_line_and_counts():
 
 def test_external_test_modules_are_test_code():
     tests = {p.relative_to(cc.CRATES.parent).as_posix() for p in cc.test_files()}
-    assert "crates/rustkit-engine/src/border_medium_apply_tests.rs" in tests
+    assert "crates/rustkit-engine/src/tests/border_medium_apply_tests.rs" in tests
     assert "crates/rustkit-engine/src/lib.rs" not in tests, "a production file must never be test code"
+
+
+if __name__ == "__main__":
+    # CI runs each guard as `python3 <file>`: without this the file defines its tests and runs none.
+    # These take pytest fixtures (capsys, tmp_path), so pytest is the runner.
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
