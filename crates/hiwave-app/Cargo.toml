@@ -27,7 +27,7 @@ media-avf = ["rustkit"]
 # RustKit hybrid: Pure Rust browser engine for content rendering (EXPERIMENTAL on Linux)
 # Requires X11/Wayland RustKit viewhost implementation. The macOS list adds rustkit-text, rustkit-compositor
 # and wgpu for its RustKit-drawn chrome; Linux does not take that app layer in S3 (follow-up package).
-rustkit = ["rustkit-engine", "rustkit-viewhost", "rustkit-net", "hiwave-profile", "hiwave-shield-intercept", "wry", "tao", "muda", "tokio"]
+rustkit = ["rustkit-engine", "rustkit-js", "rustkit-viewhost", "rustkit-net", "hiwave-profile", "hiwave-shield-intercept", "wry", "tao", "muda", "tokio"]
 # Native Linux: EXPERIMENTAL - Full native Linux app without wry/tao (work in progress)
 # This uses RustKit for ALL rendering (Chrome UI, Content, Shelf)
 native-linux = ["rustkit-engine", "rustkit-viewhost", "rustkit-bindings", "rustkit-net", "tokio"]
@@ -70,6 +70,8 @@ gtk = "0.18.2"
 
 # RustKit engine (optional)
 rustkit-engine = { workspace = true, optional = true }
+# Already built for rustkit-engine; named here for the `--check-script-depth` probe (main.rs).
+rustkit-js = { workspace = true, optional = true }
 rustkit-viewhost = { workspace = true, optional = true }
 rustkit-bindings = { workspace = true, optional = true }
 rustkit-net = { workspace = true, optional = true }

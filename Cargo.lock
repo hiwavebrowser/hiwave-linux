@@ -2684,6 +2684,7 @@ dependencies = [
  "rfd",
  "rustkit-bindings",
  "rustkit-engine",
+ "rustkit-js",
  "rustkit-net",
  "rustkit-viewhost",
  "serde",
