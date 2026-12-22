@@ -341,9 +341,12 @@ def check_reachability_regression(current: dict) -> tuple[bool, str]:
 
 KNOWN_FAILURES = Path(__file__).with_name("linux_known_failures.json")
 FAILED_RE = re.compile(r"^test (\S+) \.\.\. FAILED\s*$")
+# A name in the list libtest prints under `failures:` when a binary's run ends.
+FAILURE_NAME_RE = re.compile(r"^    (\S+)$")
 
 
-def classify_failures(failed_names: list[str], known_path: Path = KNOWN_FAILURES) -> dict:
+def classify_failures(failed_names: list[str], known_path: Path = KNOWN_FAILURES,
+                      failed_count: int | None = None) -> dict:
     """Split failing tests into the ones this tree is KNOWN to fail and the ones it is not.
 
     Linux carries tests whose expectations are Chrome-on-macOS font metrics (one FreeType run face, no
@@ -358,10 +361,17 @@ def classify_failures(failed_names: list[str], known_path: Path = KNOWN_FAILURES
     if known_path.exists():
         known = {e["test"]: e.get("reason", "") for e in json.loads(known_path.read_text(encoding="utf-8"))["known"]}
     seen = set(failed_names)
+    unexpected = sorted(n for n in seen if n not in known)
+    # `failed_count` is the sum of the binaries' own result lines. More failures than names means some
+    # failure was not named: it is unexpected (it cannot be shown to be a listed one), and no listed test
+    # can be called passing, because it may be the one with no name.
+    nameless = max(0, (failed_count or 0) - len(seen))
+    if nameless:
+        unexpected.append(f"{nameless} failing test(s) with no name recorded")
     return {
-        "failed_unexpected": sorted(n for n in seen if n not in known),
+        "failed_unexpected": unexpected,
         "failed_known": sorted(n for n in seen if n in known),
-        "known_now_passing": sorted(k for k in known if k not in seen),
+        "known_now_passing": [] if nameless else sorted(k for k in known if k not in seen),
     }
 
 
@@ -372,10 +382,29 @@ def parse_tests(test_out: str) -> tuple[dict, dict, list[str]]:
     per_crate: dict[str, dict[str, int]] = {}
     totals = {"passed": 0, "failed": 0, "ignored": 0}
     failed_names: list[str] = []
+    listing = False
+
+    def failed(test: str) -> None:
+        name = f"{current or 'unattributed'}::{test}"
+        if name not in failed_names:
+            failed_names.append(name)
+
     for line in test_out.splitlines():
+        # The list under `failures:` names every failing test of the binary on a line of its own. The
+        # `test x ... FAILED` line does not when the test wrote to the terminal itself: the verdict is
+        # then on a later line than the name.
+        if listing:
+            lm = FAILURE_NAME_RE.match(line)
+            if lm:
+                failed(lm.group(1))
+                continue
+            listing = False
+        if line == "failures:":
+            listing = True
+            continue
         fm = FAILED_RE.match(line)
         if fm:
-            failed_names.append(f"{current or 'unattributed'}::{fm.group(1)}")
+            failed(fm.group(1))
             continue
         m = RUNNING_RE.search(line)
         if m:
@@ -464,7 +493,7 @@ def collect(commit: str, branch: str) -> dict:
             "ignored": totals["ignored"],
             "total": totals["passed"] + totals["failed"],
             "seconds": test_seconds,
-            **classify_failures(failed_names),
+            **classify_failures(failed_names, failed_count=totals["failed"]),
             # A non-zero exit that names no failing test is a crash or a timeout, not a pass.
             "unexplained_exit": test_code != 0 and not failed_names,
         },
