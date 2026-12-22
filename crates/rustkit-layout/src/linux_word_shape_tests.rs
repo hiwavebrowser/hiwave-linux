@@ -63,5 +63,7 @@ fn a_run_of_digit_and_punctuation_words_composes_to_the_run_shaped_whole() {
         }
     }
     assert!(wrong.is_empty(), "{} of {composed_runs} composed runs differ:\n{}", wrong.len(), wrong.join("\n"));
+    // Where the probe refuses every family (a host with none of these faces), nothing was compared.
+    assert!(composed_runs > 0, "no family shaped by words: the test compared nothing");
     eprintln!("composed runs compared: {composed_runs}");
 }
