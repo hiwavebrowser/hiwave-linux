@@ -321,6 +321,7 @@ enum UserEvent {
         history: bool,
         downloads: bool,
         shelf: bool,
+        cookies: bool,
     },
     ClearBrowsingDataResult(String),
     // Cellar events
@@ -777,6 +778,15 @@ fn sync_history_to_chrome(state: &Arc<Mutex<AppState>>, chrome: &impl IWebView) 
         );
         chrome.evaluate_script(&script);
     }
+}
+
+/// #1839 R2: the app closed tab `tab`: its `sessionStorage` goes with it
+/// (Chrome: a session area ends with its tab). As upstream: macOS only so far.
+pub(crate) fn tab_storage_closed(tab: u64) {
+    #[cfg(target_os = "macos")]
+    rustkit_engine::close_storage_tab(tab);
+    #[cfg(not(target_os = "macos"))]
+    let _ = tab;
 }
 
 #[cfg(not(feature = "native-linux"))]
@@ -2175,7 +2185,13 @@ fn main() {
                     width: content_bounds.size.to_logical::<f64>(1.0).width as u32,
                     height: content_bounds.size.to_logical::<f64>(1.0).height as u32,
                 };
-                match rustkit_content::create(&window, b, None) {
+                // The Settings "shield" switch reaches the RustKit page view, as upstream wires it; nothing reads
+                // this view's blocked count on Linux yet.
+                let shield = (
+                    Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    state.lock().unwrap().shield_switch(),
+                );
+                match rustkit_content::create(&window, b, shield) {
                     Ok(v) => Some(v),
                     Err(e) => {
                         error!("RustKit content view failed ({e}); using the WebKit page view");
@@ -3735,8 +3751,8 @@ fn main() {
                                             IpcMessage::PickImportFile => {
                                                 let _ = settings_proxy.send_event(UserEvent::PickImportFile);
                                             }
-                                            IpcMessage::ClearBrowsingData { history, downloads, shelf } => {
-                                                let _ = settings_proxy.send_event(UserEvent::ClearBrowsingData { history, downloads, shelf });
+                                            IpcMessage::ClearBrowsingData { history, downloads, shelf, cookies } => {
+                                                let _ = settings_proxy.send_event(UserEvent::ClearBrowsingData { history, downloads, shelf, cookies });
                                             }
                                             IpcMessage::GetCellar => {
                                                 let _ = settings_proxy.send_event(UserEvent::GetCellar);
@@ -4176,7 +4192,7 @@ fn main() {
                             let _ = settings_wv.evaluate_script(&script);
                         }
                     }
-                    UserEvent::ClearBrowsingData { history, downloads, shelf } => {
+                    UserEvent::ClearBrowsingData { history, downloads, shelf, cookies } => {
                         let mut state = state_for_events.lock().unwrap();
                         let mut cleared = Vec::new();
 
@@ -4195,6 +4211,19 @@ fn main() {
 
                         let _ = state.save_workspace_state();
                         drop(state);
+
+                        // CLEAR-DATA-COOKIES: the RustKit content engine's jar. The WebKit page view keeps its
+                        // own store, which this does not clear, so "cookies" is reported only for RustKit.
+                        #[cfg(all(target_os = "linux", feature = "rustkit"))]
+                        if cookies {
+                            if let UnifiedContentWebView::RustKit(ref view) = content_for_events {
+                                if view.clear_cookies() {
+                                    cleared.push("cookies");
+                                }
+                            }
+                        }
+                        #[cfg(not(all(target_os = "linux", feature = "rustkit")))]
+                        let _ = cookies;
 
                         let result_json = serde_json::json!({
                             "type": "clear_data_result",

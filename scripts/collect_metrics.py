@@ -70,7 +70,11 @@ def run(cmd: list[str], label: str = "") -> tuple[int, str]:
     return code, "".join(lines)
 
 
+# The applier. Since the 2026-12 engine split its body is `apply_style_property_with_weight_impl` in
+# style_apply.rs, and `apply_style_property_impl` forwards to it; both names are matched and the
+# largest body is the applier (see `_applier_body`).
 APPLIER_FN = "fn apply_style_property_impl"
+APPLIER_RE = r"fn apply_style_property(?:_with_weight)?_impl"
 
 # ComputedStyle fields the layout reads that are ENGINE-INTERNAL STATE, not CSS properties: nothing in
 # the applier can set them because no author declaration maps to them. Each is set by the cascade or the
@@ -108,7 +112,7 @@ def _applier_body(engine: str) -> tuple[str, bool]:
     # first match scoped the body to that forwarder, which writes no field, so every field the layout
     # reads counted as unreachable (a whole-tree REGRESSION on every PR, 2026-11-09). The applier is
     # the definition with the largest body; a forwarder is never where a CSS arm lives.
-    starts = [m.start() for m in re.finditer(re.escape(APPLIER_FN) + r"\s*[(<]", engine)]
+    starts = [m.start() for m in re.finditer(APPLIER_RE + r"\s*[(<]", engine)]
     if not starts:
         print(
             f"WARNING: could not find `{APPLIER_FN}` - reachability is falling "
@@ -147,6 +151,7 @@ def _helper_bodies(applier: str, sources: dict) -> str:
     """
     names = set(re.findall(r"\b([a-z_][a-z_0-9]*)\(\s*(?:&mut\s+)?(?:style|s)\b", applier))
     names.discard("apply_style_property_impl")
+    names.discard("apply_style_property_with_weight_impl")
     out = []
     for text in sources.values():
         for name in names:
@@ -197,8 +202,11 @@ def reachability() -> dict:
         return {"error": "ComputedStyle not found"}
     fields = sorted(set(re.findall(r"pub ([a-z_0-9]+):", _brace_body(css_code, i))))
 
-    layout = "".join(p.read_text() for p in sorted(Path("crates/rustkit-layout/src").glob("*.rs")))
-    engine = Path("crates/rustkit-engine/src/lib.rs").read_text()
+    # rglob: both crates have subdirectories since the 2026-12 split (layout `paint/`, engine `css_values/`).
+    layout = "".join(p.read_text() for p in sorted(Path("crates/rustkit-layout/src").rglob("*.rs")))
+    # The applier moved out of lib.rs into style_apply.rs in that split.
+    _applier_file = Path("crates/rustkit-engine/src/style_apply.rs")
+    engine = (_applier_file if _applier_file.exists() else Path("crates/rustkit-engine/src/lib.rs")).read_text()
 
     read = [f for f in fields if re.search(r"\." + f + r"\b", layout)]
 
@@ -232,8 +240,8 @@ def reachability() -> dict:
     MUTATORS = "push|clear|insert|extend|remove|pop|truncate|retain|append|push_str|set|apply|reset"
     # What the applier delegates to is part of the applier: see `_helper_bodies`.
     engine_dir = Path("crates/rustkit-engine/src")
-    sources = {p.name: p.read_text() for p in sorted(engine_dir.glob("*.rs"))
-               if not p.name.endswith("_tests.rs")}
+    sources = {str(p.relative_to(engine_dir)): p.read_text() for p in sorted(engine_dir.rglob("*.rs"))
+               if not p.name.endswith("_tests.rs") and "tests" not in p.relative_to(engine_dir).parts[:-1]}
     scope = applier + "\n" + _helper_bodies(applier, sources)
 
     def _writes(f: str) -> bool:
@@ -333,9 +341,12 @@ def check_reachability_regression(current: dict) -> tuple[bool, str]:
 
 KNOWN_FAILURES = Path(__file__).with_name("linux_known_failures.json")
 FAILED_RE = re.compile(r"^test (\S+) \.\.\. FAILED\s*$")
+# A name in the list libtest prints under `failures:` when a binary's run ends.
+FAILURE_NAME_RE = re.compile(r"^    (\S+)$")
 
 
-def classify_failures(failed_names: list[str], known_path: Path = KNOWN_FAILURES) -> dict:
+def classify_failures(failed_names: list[str], known_path: Path = KNOWN_FAILURES,
+                      failed_count: int | None = None) -> dict:
     """Split failing tests into the ones this tree is KNOWN to fail and the ones it is not.
 
     Linux carries tests whose expectations are Chrome-on-macOS font metrics (one FreeType run face, no
@@ -350,10 +361,17 @@ def classify_failures(failed_names: list[str], known_path: Path = KNOWN_FAILURES
     if known_path.exists():
         known = {e["test"]: e.get("reason", "") for e in json.loads(known_path.read_text(encoding="utf-8"))["known"]}
     seen = set(failed_names)
+    unexpected = sorted(n for n in seen if n not in known)
+    # `failed_count` is the sum of the binaries' own result lines. More failures than names means some
+    # failure was not named: it is unexpected (it cannot be shown to be a listed one), and no listed test
+    # can be called passing, because it may be the one with no name.
+    nameless = max(0, (failed_count or 0) - len(seen))
+    if nameless:
+        unexpected.append(f"{nameless} failing test(s) with no name recorded")
     return {
-        "failed_unexpected": sorted(n for n in seen if n not in known),
+        "failed_unexpected": unexpected,
         "failed_known": sorted(n for n in seen if n in known),
-        "known_now_passing": sorted(k for k in known if k not in seen),
+        "known_now_passing": [] if nameless else sorted(k for k in known if k not in seen),
     }
 
 
@@ -364,10 +382,29 @@ def parse_tests(test_out: str) -> tuple[dict, dict, list[str]]:
     per_crate: dict[str, dict[str, int]] = {}
     totals = {"passed": 0, "failed": 0, "ignored": 0}
     failed_names: list[str] = []
+    listing = False
+
+    def failed(test: str) -> None:
+        name = f"{current or 'unattributed'}::{test}"
+        if name not in failed_names:
+            failed_names.append(name)
+
     for line in test_out.splitlines():
+        # The list under `failures:` names every failing test of the binary on a line of its own. The
+        # `test x ... FAILED` line does not when the test wrote to the terminal itself: the verdict is
+        # then on a later line than the name.
+        if listing:
+            lm = FAILURE_NAME_RE.match(line)
+            if lm:
+                failed(lm.group(1))
+                continue
+            listing = False
+        if line == "failures:":
+            listing = True
+            continue
         fm = FAILED_RE.match(line)
         if fm:
-            failed_names.append(f"{current or 'unattributed'}::{fm.group(1)}")
+            failed(fm.group(1))
             continue
         m = RUNNING_RE.search(line)
         if m:
@@ -456,7 +493,7 @@ def collect(commit: str, branch: str) -> dict:
             "ignored": totals["ignored"],
             "total": totals["passed"] + totals["failed"],
             "seconds": test_seconds,
-            **classify_failures(failed_names),
+            **classify_failures(failed_names, failed_count=totals["failed"]),
             # A non-zero exit that names no failing test is a crash or a timeout, not a pass.
             "unexplained_exit": test_code != 0 and not failed_names,
         },

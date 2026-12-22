@@ -1089,6 +1089,7 @@ mod tests {
                 weight: 400,
                 italic: false,
                 data: std::sync::Arc::new(AHEM.to_vec()),
+                unicode_range: Vec::new(),
             }],
         );
         // Second call after the install: the stale "not installed" entry must
@@ -1222,6 +1223,7 @@ mod weight_tests {
                 weight: 400,
                 italic: false,
                 data: Arc::new(bytes),
+                unicode_range: Vec::new(),
             }],
         );
         let mut b = LinuxTextBackend::new().unwrap();

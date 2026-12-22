@@ -97,6 +97,7 @@ fn shim_engine() -> Engine {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         }
 }
@@ -563,6 +564,7 @@ mod box_shadow_paint_tests {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         }
     }
@@ -751,6 +753,7 @@ mod box_shorthand_and_auto_margins {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         let doc = Document::parse_html(html).expect("parse");
@@ -793,6 +796,7 @@ mod canvas_background_propagation {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         let doc = Document::parse_html(html).expect("parse");
@@ -973,6 +977,7 @@ mod child_combinator_tests {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         // Two elements carry .item. Only the FIRST is an immediate child of
@@ -1085,12 +1090,12 @@ mod external_stylesheet_tests {
                <link REL="StyleSheet" href="caps.css">
                </head><body></body></html>"#,
         );
-        // Both match: rel is an unordered token set, matched case-insensitively.
-        // KNOWN LIMIT, inherited from the Windows recipe and stated rather than
-        // discovered: `alternate stylesheet` sheets are ALTERNATE and should not
-        // enter the default cascade. Over-applying (both themes) is milder than
-        // under-applying (zero CSS), but it is wrong for theme-switcher pages.
-        assert_eq!(shim_engine().discover_external_stylesheets(&d, Some(&base())).len(), 2);
+        // rel is an unordered token set, matched case-insensitively: `REL="StyleSheet"` is a
+        // stylesheet. `alternate stylesheet` is an ALTERNATE sheet and stays out of the default
+        // cascade (upstream's `stylesheet_href`, taken in the S38 sync; this test used to record
+        // the over-applying limit of matching both).
+        let found = shim_engine().discover_external_stylesheets(&d, Some(&base()));
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 
     #[test]
@@ -1135,6 +1140,7 @@ mod external_stylesheet_tests {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         let d = doc(r#"<html><head><style>p { width: 10px; }</style></head>
@@ -1187,6 +1193,7 @@ mod external_stylesheet_tests {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         }
     }
@@ -1250,6 +1257,7 @@ mod external_stylesheet_tests {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         // Adopted engine: <style> collection returns parsed sheets rather
@@ -1290,6 +1298,7 @@ mod flex_column_cross_stretch {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         let doc = Document::parse_html(html).expect("parse");
@@ -1472,9 +1481,14 @@ mod flex_property_tests {
         apply_inline_style_decls(&mut s, "flex-grow: 3");
         apply_inline_style_decls(&mut s, "flex-grow: banana");
         assert_eq!(s.flex_grow, 3.0);
+        // A font-relative basis is carried with its unit (upstream's FlexBasis::Calc, taken in the
+        // S38 sync; this test used to record that `em` could not reach FlexBasis at all).
         apply_inline_style_decls(&mut s, "flex-basis: 2em");
-        assert_eq!(s.flex_basis, FlexBasis::Auto,
-                   "em cannot reach FlexBasis (raw f32, no unit) - must refuse, not treat as 2px");
+        let two_em = s.flex_basis.clone();
+        assert_ne!(two_em, FlexBasis::Auto, "2em is a valid flex-basis");
+        assert_ne!(two_em, FlexBasis::Length(2.0), "2em is not 2px");
+        apply_inline_style_decls(&mut s, "flex-basis: banana");
+        assert_eq!(s.flex_basis, two_em, "a malformed basis leaves the previous one alone");
     }
 
     #[test]
@@ -1545,6 +1559,7 @@ mod flexbox_45_automatic_minimum {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         let doc = Document::parse_html(&html).expect("parse");
@@ -1587,6 +1602,7 @@ mod flexbox_45_automatic_minimum {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         let doc = Document::parse_html(&html).expect("parse");
@@ -1730,6 +1746,7 @@ mod font_size_cascade_absolutise {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         }
     }
@@ -1998,6 +2015,7 @@ mod grid_intrinsic_track_sizing {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         let doc = Document::parse_html(&html).expect("parse");
@@ -2105,6 +2123,7 @@ mod html_root_inheritance {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         let doc = Document::parse_html(html).expect("parse");
@@ -2193,6 +2212,7 @@ mod inheritance_tests {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         }
     }
@@ -2387,6 +2407,7 @@ mod l1_live_relative_units_reach_flex_and_grid {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         let doc = Document::parse_html(html).expect("parse");
@@ -2807,6 +2828,7 @@ mod position_wire_tests {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         };
         // The div carries text because the adopted builder PRUNES empty
@@ -3020,6 +3042,7 @@ mod rounded_rect_tests {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         }
     }
@@ -3255,6 +3278,7 @@ mod text_decoration_tests {
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
             event_tx,
             event_rx: Some(event_rx),
+            dialogs: std::rc::Rc::default(),
             lctx: std::rc::Rc::new(layout_ctx::LayoutCtx::default()),
         }
     }
@@ -3626,6 +3650,9 @@ mod x11_content_path {
             inputs_unpresented: 0,
             visit: crate::VisitTag::none(),
             canvas: [1.0, 1.0, 1.0, 1.0],
+            page_work: None,
+            root_scrollbar: None,
+            wheel: Default::default(),
         };
         surface.present_commit(&commit, &images).expect("present_commit must succeed");
     }

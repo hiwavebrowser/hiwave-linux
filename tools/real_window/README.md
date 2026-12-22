@@ -33,12 +33,9 @@ clickable while transparent) came first, so the step was `NOT RUN`
 ## Which chrome
 
 The RustKit chrome (chrome.html, the shelf, the Inspector and the settings
-page as RustKit views) is the app's default on macOS (CH3.A5a), so every
-check runs on it unless it says otherwise; the app logs
-`Chrome: RustKit (default; ...)` at startup. `HIWAVE_RUSTKIT_CHROME=0` keeps
-the WebKit chrome (the escape hatch). Only the checks that cover the escape
-hatch set it: `e9_redirect_webkit` and the flag-off half of
-`a7_no_bridge_in_content`.
+page as RustKit views) is the app's sole chrome backend on macOS (the WRY
+WebKit fallback and `HIWAVE_RUSTKIT_CHROME=0` escape hatch have been retired);
+the app logs `Chrome: RustKit` at startup.
 
 ## What a run does
 
@@ -74,10 +71,9 @@ still sets exit code `1`, but it is labelled so it is not read as a regression:
 its detail starts `A8-blocked (...)`, its `result.json` row has
 `"blocked_by": "A8"` (every row has the field, `null` when unlabelled),
 `tally.blocked` counts them per gap, and the summary line reads
-`FAIL 3 (1 A8-blocked)`. Today the one entry is b11's "the sidebar shows a
-Settings item": `hwdrive find` is an Accessibility lookup and the RustKit
-chrome has no AX tree until A8 (T39). The label applies only on the RustKit
-chrome; with `HIWAVE_RUSTKIT_CHROME=0` a miss is a plain `FAIL`. When a
+`FAIL 3 (1 A8-blocked)`. The table is empty today: its one entry, b11's
+"the sidebar shows a Settings item", was dropped once A8 gave the RustKit
+chrome an Accessibility tree and b11 passed on the real path (#1678). When a
 labelled assertion passes, its detail says to drop the entry.
 
 ## Recording a pass (`--record`)
@@ -108,7 +104,7 @@ its length is within 5 s or 10% of the run. They are in `result.json`, with
 the path under `recording`. Without the Screen Recording grant or with the
 screen locked, `record` is `NOT RUN` and nothing is started.
 
-Cadence (Pete, 11-06): one recorded full pass a week, Friday after the last
+Cadence (owner, 11-06): one recorded full pass a week, Friday after the last
 batch with the seat idle; Atlas names the file in the Monday digest. Not
 every batch.
 
@@ -122,6 +118,7 @@ every batch.
 | move, click, wheel, keys | Accessibility grant, screen unlocked |
 | resize | Accessibility grant, screen unlocked |
 | `hwdrive find` (elements of the chrome and settings WebViews by their accessible text or role) | Accessibility grant |
+| `hwdrive focused` (the app's focused element: role, title, box) | Accessibility grant |
 
 The grants belong to the program that starts the driver (the terminal, or
 the program a launchd job runs), not to the script. `hwdrive request`, run by
@@ -148,7 +145,7 @@ of a run (about a minute for all checks).
 | `h6_extent` | H6 scroll | `h6_extent.html`: three 1500 px bands overflowing a `height: 100%` html, body and wrapper; script scrolls to the end | no |
 | `h8` | H8 error page | `h8_error.html`, which the server answers with 403: its script and its image | no |
 | `h16_click_nav` | H14, H16 navigation from a loaded page | `h16_a.html` (red) to `h16_b.html` (green): the user's click on a link, and four routes the page starts itself (`link.click()`, `location.href = url`, a submit button's `click()`, `form.submit()`) | the link click only |
-| `h19_spin` | H19 a script that does not end (ebay hang, 2026-10-08) | `h19_spin.html`: a script inside nested `forEach` callbacks that would run for hours; the engine must stop it at the app's 15 s script budget and log `Script stopped at the script budget source=inline#1`; the check reads that line, not the first `Navigation finished` (the RustKit chrome's own load writes one too) | no |
+| `h19_spin` | H19 a script that does not end (ebay hang, 2026-10-08) | `h19_spin.html`: a script inside nested `forEach` callbacks that would run for hours; the engine must stop it at the app's 30 s live stop (#1612: the 15 s load budget only decides whether a script starts) and log `Script stopped at the live stop source=inline#1`; the check reads that line, not the first `Navigation finished` (the RustKit chrome's own load writes one too) | no |
 | `i0a_script` | I0(a) the window stays usable: a script that does not end | `i0a_spin.html`: ticks after the load; when the driver says so, a timer callback starts a loop that would run for hours | controls only |
 | `i0a_layout` | I0(a): very expensive layout | `i0a_layout.html?n=150`: 3000 wrapping flex items, every one resized each 700 ms | controls only |
 | `i0a_nav` | I0(a): repeated navigation while loading | `i0a_nav.html?n=1` to `?n=5`: each visit starts the next, then meets a script held 1.5 s and an image held 3 s | controls only |
@@ -160,12 +157,12 @@ of a run (about a minute for all checks).
 | `e4_cursor_hand` | CH2.E4 CSS cursor | `e4_mouse.html`: `hwdrive cursor` reads the system cursor: hand over the link, left-right over `ew-resize`, arrow in the title bar | yes |
 | `e4_tooltip` | CH2.E4 `title` | the link's `title` is the view's tooltip (debug log) and a tooltip window shows after a rest | yes |
 | `e9_redirect` | CH2.E9 redirect | `e9_start` redirects to `e9_final.html`: the saved tab holds the committed URL and the title | no |
-| `e9_redirect_webkit` | CH2.E9, `HIWAVE_RUSTKIT_CHROME=0` | as `e9_redirect`, on the WebKit chrome (the escape hatch) | no |
-| `a7_no_bridge_in_content` | CH3.A7 | `a7_bridge.html`: the page sees no `window.ipc` / `window.hiwaveChrome`, with `HIWAVE_RUSTKIT_CHROME=0` and by default | no |
+| `a7_no_bridge_in_content` | CH3.A7 | `a7_bridge.html`: the page sees no `window.ipc` / `window.hiwaveChrome`, while the RustKit chrome keeps its bridge | no |
 | `e4_chrome_tab` | CH2.E4, RustKit chrome (the default) | hand over a chrome tab; a right press on it reaches chrome.html's handler (Tab Actions panel in the saved frame), no native menu | yes |
 | `e19_icon_hover` | CH2.E19 | `e19_icon_hover.html`: an inline svg icon filled red, green by `#b:hover svg path`; the frame at rest, under the pointer, and off the button | yes |
 | `e22_focus_ring` | CH2.E22 | `e22_focus_ring.html`: the chrome's toolbar row before and after a click in the address bar (its `:focus-within` accent border); a field bordered red, green by `#f:focus`, before and after Tab from the page's blank half | yes |
 | `b11_settings_save` | CH2.B11 Save Settings | `e9_final.html`; the sidebar's Settings, the 'Sidebar Open on Startup' toggle and Save Settings, found by `hwdrive find` (Accessibility) and clicked; asserts settings.json changed and that the page said 'Settings saved!' only when it was written | yes, and Accessibility |
+| `a8_settings_keyboard` | CH3.A8 keyboard-only Settings | `e9_final.html`; Cmd+L, then Tab until `hwdrive focused` (the app's AXFocusedUIElement) is the sidebar's Settings button, Shift-Tab back and Tab again, then Space; asserts the focused element follows each key and the settings window opens | yes, and Accessibility |
 
 ### The I0(a) checks
 
@@ -232,9 +229,9 @@ a bundle; one window; the fixture is plain HTTP on 127.0.0.1.
 
 ## Retired from per-batch (2026-12-01)
 
-Pete approved trimming the per-batch real window (2026-12-01). A batch now runs the **smoke set**, one pass of the
+The owner approved trimming the per-batch real window (2026-12-01). A batch now runs the **smoke set**, one pass of the
 11 checks in `scripts/gate/rw_smoke.txt` (gate config `rw_set = "smoke"`, about 3 min), and the **full suite** (all
-63 checks, two passes) runs **nightly on Aftermath** through its queue runner, outside batches, and posts any failure.
+64 checks, two passes) runs **nightly on Aftermath** through its queue runner, outside batches, and posts any failure.
 
 Why: in 99 full passes over batches 60-158 the per-batch full suite's only non-blocked FAILs were `i0a_close` and
 `i0a_layout` (batch 71, input timing), and the flakes `h2` (FLK-RW-SIDEPANEL-RESIZE) and `e3_cut_copy` (pasteboard);
@@ -242,7 +239,7 @@ Why: in 99 full passes over batches 60-158 the per-batch full suite's only non-b
 scroll, click-navigation, keyboard, focus, resize, context-menu, redirect and busy-page coverage, and the two checks
 that did catch something; everything else is still run every night.
 
-Moved to nightly (52 checks):
+Moved to nightly (53 checks):
 
 - `a2`: `a2_chrome_boots`, `a2_chrome_navigate`, `a2_chrome_typed_url`
 - `a3`: `a3_passthrough_click`, `a3_dropdown_over_page`, `a3_cmd_l_from_page`, `a3_resize`
@@ -251,13 +248,13 @@ Moved to nightly (52 checks):
 - `a4`: `a4_shelf`, `a4_inspector`, `a4_settings`, `a4_private`
 - `a6`: `a6_url_log`
 - `a7`: `a7_no_bridge_in_content`
+- `a8`: `a8_settings_keyboard`
 - `b11`: `b11_settings_save`
 - `e12`: `e12_input_select_all`
 - `e19`: `e19_icon_hover`
 - `e3`: `e3_dead_key`, `e3_dead_key_no_field`, `e3_paste`, `e3_cut_copy`, `e3_undo`, `e3_cmd_key_to_page`, `e3_chrome_paste_url`
 - `e4`: `e4_contextmenu_prevented`, `e4_dblclick_selects_word`, `e4_drag`, `e4_cursor_hand`, `e4_tooltip`, `e4_chrome_tab`
 - `e6b`: `e6b_select_over_page`
-- `e9`: `e9_redirect_webkit`
 - `h1`: `h1`, `h1_slow`
 - `h4`: `h4`, `h4_slow`
 - `h6`: `h6_extent`

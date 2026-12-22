@@ -31,8 +31,8 @@ from pathlib import Path
 
 CSS = Path("crates/rustkit-css/src/lib.rs")
 ENGINE = Path("crates/rustkit-engine/src/lib.rs")
-REF_CSS = Path("/home/petec/repos/hiwave/hiwave-macos/crates/rustkit-css/src/lib.rs")
-REF_ENGINE = Path("/home/petec/repos/hiwave/hiwave-macos/crates/rustkit-engine/src/lib.rs")
+REF_CSS = (Path.home() / "repos/hiwave/hiwave-macos/crates/rustkit-css/src/lib.rs")
+REF_ENGINE = (Path.home() / "repos/hiwave/hiwave-macos/crates/rustkit-engine/src/lib.rs")
 
 
 def _strip_tests(src: str) -> str:

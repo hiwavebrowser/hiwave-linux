@@ -35,6 +35,9 @@
 pub mod macos;
 
 use hashbrown::{HashMap, HashSet};
+
+pub mod snapshot;
+pub use snapshot::{AxAction, AxChecked, AxNode, AxRect, AxSnapshot};
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
@@ -154,6 +157,13 @@ pub enum Role {
     RowHeader,
     Table,
 
+    // HTML semantics with no ARIA role string of their own
+    /// A `<select>` drop-down (ARIA `combobox`).
+    ComboBox,
+    /// A run of rendered text (a DOM text node). Not an ARIA role: the
+    /// platform's static-text element.
+    StaticText,
+
     // Generic
     #[default]
     Generic,
@@ -188,6 +198,7 @@ impl Role {
             "alertdialog" => Some(Self::AlertDialog),
             "button" => Some(Self::Button),
             "checkbox" => Some(Self::Checkbox),
+            "combobox" => Some(Self::ComboBox),
             "dialog" => Some(Self::Dialog),
             "gridcell" => Some(Self::GridCell),
             "link" => Some(Self::Link),
@@ -234,6 +245,7 @@ impl Role {
             self,
             Role::Button
                 | Role::Checkbox
+                | Role::ComboBox
                 | Role::Link
                 | Role::MenuItem
                 | Role::MenuItemCheckbox
@@ -256,6 +268,7 @@ impl Role {
             self,
             Role::Button
                 | Role::Checkbox
+                | Role::ComboBox
                 | Role::Link
                 | Role::MenuItem
                 | Role::MenuItemCheckbox

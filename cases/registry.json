@@ -147,6 +147,18 @@
       "height": 1200,
       "scope": "micro"
     },
+    "panel-scroll": {
+      "html": "websuite/micro/panel-scroll/index.html",
+      "width": 800,
+      "height": 600,
+      "scope": "coverage",
+      "capture_args": [
+        "--run-inline-scripts",
+        "--live-ms",
+        "400"
+      ],
+      "expect_panel_edits": true
+    },
     "images-intrinsic": {
       "html": "websuite/micro/images-intrinsic/index.html",
       "width": 800,
@@ -212,6 +224,27 @@
       "html": "websuite/holdout/holdout-gradient-text/index.html",
       "width": 800,
       "height": 400,
+      "scope": "holdout",
+      "policy": "holdout: dig sessions must not edit this HTML (test-fidelity T1)"
+    },
+    "holdout-button-fit-content": {
+      "html": "websuite/holdout/holdout-button-fit-content/index.html",
+      "width": 800,
+      "height": 600,
+      "scope": "holdout",
+      "policy": "holdout: dig sessions must not edit this HTML (test-fidelity T1)"
+    },
+    "holdout-grid-percent-height": {
+      "html": "websuite/holdout/holdout-grid-percent-height/index.html",
+      "width": 800,
+      "height": 600,
+      "scope": "holdout",
+      "policy": "holdout: dig sessions must not edit this HTML (test-fidelity T1)"
+    },
+    "holdout-block-in-inline": {
+      "html": "websuite/holdout/holdout-block-in-inline/index.html",
+      "width": 800,
+      "height": 600,
       "scope": "holdout",
       "policy": "holdout: dig sessions must not edit this HTML (test-fidelity T1)"
     }

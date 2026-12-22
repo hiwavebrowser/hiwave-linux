@@ -54,18 +54,15 @@ HERE = pathlib.Path(__file__).resolve().parent
 PAGES = HERE / "pages"
 NEW_TAB_URL = "hiwave://newtab"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-# The RustKit chrome is the app's default on macOS (CH3.A5a); a check that
-# covers the WebKit chrome (the escape hatch) launches with this.
-WEBKIT_CHROME = {"HIWAVE_RUSTKIT_CHROME": "0"}
+# Settle waits for the app's own chrome and content logs.
 # Assertions that fail on the RustKit chrome for a known engine gap, not a
 # regression. They stay FAIL (the exit code does not move); the report labels
 # them so a batch reader can tell them apart. Drop an entry when its gap lands
 # (a pass of a labelled assertion says so in its detail).
 KNOWN_GAPS = {
-    # hwdrive find is an Accessibility lookup; the RustKit chrome has no AX
-    # tree until A8 (T39, Trace #243). a4_settings covers the flow meanwhile.
-    ("b11_settings_save", "the sidebar shows a Settings item"):
-        ("A8", "the RustKit chrome exposes no Accessibility tree"),
+    # (check, assertion): (gap, why). Empty: b11's Settings lookup, the one
+    # entry, passes since A8 gave the RustKit chrome an Accessibility tree
+    # (#1678, 2/2 real-window passes).
 }
 
 
@@ -516,7 +513,7 @@ class Driver:
         self.can_input = bool(self.pre.get("post_events")) and unlocked
         self.can_resize = bool(self.pre.get("accessibility")) and unlocked
         self.can_capture = bool(self.pre.get("screen_capture")) and unlocked
-        self.results = []  # (check, assertion, status, detail)
+        self.results = []  # (check, assertion, status, detail, blocked_by, kind)
         self.app = None
         self.template = None
         self.record_dir = pathlib.Path(args.record_dir).expanduser() if getattr(args, "record", False) else None
@@ -546,7 +543,7 @@ class Driver:
     # keyboard, not to a pid: before each one, the app must be frontmost and
     # nobody else must be using the machine (11-05 HID-safety rule).
     HID_COMMANDS = {"move", "click", "press", "release", "dblclick", "rightclick", "rightpress", "drag",
-                    "scroll", "key", "type"}
+                    "scroll", "wheel", "key", "type"}
     MIN_IDLE_S = 30
 
     @staticmethod
@@ -609,12 +606,10 @@ class Driver:
 
     # assertions
     def rustkit_chrome(self):
-        """Whether the app under test runs the RustKit chrome (the default)."""
-        env = dict(os.environ)
-        env.update(getattr(self.app, "env", None) or {})
-        return env.get("HIWAVE_RUSTKIT_CHROME") != "0"
+        """The app always runs the RustKit chrome (WRY fallback retired)."""
+        return True
 
-    def note(self, check, name, status, detail=""):
+    def note(self, check, name, status, detail="", kind=None):
         gap = KNOWN_GAPS.get((check, name))
         blocked = None
         if gap and self.rustkit_chrome():
@@ -623,12 +618,21 @@ class Driver:
                 detail = "%s-blocked (%s)%s" % (gap[0], gap[1], ("; " + detail) if detail else "")
             elif status == "PASS":
                 detail = "known %s gap passed: drop its KNOWN_GAPS entry%s" % (gap[0], ("; " + detail) if detail else "")
-        self.results.append((check, name, status, detail, blocked))
+        self.results.append((check, name, status, detail, blocked, kind))
         print("  %-8s %s%s" % (status, name, (" — " + detail) if detail else ""), flush=True)
 
     def expect(self, check, name, ok, detail=""):
         self.note(check, name, "PASS" if ok else "FAIL", detail)
         return ok
+
+    def expect_timed(self, check, what, limit_ms, happened, ms, detail=""):
+        """Two outcomes: `<what>` (it happened: always gates) and `<what> within N ms` (kind "timing": recorded only
+        when it happened and a time was measured, so a missing answer is never a timing failure; the pre-merge smoke
+        reports timing without gating on it)."""
+        self.expect(check, what, happened, detail)
+        if happened and ms is not None:
+            self.note(check, "%s within %d ms" % (what, limit_ms), "PASS" if ms < limit_ms else "FAIL", detail, kind="timing")
+        return bool(happened) and ms is not None and ms < limit_ms
 
     def not_run(self, check, name, reason):
         self.note(check, name, "NOT RUN", reason)
@@ -1137,11 +1141,13 @@ class Driver:
             (self.out / ("%s.inline.app.log" % c)).write_text(self.app.log_text())
         self.close_page()
 
-    # The engine's line for a script the budget stopped (load or live turn).
-    STOP_LINE = r"Script stopped at the script budget source=(\S+) elapsed_ms=(\d+) late_ms=(\d+)"
+    # The engine's line for a script it stopped (load or live turn). Since #1612 it names the stop:
+    # the live stop, the stop grace, or the script budget (no live stop configured).
+    STOP_LINE = r"Script stopped at the (?:script budget|live stop|stop grace) source=(\S+) elapsed_ms=(\d+) late_ms=(\d+)"
 
     def h19_spin(self):
-        """H19: a script that does not end is stopped at the app's script budget (15 s) and the page is shown."""
+        """H19: a load script that does not end is stopped at the app's 30 s live stop (#1612: the 15 s
+        load budget only decides whether a script starts) and the page is shown."""
         c = "h19_spin"
         if not self.open_page(c, "h19_spin.html"):
             return
@@ -1154,12 +1160,12 @@ class Driver:
         # The page's own stop, then its load's end. Not the first
         # `Navigation finished`: the RustKit chrome loads its own page beside
         # this one, on its own thread, and writes that line too (batch 44:
-        # 0 s after the page's script started, 15 s before its stop).
+        # 0 s after the page's script started, 15 s before its stop; 30 s since #1612).
         started = time.time()
-        stopped = self.app.wait_log(self.STOP_LINE, 45, running.end())
+        stopped = self.app.wait_log(self.STOP_LINE, 60, running.end())
         m = stopped and self.app.wait_log(r"Navigation finished", 5, running.end() + stopped.end())
         took = time.time() - started
-        self.expect(c, "the load finished within 45 s of the script's start", bool(m),
+        self.expect(c, "the load finished within 60 s of the script's start", bool(m),
                     "%.0f s; app alive: %s" % (took, self.app.alive()))
         if not m:
             return
@@ -1167,13 +1173,13 @@ class Driver:
         # on the content thread, and the wall clock here also counts the
         # driver's polling.
         ran = int(stopped.group(2)) / 1000
-        self.expect(c, "the script was given its budget before it was stopped", ran > 10, "%.1f s" % ran)
-        # The page's thread is held while the script runs, so the budget is
+        self.expect(c, "the script ran to the live stop before it was stopped", ran > 25, "%.1f s" % ran)
+        # The page's thread is held while the script runs, so the stop is
         # also the longest a page can hold it: it must not creep back up.
-        self.expect(c, "the window was not held much past the 15 s budget", ran < 25, "%.1f s" % ran)
+        self.expect(c, "the page thread was not held much past the 30 s stop", ran < 40, "%.1f s" % ran)
         # The log says so itself: which script, how long it ran.
         self.expect(c, "the app log names the stopped script and how long it ran",
-                    stopped.group(1).startswith("inline#") and 10000 < int(stopped.group(2)) < 25000,
+                    stopped.group(1).startswith("inline#") and 25000 < int(stopped.group(2)) < 40000,
                     stopped.group(0))
         time.sleep(1.0)
         frame = self.frame(c, "after", [GREEN])
@@ -1190,6 +1196,7 @@ class Driver:
     # in for them: a loop that turns can still draw nothing.
 
     LIMIT_MS = 200
+    HANG_MS = 2000   # a window-thread hold this long is a hang, never a timing note
     STALL_ENV = {"HIWAVE_STALL_LOG": "1"}
 
     def stall_log_on(self, c):
@@ -1213,8 +1220,16 @@ class Driver:
         if log_from is None:
             return
         holds = self.holds(log_from)
-        self.expect(c, "%s: the window thread was never held %d ms or more" % (during, self.LIMIT_MS),
-                    not holds, "holds (ms): %s" % (holds or "none"))
+        text = self.app.log_text()[log_from:]
+        going = text.rfind("Window thread holding ms=") > text.rfind("Window thread held ms=")
+        detail = "holds (ms): %s%s" % (holds or "none", "; still held at the end" if going else "")
+        # A hang (HANG_MS or more, or still held) always gates; a shorter hold is kind "timing", report-only in the
+        # pre-merge smoke (a wall-clock threshold right after lane builds) and gating everywhere else.
+        self.expect(c, "%s: the window thread never hung (held %d ms or more, or still held)" % (during, self.HANG_MS),
+                    not going and all(h < self.HANG_MS for h in holds), detail)
+        self.note(c, "%s: the window thread was never held %d ms or more" % (during, self.LIMIT_MS),
+                  "FAIL" if holds else "PASS", detail, kind="timing")
+        return not holds
 
     def expect_controls(self, c, during, close=False, new_tab=True, frame="info"):
         """A resize, a new tab and (if asked) closing the tab, each answered
@@ -1239,11 +1254,9 @@ class Driver:
         keep it)."""
         if not self.can_input:
             for what in ["a resize"] + (["a new tab (Cmd+T)"] if new_tab else []) + (["closing the tab (Cmd+W)"] if close else []):
-                self.not_run(c, "%s: %s is answered within %d ms" % (during, what, self.LIMIT_MS),
-                             self.why_not("Accessibility"))
+                self.not_run(c, "%s: %s is answered" % (during, what), self.why_not("Accessibility"))
             if frame == "assert":
-                self.not_run(c, "%s: the page is laid out at the new size within %d ms" % (during, self.LIMIT_MS),
-                             self.why_not("Accessibility"))
+                self.not_run(c, "%s: the page is laid out at the new size" % during, self.why_not("Accessibility"))
             return
         pid = self.app.proc.pid
 
@@ -1272,17 +1285,14 @@ class Driver:
             post = out.get("post_ms") if isinstance(out, dict) else None
             detail += "; subprocess wall %.0f ms%s" % (
                 wall * 1000, ", posting %.0f ms" % post if isinstance(post, (int, float)) else "")
-            self.expect(c, "%s: %s is answered within %d ms" % (during, what, self.LIMIT_MS),
-                        ms is not None and ms < self.LIMIT_MS, detail)
+            self.expect_timed(c, "%s: %s is answered" % (during, what), self.LIMIT_MS, ms is not None, ms, detail)
 
         if self.can_resize:
             self.expect_resize(c, during, pid, frame)
         else:
-            self.not_run(c, "%s: a resize is answered within %d ms" % (during, self.LIMIT_MS),
-                         self.why_not("Accessibility"))
+            self.not_run(c, "%s: a resize is answered" % during, self.why_not("Accessibility"))
             if frame == "assert":
-                self.not_run(c, "%s: the page is laid out at the new size within %d ms" % (during, self.LIMIT_MS),
-                             self.why_not("Accessibility"))
+                self.not_run(c, "%s: the page is laid out at the new size" % during, self.why_not("Accessibility"))
         if new_tab:
             key(17, r"New tab - navigating to start page", "a new tab (Cmd+T)")
         if close:
@@ -1323,12 +1333,10 @@ class Driver:
                          "%.1f ms" % ax if ax is not None else "-", took * 1000, w, h, json.dumps(now)))
         if frame != "assert":
             ack_detail += "; info, not asserted: the page's first frame at the new size: " + detail
-        self.expect(c, "%s: a resize is answered within %d ms" % (during, self.LIMIT_MS),
-                    code == 0 and ack is not None and ack < self.LIMIT_MS and abs(now.get("w", 0) - w) < 4,
-                    ack_detail)
+        reached = code == 0 and ack is not None and abs(now.get("w", 0) - w) < 4   # the window took the asked size
+        self.expect_timed(c, "%s: a resize is answered" % during, self.LIMIT_MS, reached, ack, ack_detail)
         if frame == "assert":
-            self.expect(c, "%s: the page is laid out at the new size within %d ms" % (during, self.LIMIT_MS),
-                        ms is not None and ms < self.LIMIT_MS, detail)
+            self.expect_timed(c, "%s: the page is laid out at the new size" % during, self.LIMIT_MS, ms is not None, ms, detail)
 
     def start_spin(self, c):
         """Opens the page whose timer starts an endless script and returns the
@@ -1367,13 +1375,13 @@ class Driver:
         self.expect_no_hold(c, "5 s of the script running", log_from)
         # The page's script runs on the content thread, so the window thread
         # is never held and its stall log has no hold to end: the hold that
-        # ends is the page thread's, at the live stop (30 s since Pete's
+        # ends is the page thread's, at the live stop (30 s since the owner's
         # 2026-11-21 decision; the turn's 5 s allowance only paces), and the
         # engine says so.
         stopped = self.app.wait_log(self.STOP_LINE, 30, spin_from)
         ended = stopped if stopped and stopped.group(1) == "timers" else None
         self.expect(c, "the hold ended within 35 s of the script's start", bool(ended),
-                    ended.group(0) if ended else "no 'Script stopped at the script budget source=timers' line")
+                    ended.group(0) if ended else "no 'Script stopped at the live stop source=timers' line")
         mark = self.fixture.mark()
         self.expect(c, "the page ticks again afterwards",
                     bool(ended) and self.fixture.wait("beacon?i0a-spin-tick-", 3, mark))
@@ -1451,10 +1459,6 @@ class Driver:
         """CH2.E9: after a redirect the tab (which feeds the address bar) holds the committed URL and the title."""
         self.e9_redirect_on("e9_redirect")
 
-    def e9_redirect_webkit(self):
-        """CH2.E9 with HIWAVE_RUSTKIT_CHROME=0 (the WebKit chrome, CH3.A5a's escape hatch): the tab holds the committed URL and the title."""
-        self.e9_redirect_on("e9_redirect_webkit", WEBKIT_CHROME)
-
     def e9_redirect_on(self, c, env=None):
         if not self.open_page(c, "e9_start", env=env):
             return
@@ -1502,7 +1506,7 @@ class Driver:
         m = self.app.wait_log(r"the chrome is a RustKit view", 10)
         self.expect(c, "the app built the chrome as a RustKit view", bool(m))
         self.expect(c, "the startup line names the RustKit chrome",
-                    bool(self.app.wait_log(r"Chrome: RustKit \(default", 1)))
+                    bool(self.app.wait_log(r"Chrome: RustKit", 1)))
         # What the WebKit chrome posts at boot: its sidebar width, its workspaces.
         tabs = self.app.wait_log(r'RustKit chrome IPC body=\{"cmd":"get_sidebar_width"', 20)
         self.expect(c, "the chrome's script posted get_sidebar_width and the app's handler took it", bool(tabs),
@@ -1513,22 +1517,20 @@ class Driver:
         self.expect(c, "the app is still running 3 s later", self.app.alive())
 
     def a7_no_bridge_in_content(self):
-        """CH3.A7: a web page in the content view has no window.ipc / window.hiwaveChrome, with HIWAVE_RUSTKIT_CHROME=0 (flag off) and by default (flag on)."""
+        """CH3.A7: a web page in the content view has no window.ipc / window.hiwaveChrome while the RustKit chrome keeps its bridge."""
         c = "a7_no_bridge_in_content"
-        for label, env in (("flag off", WEBKIT_CHROME), ("flag on", None)):
-            if not self.open_page(c, "a7_bridge.html", env=env):
-                self.close_page()
-                continue
-            got = self.fixture.wait("beacon?a7-bridge=", 15, self.since)
-            seen = self.fixture.seen("a7-bridge=", self.since)
-            self.expect(c, "%s: the page's script ran and reported" % label, bool(got))
-            self.expect(c, "%s: the page sees typeof window.ipc, window.hiwaveChrome = undefined,undefined" % label,
-                        any("a7-bridge=undefined%2Cundefined" in r for r in seen), str(seen))
-            if label == "flag on":
-                # The chrome, an app-owned view, keeps its bridge meanwhile.
-                ipc = self.app.wait_log(r'RustKit chrome IPC body=\{"cmd":"get_sidebar_width"', 20)
-                self.expect(c, "%s: the chrome still posts get_sidebar_width" % label, bool(ipc))
+        if not self.open_page(c, "a7_bridge.html"):
             self.close_page()
+            return
+        got = self.fixture.wait("beacon?a7-bridge=", 15, self.since)
+        seen = self.fixture.seen("a7-bridge=", self.since)
+        self.expect(c, "the page's script ran and reported", bool(got))
+        self.expect(c, "the page sees typeof window.ipc, window.hiwaveChrome = undefined,undefined",
+                    any("a7-bridge=undefined%2Cundefined" in r for r in seen), str(seen))
+        # The chrome, an app-owned view, keeps its bridge meanwhile.
+        ipc = self.app.wait_log(r'RustKit chrome IPC body=\{"cmd":"get_sidebar_width"', 20)
+        self.expect(c, "the chrome still posts get_sidebar_width", bool(ipc))
+        self.close_page()
 
     def a2_chrome_navigate(self):
         """CH3.A2 3c: the address bar's navigate, run in the RustKit chrome, reaches the app and the page loads it."""
@@ -2134,6 +2136,75 @@ class Driver:
         self.expect(c, "Return in the address bar posted navigate with the typed text",
                     bool(ipc) and "zzqa3" in ipc.group(1), ipc.group(1) if ipc else "no navigate")
         self.expect(c, "the page did not hear the typed text", not self.fixture.seen("beacon?a3-key-z", mark))
+
+    def n1_cmd_t_typed_url(self):
+        """NEWTAB-URL-NO-LOAD: with the keyboard on the page, Cmd+T opens a tab whose address bar has the keyboard (Chrome 148: the omnibox is focused), so a URL typed with no click loads."""
+        c = "n1_cmd_t_typed_url"
+        if not self.a3_open(c):
+            return
+        if not self.can_input:
+            return self.not_run(c, "a URL typed after Cmd+T loads", self.why_not("Accessibility"))
+        pid = self.app.proc.pid
+        code, win = self.hw("window", pid)
+        mark = self.fixture.mark()
+        self.hw("click", pid, int(win["w"] * 0.5), int(win["h"] * 0.6))
+        self.expect(c, "the page took the click", self.fixture.wait("beacon?a3-click-", 5, mark))
+        time.sleep(0.3)
+        mark = self.fixture.mark()
+        self.hw("type", pid, "k")
+        self.expect(c, "the page has the keyboard (its keydown heard k)",
+                    self.fixture.wait("beacon?a3-key-k", 5, mark))
+        log_from = len(self.app.log_text())
+        self.hw("key", pid, 17, "cmd")  # Cmd+T
+        made = self.app.wait_log(r"New tab - navigating to start page", 5, log_from)
+        self.expect(c, "Cmd+T opened a tab on the start page", bool(made))
+        time.sleep(1.0)
+        target = "%s/h16_b.html?from=cmdt" % self.fixture.base
+        mark, log_from = self.fixture.mark(), len(self.app.log_text())
+        # No click: Chrome's Cmd+T leaves the keyboard in the new tab's omnibox.
+        self.hw("type", pid, target)
+        self.hw("key", pid, 36)
+        ipc = self.app.wait_log(r'RustKit chrome IPC body=\{"cmd":"navigate","url":"([^"]*)"', 10, log_from)
+        self.expect(c, "Return posted navigate with the URL typed after Cmd+T",
+                    bool(ipc) and ipc.group(1) == target, ipc.group(1) if ipc else "no navigate")
+        self.expect(c, "the typed page's script ran", self.fixture.wait("beacon?h16-b-ran-from=cmdt", 10, mark))
+
+    def n1_cmd_w_returns_keyboard(self):
+        """#1790 R1 (2): with the keyboard on the page, Cmd+T, type, Cmd+W: the page is shown with the keyboard (Chrome 148 restores the tab's focus); the typed text does not navigate it."""
+        c = "n1_cmd_w_returns_keyboard"
+        if not self.a3_open(c):
+            return
+        if not self.can_input:
+            return self.not_run(c, "the page has the keyboard after Cmd+T, Cmd+W", self.why_not("Accessibility"))
+        pid = self.app.proc.pid
+        code, win = self.hw("window", pid)
+        mark = self.fixture.mark()
+        self.hw("click", pid, int(win["w"] * 0.5), int(win["h"] * 0.6))
+        self.expect(c, "the page took the click", self.fixture.wait("beacon?a3-click-", 5, mark))
+        time.sleep(0.3)
+        log_from = len(self.app.log_text())
+        self.hw("key", pid, 17, "cmd")  # Cmd+T
+        made = self.app.wait_log(r"New tab - navigating to start page", 5, log_from)
+        self.expect(c, "Cmd+T opened a tab on the start page", bool(made))
+        time.sleep(1.0)
+        self.hw("type", pid, "zzqa")
+        time.sleep(0.3)
+        self.hw("key", pid, 13, "cmd")  # Cmd+W
+        closed = self.app.wait_log(r"Closed tab", 5, log_from)
+        self.expect(c, "Cmd+W closed the new tab", bool(closed))
+        back = self.app.wait_log(r"Loading URL .*a3_page\.html", 10, log_from)
+        self.expect(c, "the page came back", bool(back))
+        self.fixture.wait("beacon?a3-ready-", 10, mark)
+        time.sleep(1.5)
+        mark, log_from = self.fixture.mark(), len(self.app.log_text())
+        self.hw("type", pid, "k")
+        self.expect(c, "the page has the keyboard (its keydown heard k)",
+                    self.fixture.wait("beacon?a3-key-k", 5, mark))
+        self.hw("key", pid, 36)
+        time.sleep(1.0)
+        ipc = self.app.wait_log(r'RustKit chrome IPC body=\{"cmd":"navigate","url":"([^"]*)"', 1, log_from)
+        self.expect(c, "Return did not navigate with the text typed in the closed tab", not ipc,
+                    ipc.group(1) if ipc else "no navigate")
 
     def a3_resize(self):
         """CH3.A3: after a window resize the chrome's hole follows the page: page visible to the corner, clicks pass through."""
@@ -3095,6 +3166,56 @@ class Driver:
                     said_saved == written and said_saved,
                     "page said saved: %s, file written: %s" % (said_saved, written))
 
+    def a8_settings_keyboard(self):
+        """CH3.A8: the keyboard alone reaches the sidebar's Settings: after Cmd+L, Tab and Shift-Tab move the chrome's focus and Accessibility's focused element follows it; Space on Settings opens the settings window."""
+        c = "a8_settings_keyboard"
+        if not self.open_page(c, "e9_final.html"):
+            return
+        if not (self.can_input and self.pre.get("accessibility")):
+            return self.not_run(c, "Tab to Settings, Space", self.why_not("Accessibility"))
+        pid = self.app.proc.pid
+
+        def focused():
+            code, got = self.hw("focused", pid)
+            return got if code == 0 else {}
+
+        def name(el):
+            return "%s %s" % (el.get("role", "?"), el.get("title", ""))
+
+        # The first question starts the chrome's tree; it arrives a turn later.
+        focused()
+        time.sleep(0.5)
+        self.hw("key", pid, 37, "cmd")
+        time.sleep(0.5)
+        start = focused()
+        self.expect(c, "after Cmd+L the focused element is a text field", start.get("role") == "AXTextField",
+                    json.dumps(start))
+        seen = []
+        for _ in range(60):
+            self.hw("key", pid, 48)
+            time.sleep(0.25)
+            now = focused()
+            seen.append(name(now))
+            if now.get("role") == "AXButton" and now.get("title") == "Settings":
+                break
+        if not self.expect(c, "Tab reaches the sidebar's Settings, the focused element following",
+                           bool(seen) and seen[-1] == "AXButton Settings", " > ".join(seen[-8:])):
+            return
+        self.hw("key", pid, 48, "shift")
+        time.sleep(0.25)
+        back = focused()
+        self.expect(c, "Shift-Tab moves the focus back off Settings",
+                    bool(back) and name(back) != "AXButton Settings" and len(seen) > 1 and name(back) == seen[-2],
+                    "%s (expected %s)" % (name(back), seen[-2] if len(seen) > 1 else "?"))
+        self.hw("key", pid, 48)
+        time.sleep(0.25)
+        again = focused()
+        self.expect(c, "Tab comes back to Settings", name(again) == "AXButton Settings", name(again))
+        log_from = len(self.app.log_text())
+        self.hw("key", pid, 49)
+        self.expect(c, "Space on Settings opens the settings window",
+                    bool(self.app.wait_log(r"Opening settings window", 5, log_from)))
+
     # ── CH3.A3c: the alpha route (a transparent chrome surface) ─────────────
 
     # A rounded popup with a wide shadow over the page column, 6 s after boot.
@@ -3334,7 +3455,26 @@ class Driver:
         if not self.e3_focus(c, pid, w, h):
             return
         self.m1d_press(c, "Cmd+3 in a page text field", 20, ["cmd"], made[1], "select_tab_3")
-        self.m1d_press(c, "Cmd+9", 25, ["cmd"], made[3], "select_last_tab")
+        # Cmd+3 lands on a tab Cmd+T made, and a new tab's address bar takes the keyboard
+        # (NEWTAB-URL-NO-LOAD). Cmd+9 pressed from there reaches the chrome, whose own Cmd+1..9
+        # listener switches and cancels the key, so the menu never sees it (tab_shortcuts.rs: by
+        # design). The page is given the keyboard again first, by a click in its content (not
+        # e3_focus: the text field is on the keys page, and this tab is a blank one).
+        # The blank tab shows the new-tab page (ABOUT_HTML), which has a link to ko-fi.com in its
+        # middle: a click there opened a sixth tab, so the last tab was the active one and Cmd+9
+        # rightly had nothing to select (tab_for_shortcut: "the active tab is not selected again").
+        # The click goes at the page's left edge instead: the window opens with the 220 px sidebar
+        # (HIWAVE_TEST_SIDEBAR=open), so the page starts at x=220, and a click inside the sidebar
+        # would hand the keyboard back to the chrome. 6 px in is the page's margin or the column's
+        # padding, never its link. A tab the click made shows up in the log within a moment, so
+        # the check waits for one rather than looking once.
+        log_from = len(self.app.log_text())
+        self.hw("click", pid, 220 + 6, h * 0.5)
+        made_by_click = self.app.wait_log(r"Created tab: TabId", 1.5, log_from)
+        self.expect(c, "the click that gives the page the keyboard opened no tab", not made_by_click,
+                    made_by_click.group(0) if made_by_click else "")
+        time.sleep(0.4)
+        self.m1d_press(c, "Cmd+9 with the page focused", 25, ["cmd"], made[3], "select_last_tab")
         time.sleep(1.0)
         self.e3_focus(c, pid, w, h)
         # Ctrl let go before Tab: the release carries no Ctrl (R1 nit 1).
@@ -3446,8 +3586,7 @@ class Driver:
             if chord and focus:
                 pressed = self.log_epoch(chord.group(1)) - int(chord.group(2)) / 1000.0
                 ms = round((self.log_epoch(focus.group(1)) - pressed) * 1000, 1)
-            self.expect(c, "%s: Cmd+L took the address bar within 250 ms of the press" % what,
-                        bool(took) and ms is not None and ms < 250,
+            self.expect_timed(c, "%s: Cmd+L took the address bar" % what, 250, bool(took) and ms is not None, ms,
                         "%s ms from the press (driver wall clock %.0f ms); %s" % (
                             ms, (time.time() - t) * 1000, chord.group(0)[-160:] if chord else "no chord-to-menu line"))
             if query == "slowimg":
@@ -3598,16 +3737,16 @@ class Driver:
             self.close_page()
 
     CHECKS = ["h1", "h1_slow", "h2", "h3", "h4", "h4_slow", "h6", "h6_extent", "h8", "h16_click_nav", "h19_spin",
-              "i0a_script", "i0a_layout", "i0a_nav", "i0a_close", "e9_redirect", "e9_redirect_webkit", "a6_url_log", "a2_chrome_boots", "a7_no_bridge_in_content",
+              "i0a_script", "i0a_layout", "i0a_nav", "i0a_close", "e9_redirect", "a6_url_log", "a2_chrome_boots", "a7_no_bridge_in_content",
               "a2_chrome_navigate", "a2_chrome_typed_url", "a3_passthrough_click", "a3_dropdown_over_page",
               "a3b_context_menu_over_page", "a3b_unlisted_popup_over_page",
               "a3c_shadow_over_page", "a3c_rounded_corner", "a3c_find_dims_page", "a3c_chrome_band",
               "e6b_select_over_page",
-              "a3_cmd_l_from_page", "a3_resize", "e12_input_select_all", "e4_contextmenu",
+              "a3_cmd_l_from_page", "n1_cmd_t_typed_url", "n1_cmd_w_returns_keyboard", "a3_resize", "e12_input_select_all", "e4_contextmenu",
               "e4_contextmenu_prevented", "e4_dblclick_selects_word", "e4_drag", "e4_cursor_hand", "e4_tooltip",
               "e4_chrome_tab", "e19_icon_hover", "e22_focus_ring",
               "a4_shelf", "a4_inspector", "a4_settings", "a4_private",
-              "b11_settings_save",
+              "b11_settings_save", "a8_settings_keyboard",
               "e3_dead_key", "e3_dead_key_no_field", "e3_paste", "e3_cut_copy", "e3_undo", "e3_cmd_key_to_page", "e3_chrome_paste_url",
               "m1_cmd_w_repeat", "m1_cmd_w_after_clicks", "m1d_tab_shortcuts",
               "m1d_page_keeps_cmd_digits", "m1d_cmd_l_while_loading", "m1e_page_keeps_cmd_l", "m1f_escape_stops_with_sidebar",
@@ -3738,7 +3877,8 @@ class Driver:
         summary = {
             "app": str(self.binary), "sha256": sha, "seat": self.pre, "tally": tally,
             "assertions": [dict(check=r[0], name=r[1], status=r[2], detail=r[3],
-                                blocked_by=r[4] if len(r) > 4 else None) for r in self.results],
+                                blocked_by=r[4] if len(r) > 4 else None, kind=r[5] if len(r) > 5 else None)
+                           for r in self.results],
             "requests": getattr(self.fixture, "requests", []),
             "recording": recording,
         }

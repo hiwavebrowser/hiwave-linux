@@ -122,9 +122,25 @@ def _is_pattern(src: str, m: "re.Match[str]") -> bool:
     return "matches!(" in src[line_start:m.start()]
 
 
+
+def _layout_files() -> list:
+    """Every production source file of the layout crate, subdirectories included.
+
+    The crate was one directory of files with their tests inline; since the 2026-12 split it has
+    `paint/` and test modules in files of their own (`#[cfg(test)] mod x_tests;`). A flat glob missed
+    the first (every command built under `paint/` read as dead) and would read the second as
+    production code. A file is a test file when some file declares its module under `#[cfg(test)]`.
+    """
+    files = sorted(LAYOUT.rglob("*.rs"))
+    test_mods = set()
+    for path in files:
+        test_mods |= set(re.findall(r"#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+([a-z_0-9]+)\s*;", path.read_text()))
+    return [p for p in files if p.stem not in test_mods and "tests" not in p.relative_to(LAYOUT).parts[:-1]]
+
+
 def analyse() -> dict:
     variants: dict[str, list[tuple[str, bool]]] = {}
-    for path in sorted(LAYOUT.glob("*.rs")):
+    for path in _layout_files():
         src = path.read_text()
         # ignore test modules: a variant constructed only in tests is a
         # different (and much louder) problem than one constructed only in
@@ -171,7 +187,7 @@ def _reachability() -> tuple[dict[str, set[str]], set[str]]:
     appears in `live`.
     """
     srcs = []
-    for path in sorted(LAYOUT.glob("*.rs")):
+    for path in _layout_files():
         src = path.read_text()
         srcs.append(_production_source(src))
 

@@ -184,10 +184,13 @@ pub fn handle_message(state: &Arc<Mutex<AppState>>, message: IpcMessage) -> IpcR
         IpcMessage::ImportData { data, replace } => handle_import_data(state, &data, replace),
 
         // Data cleanup
+        // Cookies live in the content engine: the settings window's own
+        // path (`UserEvent::ClearBrowsingData`) clears them.
         IpcMessage::ClearBrowsingData {
             history,
             downloads,
             shelf,
+            ..
         } => handle_clear_browsing_data(state, history, downloads, shelf),
 
         // Cellar commands
@@ -395,7 +398,7 @@ fn handle_close_tab(state: &Arc<Mutex<AppState>>, id: &str) -> IpcResponse {
         .map(|tab| tab.workspace_id.0.to_string());
 
     let was_visible = state.shell.get_active_tab().map(|tab| tab.id) == Some(tab_id);
-    match state.shell.close_tab(tab_id) {
+    match state.close_tab(tab_id) {
         Ok(_) => {
             info!("Closed tab: {:?}", tab_id);
 
@@ -559,7 +562,13 @@ fn handle_delete_workspace(state: &Arc<Mutex<AppState>>, id: &str) -> IpcRespons
         .get_workspace(workspace_id)
         .map(|ws| ws.name.clone());
 
-    match state.shell.delete_workspace(workspace_id) {
+    // #1839 R2: the workspace's tabs close with it, and their sessionStorage.
+    let closing: Vec<u64> = state.shell.list_tabs(Some(workspace_id)).iter().map(|t| t.id.0).collect();
+    let deleted = state.shell.delete_workspace(workspace_id);
+    if deleted.is_ok() {
+        closing.into_iter().for_each(crate::tab_storage_closed);
+    }
+    match deleted {
         Ok(_) => {
             info!("Deleted workspace: {:?}", workspace_id);
             if let Some(name) = workspace_name {
@@ -895,17 +904,18 @@ fn handle_execute_command(state: &Arc<Mutex<AppState>>, id: &str) -> IpcResponse
 
     // Return action to be performed by main event loop
     let action = match id {
-        // The new tab page, not about:blank (an empty page, as in Chrome).
-        "new_tab" => Some(serde_json::json!({
-            "action": "navigate",
-            "url": "hiwave://newtab"
-        })),
+        // A new tab on the new tab page, as Cmd+T (#1790 R1): the app syncs
+        // the strip and runs its new-tab arm, which focuses the address bar.
+        "new_tab" => match handle_create_tab(state, None) {
+            IpcResponse::Success { .. } => Some(serde_json::json!({ "action": "new_tab" })),
+            _ => None,
+        },
         "close_tab" => {
             // Close the active tab
             let mut state = state.lock().unwrap();
             if let Some(tab) = state.shell.get_active_tab() {
                 let tab_id = tab.id;
-                let _ = state.shell.close_tab(tab_id);
+                let _ = state.close_tab(tab_id);
                 if let Err(e) = state.save_workspace_state() {
                     warn!("Failed to persist workspace state: {}", e);
                 }
@@ -943,7 +953,7 @@ fn handle_execute_command(state: &Arc<Mutex<AppState>>, id: &str) -> IpcResponse
         "toggle_shield" => {
             let mut state = state.lock().unwrap();
             let new_state = !state.shield.is_enabled();
-            state.shield.set_enabled(new_state);
+            state.set_shield(new_state);
             Some(serde_json::json!({
                 "action": "shield_toggled",
                 "enabled": new_state
@@ -1000,7 +1010,7 @@ fn handle_get_shield_stats(state: &Arc<Mutex<AppState>>) -> IpcResponse {
 
 fn handle_toggle_shield(state: &Arc<Mutex<AppState>>, enabled: bool) -> IpcResponse {
     let mut state = state.lock().unwrap();
-    state.shield.set_enabled(enabled);
+    state.set_shield(enabled);
     info!("Shield toggled: {}", enabled);
     IpcResponse::success(serde_json::json!({ "enabled": enabled }))
 }
@@ -1034,7 +1044,7 @@ fn handle_block_and_close(state: &Arc<Mutex<AppState>>, id: &str) -> IpcResponse
     }
 
     // Close the tab
-    match state.shell.close_tab(tab_id) {
+    match state.close_tab(tab_id) {
         Ok(_) => {
             info!("Blocked domain {} and closed tab {:?}", domain, tab_id);
             if let Err(e) = state.save_workspace_state() {
@@ -1467,7 +1477,7 @@ fn handle_get_sidebar_width(state: &Arc<Mutex<AppState>>) -> IpcResponse {
         // The frontend hardcoded `sidebarOpen = false` and never consulted
         // this setting — it restored the WIDTH VALUE while keeping the panel
         // collapsed, then dutifully reported width 0 back. "Sidebar does not
-        // load at all" (Pete, live run 2026-08-05) was a sidebar that never
+        // load at all" (owner, live run 2026-08-05) was a sidebar that never
         // opened by default; settings.json said default_open=true the whole
         // time, and no message carried it across.
         "default_open": sidebar_open_at_startup(
@@ -1480,7 +1490,7 @@ fn handle_get_sidebar_width(state: &Arc<Mutex<AppState>>) -> IpcResponse {
 /// The test harnesses' sidebar switch: `closed` starts the sidebar closed,
 /// `open` starts it open, whatever settings.json says. Unset (or any other
 /// value), the saved `sidebar_default_open` decides, as it does for users.
-/// Measurements (tools/stress/run.py, tools/latency, scripts/pete-session.sh)
+/// Measurements (tools/stress/run.py, tools/latency, scripts/hand-session.sh)
 /// set `closed` so the sidebar's width and its UI work stay out of them.
 pub(crate) const TEST_SIDEBAR_ENV: &str = "HIWAVE_TEST_SIDEBAR";
 
@@ -2210,5 +2220,60 @@ mod autofill_hardening_tests {
         let js = include_str!("../ui/autofill.js");
         assert!(!js.contains("addEventListener('message'") && !js.contains("addEventListener(\"message\""));
         assert!(!js.contains("hiwave_autofill_credentials"));
+    }
+}
+
+/// #1814 R2: every shield toggle (the toolbar button, the command palette, as well as
+/// Settings and import in state.rs) writes the switch the content view's interceptor reads,
+/// the app's blocker the toolbar shows, and the saved setting, together. The toolbar and the
+/// palette wrote only the app's blocker, so after Settings turned the shield off the toolbar
+/// could say "on" while every request was allowed.
+#[cfg(test)]
+mod shield_toggle_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// (interceptor switch, app blocker, saved setting, saved setting after a restart).
+    fn shield(state: &Arc<Mutex<AppState>>, config: &crate::state::AppConfig) -> (bool, bool, bool, bool) {
+        let s = state.lock().unwrap();
+        let restarted = AppState::new(config.clone()).unwrap();
+        (
+            s.shield_switch().load(Ordering::Relaxed),
+            s.shield.is_enabled(),
+            s.user_settings.shield_enabled,
+            restarted.user_settings.shield_enabled,
+        )
+    }
+
+    fn off_in_settings() -> (tempfile::TempDir, crate::state::AppConfig, Arc<Mutex<AppState>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::state::AppConfig {
+            data_dir: dir.path().to_path_buf(),
+            download_dir: dir.path().join("downloads"),
+            ..Default::default()
+        };
+        let mut s = AppState::new(config.clone()).unwrap();
+        let off = crate::state::UserSettings { shield_enabled: false, ..Default::default() };
+        s.update_settings(off).unwrap();
+        (dir, config, Arc::new(Mutex::new(s)))
+    }
+
+    #[test]
+    fn the_toolbar_toggle_after_settings_turned_the_shield_off_turns_all_of_it_on() {
+        let (_dir, config, state) = off_in_settings();
+        assert_eq!(shield(&state, &config), (false, false, false, false));
+        let _ = handle_toggle_shield(&state, true);
+        assert_eq!(shield(&state, &config), (true, true, true, true), "toolbar on");
+        let _ = handle_toggle_shield(&state, false);
+        assert_eq!(shield(&state, &config), (false, false, false, false), "toolbar off");
+    }
+
+    #[test]
+    fn the_palette_toggle_after_settings_turned_the_shield_off_turns_all_of_it_on() {
+        let (_dir, config, state) = off_in_settings();
+        let _ = handle_execute_command(&state, "toggle_shield");
+        assert_eq!(shield(&state, &config), (true, true, true, true), "palette on");
+        let _ = handle_execute_command(&state, "toggle_shield");
+        assert_eq!(shield(&state, &config), (false, false, false, false), "palette off");
     }
 }

@@ -16,19 +16,19 @@
 //! are out of scope.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method};
-use rustkit_http::AddressPolicy;
+use rustkit_http::{fetch_site, AddressPolicy};
 use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::security::{
     check_mixed_content, ContentSecurityPolicy, CorsChecker, CorsResult, CspDirective, CspSource,
-    MixedContentResult, MixedContentType, Origin,
+    MixedContentResult, MixedContentType, Origin, ReferrerPolicy,
 };
 use crate::{
     CredentialsMode, NetError, RedirectMode, Request, RequestDestination, RequestId,
@@ -57,6 +57,22 @@ pub struct ScriptRequest {
     pub redirect: RedirectMode,
     /// `Fetch`, `Xhr` or `Script` (module loads); anything else is treated as `Fetch`.
     pub destination: RequestDestination,
+    /// The request's referrer (Fetch §5.4 `RequestInit.referrer`), before its policy applies.
+    pub referrer: ScriptReferrer,
+    /// The request's own referrer policy (`RequestInit.referrerPolicy`); `None` takes the page's
+    /// ([`FetchPolicy::set_referrer_policy`]).
+    pub referrer_policy: Option<ReferrerPolicy>,
+}
+
+/// A script request's referrer (FETCH-REFERRER-POLICY): the page (`about:client`, the default),
+/// none (`referrer: ""`), or a URL of the page's own origin. A URL of any other origin is the
+/// page, as Chrome 148 sends it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ScriptReferrer {
+    #[default]
+    Client,
+    NoReferrer,
+    Url(Url),
 }
 
 impl ScriptRequest {
@@ -71,6 +87,8 @@ impl ScriptRequest {
             credentials: CredentialsMode::SameOrigin,
             redirect: RedirectMode::Follow,
             destination: RequestDestination::Fetch,
+            referrer: ScriptReferrer::Client,
+            referrer_policy: None,
         }
     }
 }
@@ -151,7 +169,10 @@ impl std::fmt::Display for Denial {
     }
 }
 
-/// Per-page caps (Pete's signed values).
+/// Per-page caps (the owner's signed values). The request budget is a token bucket: 500 burst, 50/s
+/// refill, shield-blocked requests free (`max_request_burst`, `request_refill_per_sec`,
+/// `refund_request_token`); approved by owner 2026-12-03, replacing the 500-per-page-lifetime cap,
+/// because pages live on after load (REQUEST-CAP).
 #[derive(Debug, Clone)]
 pub struct FetchLimits {
     pub max_redirects: usize,
@@ -162,7 +183,11 @@ pub struct FetchLimits {
     pub max_header_bytes: usize,
     pub max_in_flight_per_origin: usize,
     pub max_in_flight_per_page: usize,
-    pub max_total_requests: usize,
+    /// REQUEST-CAP: the script requests a page (its frames included) may start at once: a token
+    /// bucket this full at the start. Was `max_total_requests`, a cap for the page's whole life.
+    pub max_request_burst: usize,
+    /// The bucket's refill, in requests per second; 0 never refills (a whole-life cap).
+    pub request_refill_per_sec: u32,
 }
 
 impl Default for FetchLimits {
@@ -181,7 +206,8 @@ impl Default for FetchLimits {
             max_header_bytes: 16 * 1024,
             max_in_flight_per_origin: 6,
             max_in_flight_per_page: 24,
-            max_total_requests: 500,
+            max_request_burst: 500,
+            request_refill_per_sec: 50,
         }
     }
 }
@@ -295,13 +321,20 @@ pub struct FetchPolicy {
     page_origin: Origin,
     csp: Option<ContentSecurityPolicy>,
     limits: FetchLimits,
-    total: AtomicUsize,
+    /// REQUEST-CAP: the request budget, a token bucket (`max_request_burst`,
+    /// `request_refill_per_sec`): the tokens left, as of when.
+    budget: Mutex<(f64, Instant)>,
     cancel: tokio::sync::watch::Sender<bool>,
     page_slots: Arc<Semaphore>,
     origin_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
     preflight: Mutex<HashMap<String, PreflightEntry>>,
+    /// The page's referrer policy, for the requests that set none of their own.
+    referrer_policy: Mutex<ReferrerPolicy>,
     #[cfg(test)]
     address_override: Option<AddressPolicy>,
+    /// Tests move the policy's clock on with [`FetchPolicy::advance_clock`].
+    #[cfg(test)]
+    skew: Mutex<Duration>,
 }
 
 struct PreflightEntry {
@@ -481,6 +514,13 @@ struct Hop {
     body: Option<Bytes>,
     headers: HeaderMap,
     tainted: bool,
+    /// `Sec-Fetch-Site` for this hop: the least trusted relation between the page and every URL of
+    /// the chain so far (Fetch Metadata §2.4). Kept apart from `headers`, which the preflight reads.
+    site: &'static str,
+    /// The referrer every hop (and its preflight) goes out with, and the policy that shapes it
+    /// into the `Referer` ([`FetchPolicy::referrer_of`]).
+    referrer: Option<Url>,
+    referrer_policy: ReferrerPolicy,
 }
 
 impl FetchPolicy {
@@ -496,16 +536,85 @@ impl FetchPolicy {
         Self {
             page_origin: Origin::from_url(&page_url),
             csp,
-            total: AtomicUsize::new(0),
+            budget: Mutex::new((limits.max_request_burst as f64, Instant::now())),
             cancel: tokio::sync::watch::channel(false).0,
             page_slots: Arc::new(Semaphore::new(limits.max_in_flight_per_page)),
             origin_slots: Mutex::new(HashMap::new()),
             preflight: Mutex::new(HashMap::new()),
+            referrer_policy: Mutex::new(ReferrerPolicy::default()),
             limits,
             page_url,
             #[cfg(test)]
             address_override: None,
+            #[cfg(test)]
+            skew: Mutex::new(Duration::ZERO),
         }
+    }
+
+    /// FETCH-REFERRER-POLICY: the page's referrer policy (its `Referrer-Policy` header, then its
+    /// `<meta name=referrer>`), which every script request that sets no `referrerPolicy` of its
+    /// own follows, as navigations and subresources already do.
+    pub fn set_referrer_policy(&self, policy: ReferrerPolicy) {
+        *self.referrer_policy.lock().unwrap() = policy;
+    }
+
+    /// A script request's referrer and the policy its `Referer` follows: its own `referrerPolicy`,
+    /// else the page's. The referrer is the page, none (`referrer: ""`), or a URL of the page's own
+    /// origin; a URL of another origin is the page, as Chrome 148 sends it (Fetch §5.4: the
+    /// Request constructor makes it `client`). Checked here as well: the page hands the URL over.
+    fn referrer_of(&self, req: &ScriptRequest) -> (Option<Url>, ReferrerPolicy) {
+        let referrer = match &req.referrer {
+            ScriptReferrer::NoReferrer => None,
+            ScriptReferrer::Url(url) if self.page_origin.same_origin(&Origin::from_url(url)) => Some(url.clone()),
+            ScriptReferrer::Url(_) | ScriptReferrer::Client => Some(self.page_url.clone()),
+        };
+        let policy = req.referrer_policy.unwrap_or_else(|| *self.referrer_policy.lock().unwrap());
+        (referrer, policy)
+    }
+
+    /// The policy's clock: the request bucket refills by it.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + *self.skew.lock().unwrap();
+        #[cfg(not(test))]
+        Instant::now()
+    }
+
+    /// One request's token from the page's budget, if it has one: the bucket refills at
+    /// `request_refill_per_sec` up to `max_request_burst`. A runaway loop gets the burst at once and
+    /// then the refill rate; a page that asks now and then is never refused, however long it lives.
+    fn take_request_token(&self) -> bool {
+        let mut budget = self.budget.lock().unwrap();
+        // Read under the lock, so two takers can't store their times out of order.
+        let now = self.now();
+        let (tokens, at) = &mut *budget;
+        let rate = f64::from(self.limits.request_refill_per_sec);
+        let refill = now.saturating_duration_since(*at).as_secs_f64() * rate;
+        *tokens = (*tokens + refill).min(self.limits.max_request_burst as f64);
+        *at = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A token back for a request the shield blocked before any of it reached the network: blocked
+    /// ads never leave the machine, so they do not drain the page's budget. Called once per request,
+    /// for `Denial::Shield` on the first hop only (a redirect chain the shield stops partway has
+    /// already been on the network, so its token stays spent); never past the burst. A timeout, a
+    /// network error or a cancel keeps the token spent, so a runaway loop of failing requests is
+    /// paced like any other.
+    fn refund_request_token(&self) {
+        let mut budget = self.budget.lock().unwrap();
+        budget.0 = (budget.0 + 1.0).min(self.limits.max_request_burst as f64);
+    }
+
+    /// Moves this policy's clock `by` on (tests only).
+    #[cfg(test)]
+    fn advance_clock(&self, by: Duration) {
+        *self.skew.lock().unwrap() += by;
     }
 
     /// Cancel every request this policy has in flight or queued, and refuse
@@ -588,7 +697,7 @@ impl FetchPolicy {
     }
 
     /// The part of a request whose outcome depends on the order requests
-    /// start in, done now, synchronously: the total budget, the shape check,
+    /// start in, done now, synchronously: the request budget, the shape check,
     /// the `queued` stamp, and a place in the origin's slot queue (T8, the
     /// slot ticket). A caller that runs the request on another thread calls
     /// this where the request starts, so per-origin slots go in start order
@@ -605,11 +714,10 @@ impl FetchPolicy {
     /// queues waiters FIFO from their first poll, and the task's first poll
     /// of the same future installs its own waker (or finds the permit
     /// already assigned). Dropping the [`Reservation`] (abort, navigation,
-    /// view close) leaves the queue or returns the permit; the budget count
+    /// view close) leaves the queue or returns the permit; the budget token
     /// is not refunded, as when a running request is dropped.
     pub fn reserve(&self, req: &ScriptRequest, wait: Option<&SlotWait>) -> Result<Reservation, Denial> {
-        if self.total.fetch_add(1, Ordering::SeqCst) >= self.limits.max_total_requests {
-            self.total.fetch_sub(1, Ordering::SeqCst);
+        if !self.take_request_token() {
             return Err(Denial::BudgetExhausted);
         }
         self.validate_shape(req)?;
@@ -672,7 +780,14 @@ impl FetchPolicy {
             w.granted();
         }
 
-        match tokio::time::timeout(self.limits.timeout, self.run(loader, req)).await {
+        let reached_network = AtomicBool::new(false);
+        match tokio::time::timeout(self.limits.timeout, self.run(loader, req, &reached_network)).await {
+            Ok(Err(denial @ Denial::Shield(_))) => {
+                if !reached_network.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.refund_request_token();
+                }
+                Err(denial)
+            }
             Ok(r) => r,
             Err(_) => Err(Denial::Timeout),
         }
@@ -796,7 +911,15 @@ impl FetchPolicy {
         page_address_policy(&self.page_url, url)
     }
 
-    async fn run(&self, loader: &ResourceLoader, req: ScriptRequest) -> Result<ScriptResponse, Denial> {
+    /// `reached_network` is set once any hop's response has come back, so the caller can tell a
+    /// request the shield stopped at its first hop (nothing went out) from one it stopped partway
+    /// through a redirect chain.
+    async fn run(
+        &self,
+        loader: &ResourceLoader,
+        req: ScriptRequest,
+        reached_network: &AtomicBool,
+    ) -> Result<ScriptResponse, Denial> {
         let with_credentials = req.credentials == CredentialsMode::Include;
         let mut headers = HeaderMap::new();
         for (n, v) in req.headers.iter() {
@@ -812,7 +935,11 @@ impl FetchPolicy {
             body: req.body.clone(),
             headers,
             tainted: false,
+            site: fetch_site::relation(&self.page_url, &req.url),
+            referrer: None,
+            referrer_policy: ReferrerPolicy::default(),
         };
+        (hop.referrer, hop.referrer_policy) = self.referrer_of(&req);
         let mut redirects = 0usize;
         let mut redirected = false;
 
@@ -843,6 +970,7 @@ impl FetchPolicy {
             let resp = self
                 .send(loader, &req, &hop, origin_header.as_deref(), cross)
                 .await?;
+            reached_network.store(true, std::sync::atomic::Ordering::Relaxed);
             let status = resp.status.as_u16();
 
             if is_redirect_status(status) && resp.headers.contains_key("location") {
@@ -885,7 +1013,9 @@ impl FetchPolicy {
                 if leaves_origin && (!next.username().is_empty() || next.password().is_some()) {
                     return Err(Denial::Redirect("cross-origin redirect with credentials in URL".into()));
                 }
-                if !self.page_origin.same_origin(&next_origin) && !self.page_origin.same_origin(&cur_origin) {
+                // POLICY-TAINT-RULE: a hop taints the origin when it crosses origins away from one that is not
+                // the page's (Fetch §4.4 HTTP-redirect fetch; Chrome 148): within another origin it stays.
+                if leaves_origin && !self.page_origin.same_origin(&cur_origin) {
                     hop.tainted = true;
                 }
                 hop.headers.remove("proxy-authorization");
@@ -901,6 +1031,12 @@ impl FetchPolicy {
                         hop.headers.remove(h);
                     }
                 }
+                // A redirect's `Referrer-Policy` governs the hops after it (Fetch §4.4 HTTP-redirect
+                // fetch); one with no recognised token leaves the policy as it was.
+                if let Some(policy) = header_str(&resp.headers, "referrer-policy").and_then(ReferrerPolicy::parse_header) {
+                    hop.referrer_policy = policy;
+                }
+                hop.site = fetch_site::after_redirect(hop.site, &hop.url, &next);
                 hop.url = next;
                 redirected = true;
                 continue;
@@ -937,6 +1073,7 @@ impl FetchPolicy {
                 headers.insert("origin", v);
             }
         }
+        headers.insert("sec-fetch-site", HeaderValue::from_static(hop.site));
         let mut request = Request::get(hop.url.clone());
         request.method = hop.method.clone();
         request.headers = headers;
@@ -946,6 +1083,8 @@ impl FetchPolicy {
             RequestDestination::Script => RequestDestination::Script,
             _ => RequestDestination::Fetch,
         };
+        // Sec-Fetch-Mode is the script's own mode (fetch(), XHR; module scripts are CORS).
+        request.mode = Some(req.mode);
         // Cookies go with a request to the page's own origin that asked for
         // credentials, and nowhere else.
         request.credentials = match req.credentials {
@@ -954,7 +1093,8 @@ impl FetchPolicy {
             _ => CredentialsMode::SameOrigin,
         };
         request.timeout = Some(self.limits.timeout);
-        request.referrer = Some(self.page_url.clone());
+        request.referrer = hop.referrer.clone();
+        request.referrer_policy = hop.referrer_policy;
         // The shared cache is keyed by URL alone, so only a same-origin GET
         // may be served from it: a CORS response varies by `Origin`, and a
         // cross-origin hit would skip the address vet.
@@ -1010,13 +1150,16 @@ impl FetchPolicy {
         if let Ok(v) = HeaderValue::from_str(origin) {
             h.insert("origin", v);
         }
+        h.insert("sec-fetch-site", HeaderValue::from_static(hop.site));
         let mut request = Request::get(hop.url.clone());
         request.method = Method::OPTIONS;
         request.headers = h;
         request.destination = RequestDestination::Fetch;
+        request.mode = Some(RequestMode::Cors);
         request.credentials = CredentialsMode::Omit;
         request.timeout = Some(self.limits.timeout);
-        request.referrer = Some(self.page_url.clone());
+        request.referrer = hop.referrer.clone();
+        request.referrer_policy = hop.referrer_policy;
         let resp = loader
             .fetch_governed_hop(
                 request,
@@ -1131,7 +1274,7 @@ impl FetchPolicy {
 mod tests {
     use super::*;
     use crate::{InterceptAction, InterceptHandler, LoaderConfig, RequestInterceptor};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1392,6 +1535,93 @@ mod tests {
         assert_eq!(last.headers.get("origin").map(String::as_str), Some("null"), "origin is tainted after a cross-origin redirect");
     }
 
+    /// POLICY-TAINT-RULE (#1967): a hop taints the request's origin only when it crosses origins and
+    /// the origin it leaves is not the page's (Fetch §4.4 HTTP-redirect fetch). Chrome 148
+    /// (docs/diagnostics/2026-12-16/request-dest-headers/chrome-148-crossorigin-redirect.json): a
+    /// fetch() redirected within another origin keeps the page's `Origin`; from there back to the
+    /// page's origin it is `null`. Run by `cargo test -p rustkit-net --lib policy`.
+    #[tokio::test]
+    async fn a_hop_taints_the_origin_only_when_it_crosses_origins_away_from_another() {
+        let page_server = serve(|r| resp(200, &[("Access-Control-Allow-Origin", r.headers.get("origin").map(String::as_str).unwrap_or("-"))], b"home")).await;
+        let home = page_server.port;
+        let other = serve(move |r| match r.path.as_str() {
+            "/within" => resp(302, &[("Location", "/landed"), ("Access-Control-Allow-Origin", "*")], b""),
+            "/back" => resp(302, &[("Location", &format!("http://page.test:{home}/back-landed")), ("Access-Control-Allow-Origin", "*")], b""),
+            _ => resp(200, &[("Access-Control-Allow-Origin", "*")], b"landed"),
+        })
+        .await;
+        let p = allow_ports(page(&format!("http://page.test:{home}/")), &[home, other.port]);
+        let l = loader().with_resolver(Arc::new(PageTest));
+        p.execute(&l, get(other.url("/within").as_str())).await.expect("within");
+        let landed = other.seen().into_iter().find(|r| r.path == "/landed").expect("landed");
+        assert_eq!(landed.headers.get("origin").map(String::as_str), Some(format!("http://page.test:{home}").as_str()));
+        p.execute(&l, get(other.url("/back").as_str())).await.expect("back");
+        let back = page_server.seen().into_iter().find(|r| r.path == "/back-landed").expect("back landed");
+        assert_eq!(back.headers.get("origin").map(String::as_str), Some("null"));
+    }
+
+    /// `page.test` is loopback here: the test's page origin has a server of its own.
+    struct PageTest;
+    impl rustkit_http::Resolve for PageTest {
+        fn resolve<'a>(&'a self, _host: &'a str, port: u16) -> rustkit_http::ResolveFuture<'a> {
+            Box::pin(async move { Ok(vec![std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), port)]) })
+        }
+    }
+
+    /// Fetch Metadata §2.4: a fetch()/XHR redirect chain's `Sec-Fetch-Site` is the least trusted
+    /// relation between the page and any URL of the chain, not the last hop's alone (Chrome 148:
+    /// same-origin → cross-site → back to the page's origin arrives `cross-site`). The hops are
+    /// followed here, not by the transport. Run by `cargo test -p rustkit-net --lib policy`.
+    #[tokio::test]
+    async fn sec_fetch_site_is_the_least_trusted_relation_over_a_script_redirect_chain() {
+        let home = Arc::new(Mutex::new(0u16));
+        let back = |home: Arc<Mutex<u16>>| {
+            move |r: &Seen| {
+                let code = if r.path.contains("302") { 302 } else { 307 };
+                // A distinct end per chain: a same-origin GET to a URL already fetched is served from the cache.
+                let to = format!("http://127.0.0.1:{}/end{}", *home.lock().unwrap(), r.path);
+                resp(code, &[("Location", &to), ("Access-Control-Allow-Origin", "*")], b"")
+            }
+        };
+        // Another site (a host name, not the page's IP literal) and the same site on another port.
+        let other = serve(back(home.clone())).await;
+        let sibling = serve(back(home.clone())).await;
+        let (o, s) = (other.port, sibling.port);
+        let a = serve(move |r| match r.path.as_str() {
+            p if p.starts_with("/end") => resp(200, &[("Access-Control-Allow-Origin", "*")], b"end"),
+            p if p.starts_with("/via-other") => {
+                let code = if p.ends_with("302") { 302 } else { 307 };
+                resp(code, &[("Location", &format!("http://localhost:{o}/bounce{code}"))], b"")
+            }
+            _ => resp(307, &[("Location", &format!("http://127.0.0.1:{s}/bounce"))], b""),
+        })
+        .await;
+        *home.lock().unwrap() = a.port;
+        let p = allow_ports(page(&format!("http://127.0.0.1:{}/", a.port)), &[a.port, o, s]);
+        let l = loader();
+        let site_at_end = |srv: &Server, path: &str| {
+            let end = srv.seen().into_iter().find(|r| r.path == path).expect("the chain's end reached");
+            end.headers.get("sec-fetch-site").cloned().unwrap_or_default()
+        };
+
+        let mut post = ScriptRequest::get(a.url("/via-other-307"));
+        post.method = Method::POST;
+        post.body = Some(Bytes::from_static(b"x"));
+        post.headers.insert("content-type", HeaderValue::from_static("text/plain"));
+        p.execute(&l, post).await.expect("307 chain");
+        let first = a.seen().into_iter().find(|r| r.path == "/via-other-307").unwrap();
+        assert_eq!(first.headers.get("sec-fetch-site").map(String::as_str), Some("same-origin"));
+        assert_eq!(other.seen()[0].headers.get("sec-fetch-site").map(String::as_str), Some("cross-site"));
+        assert_eq!(site_at_end(&a, "/end/bounce307"), "cross-site", "307 POST back to the page's origin after another site");
+
+        p.execute(&l, ScriptRequest::get(a.url("/via-other-302"))).await.expect("302 chain");
+        assert_eq!(site_at_end(&a, "/end/bounce302"), "cross-site", "302 GET back to the page's origin after another site");
+
+        p.execute(&l, ScriptRequest::get(a.url("/via-sibling"))).await.expect("same-site chain");
+        assert_eq!(sibling.seen()[0].headers.get("sec-fetch-site").map(String::as_str), Some("same-site"));
+        assert_eq!(site_at_end(&a, "/end/bounce"), "same-site", "back to the page's origin after a same-site hop");
+    }
+
     #[tokio::test]
     async fn the_hop_cap_trips() {
         let me = Arc::new(Mutex::new(0u16));
@@ -1529,6 +1759,114 @@ mod tests {
         assert!(sent.iter().all(|r| !r.headers.contains_key("cookie")));
     }
 
+    // ---- FETCH-REFERRER-POLICY: the page's policy and the request's own -----
+    // Chrome 148 (docs/diagnostics/2026-12-16/fetch-referrer-policy/chrome-148-fetch-referrer-policy.json):
+    // fetch(), XHR and sendBeacon follow the page's <meta name=referrer>; a request's
+    // `referrerPolicy` wins over the page's; `referrer: ""` sends none, a same-origin URL is sent
+    // as given, and a URL of another origin is the page. Run by `cargo test -p rustkit-net --lib`.
+
+    /// Every request's Referer at the server, "-" when none, in order.
+    fn referers(s: &Server) -> Vec<String> {
+        s.seen().iter().map(|r| r.headers.get("referer").cloned().unwrap_or_else(|| "-".into())).collect()
+    }
+
+    fn referrer_server() -> impl std::future::Future<Output = Server> {
+        serve(|r| {
+            if r.method == "OPTIONS" {
+                return resp(204, &[("Access-Control-Allow-Origin", "http://page.test"), ("Access-Control-Allow-Methods", "PUT"), ("Access-Control-Allow-Headers", "x-token")], b"");
+            }
+            resp(200, &[("Access-Control-Allow-Origin", "http://page.test")], b"ok")
+        })
+    }
+
+    #[tokio::test]
+    async fn a_no_referrer_page_sends_no_referer_from_its_scripts() {
+        let s = referrer_server().await;
+        let p = allow_ports(page("http://page.test/a/page.html?q=1"), &[s.port]);
+        p.set_referrer_policy(ReferrerPolicy::NoReferrer);
+        let l = loader();
+        p.execute(&l, get(s.url("/get").as_str())).await.expect("get");
+        // A preflighted request: neither the OPTIONS nor the PUT carries one.
+        let mut put = get(s.url("/put").as_str());
+        put.method = Method::PUT;
+        put.body = Some(Bytes::from_static(b"x"));
+        put.headers.insert("x-token", HeaderValue::from_static("1"));
+        p.execute(&l, put).await.expect("put");
+        assert_eq!(referers(&s), ["-", "-", "-"]);
+    }
+
+    #[tokio::test]
+    async fn a_pages_policy_shapes_the_referer_of_its_scripts() {
+        let s = referrer_server().await;
+        let p = allow_ports(page("http://page.test/a/page.html?q=1"), &[s.port]);
+        let l = loader();
+        // The default, strict-origin-when-cross-origin: the origin to another origin.
+        p.execute(&l, get(s.url("/default").as_str())).await.expect("default");
+        p.set_referrer_policy(ReferrerPolicy::UnsafeUrl);
+        p.execute(&l, get(s.url("/unsafe").as_str())).await.expect("unsafe-url");
+        p.set_referrer_policy(ReferrerPolicy::SameOrigin);
+        p.execute(&l, get(s.url("/same").as_str())).await.expect("same-origin");
+        assert_eq!(referers(&s), ["http://page.test/", "http://page.test/a/page.html?q=1", "-"]);
+    }
+
+    #[tokio::test]
+    async fn a_requests_own_referrer_policy_wins_over_the_pages() {
+        let s = referrer_server().await;
+        let p = allow_ports(page("http://page.test/a/page.html?q=1"), &[s.port]);
+        p.set_referrer_policy(ReferrerPolicy::NoReferrer);
+        let l = loader();
+        let with = |path: &str, policy: ReferrerPolicy| {
+            let mut r = get(s.url(path).as_str());
+            r.referrer_policy = Some(policy);
+            r
+        };
+        p.execute(&l, with("/unsafe", ReferrerPolicy::UnsafeUrl)).await.expect("unsafe-url");
+        p.execute(&l, with("/origin", ReferrerPolicy::Origin)).await.expect("origin");
+        p.set_referrer_policy(ReferrerPolicy::UnsafeUrl);
+        p.execute(&l, with("/none", ReferrerPolicy::NoReferrer)).await.expect("no-referrer");
+        assert_eq!(referers(&s), ["http://page.test/a/page.html?q=1", "http://page.test/", "-"]);
+    }
+
+    #[tokio::test]
+    async fn a_requests_referrer_is_none_its_own_origins_url_or_the_page() {
+        let s = referrer_server().await;
+        let p = allow_ports(page("http://page.test/a/page.html?q=1"), &[s.port]);
+        p.set_referrer_policy(ReferrerPolicy::UnsafeUrl);
+        let l = loader();
+        let with = |path: &str, referrer: ScriptReferrer| {
+            let mut r = get(s.url(path).as_str());
+            r.referrer = referrer;
+            r
+        };
+        p.execute(&l, with("/empty", ScriptReferrer::NoReferrer)).await.expect("empty");
+        let own = Url::parse("http://page.test/other?x=1").unwrap();
+        p.execute(&l, with("/own", ScriptReferrer::Url(own))).await.expect("own origin");
+        let foreign = Url::parse("http://elsewhere.test/spoof").unwrap();
+        p.execute(&l, with("/foreign", ScriptReferrer::Url(foreign))).await.expect("other origin");
+        assert_eq!(referers(&s), ["-", "http://page.test/other?x=1", "http://page.test/a/page.html?q=1"]);
+    }
+
+    /// #1989 R2: a redirect response's `Referrer-Policy` header becomes the request's policy for
+    /// the hops after it (Fetch §4.4 HTTP-redirect fetch, step "set request's referrer policy").
+    #[tokio::test]
+    async fn a_redirects_referrer_policy_header_governs_the_next_hop() {
+        let s = serve(|r| match r.path.as_str() {
+            // `*`: the hop is same-origin but another origin than the page's, which taints the
+            // request's origin (`null`) here.
+            "/hop" => resp(302, &[("Location", "/landed"), ("Referrer-Policy", "no-referrer"), ("Access-Control-Allow-Origin", "*")], b""),
+            "/origin-hop" => resp(302, &[("Location", "/landed-origin"), ("Referrer-Policy", "bogus, origin"), ("Access-Control-Allow-Origin", "*")], b""),
+            _ => resp(200, &[("Access-Control-Allow-Origin", "*")], b"ok"),
+        })
+        .await;
+        let p = allow_ports(page("http://page.test/a/page.html?q=1"), &[s.port]);
+        p.set_referrer_policy(ReferrerPolicy::UnsafeUrl);
+        let l = loader();
+        p.execute(&l, get(s.url("/hop").as_str())).await.expect("hop");
+        p.execute(&l, get(s.url("/origin-hop").as_str())).await.expect("origin hop");
+        let full = "http://page.test/a/page.html?q=1";
+        assert_eq!(referers(&s), [full, "-", full, "http://page.test/"]);
+    }
+
     #[tokio::test]
     async fn a_non_simple_request_preflights_and_is_denied_without_permission() {
         let s = serve(|r| {
@@ -1652,7 +1990,8 @@ mod tests {
             max_response_bytes: 100,
             max_request_body_bytes: 10,
             timeout: Duration::from_millis(300),
-            max_total_requests: 4,
+            max_request_burst: 4,
+            request_refill_per_sec: 0,
             ..FetchLimits::default()
         };
         let p = allow_ports(
@@ -1843,7 +2182,7 @@ mod tests {
     /// with the denial the running request gave before.
     #[test]
     fn reserve_refuses_over_budget_and_bad_shape_at_once() {
-        let limits = FetchLimits { max_total_requests: 1, ..FetchLimits::default() };
+        let limits = FetchLimits { max_request_burst: 1, request_refill_per_sec: 0, ..FetchLimits::default() };
         let p = FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits.clone());
         let mut bad = ScriptRequest::get(Url::parse("http://page.test/x").unwrap());
         bad.method = Method::from_bytes(b"TRACE").unwrap();
@@ -1855,6 +2194,115 @@ mod tests {
         assert!(wait.waited().is_some(), "queued is stamped by reserve");
         assert!(matches!(p.reserve(&ok, None), Err(Denial::BudgetExhausted)));
         drop(first);
+    }
+
+    /// REQUEST-CAP: a page that lives long and asks now and then is never refused. The cap was
+    /// 500 requests for the page's whole life, shared with its frames: a long-lived app (polling,
+    /// infinite scroll, analytics) stopped networking for good. Chrome has no such cap.
+    #[test]
+    fn spaced_requests_over_a_long_life_are_not_refused() {
+        let p = FetchPolicy::for_page(Url::parse("http://page.test/").unwrap(), None);
+        let req = ScriptRequest::get(Url::parse("http://page.test/poll").unwrap());
+        for i in 0..600 {
+            let r = p.reserve(&req, None);
+            assert!(r.is_ok(), "request {i}, one a second, was refused: {:?}", r.err());
+            p.advance_clock(Duration::from_secs(1));
+        }
+    }
+
+    /// REQUEST-CAP: a tight runaway loop is still stopped: the burst (500) at once, then only the
+    /// refill (50 a second, owner 2026-12-03: about twice the busiest real stretch on the 26 board
+    /// sites' Chrome recordings, weather.com's ad auction at ~26/s).
+    #[test]
+    fn a_tight_loop_is_stopped_at_the_burst_and_paced_after() {
+        let p = FetchPolicy::for_page(Url::parse("http://page.test/").unwrap(), None);
+        let req = ScriptRequest::get(Url::parse("http://page.test/spin").unwrap());
+        let granted = (0..10_000).filter(|_| p.reserve(&req, None).is_ok()).count();
+        assert_eq!(granted, 500, "a loop at one instant gets the burst");
+        assert!(matches!(p.reserve(&req, None), Err(Denial::BudgetExhausted)));
+        p.advance_clock(Duration::from_secs(1));
+        let paced = (0..10_000).filter(|_| p.reserve(&req, None).is_ok()).count();
+        assert_eq!(paced, 50, "a second later the loop gets the refill, no more");
+        p.advance_clock(Duration::from_secs(3600));
+        let full = (0..10_000).filter(|_| p.reserve(&req, None).is_ok()).count();
+        assert_eq!(full, 500, "an idle hour refills to the burst, not past it");
+    }
+
+    /// REQUEST-CAP: a request the shield blocks at its first hop never left the machine, so it gives
+    /// its token back, exactly once: blocked ads do not drain the page's budget. The bucket is
+    /// drained below its burst first, so a second refund (or a refund that skipped the take) would
+    /// show as a token too many; 1,000 blocked requests on the one token left are never refused.
+    #[tokio::test]
+    async fn a_shield_blocked_request_gives_its_token_back() {
+        let s = serve(|_| resp(200, &[("Access-Control-Allow-Origin", "*")], b"ok")).await;
+        let mut ic = RequestInterceptor::new();
+        ic.add_handler(Arc::new(BlockAds));
+        let l = ResourceLoader::with_interceptor(LoaderConfig::default(), Some(ic)).unwrap();
+        let limits = FetchLimits { max_request_burst: 3, request_refill_per_sec: 0, ..FetchLimits::default() };
+        let p = allow_ports(FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits), &[s.port]);
+        let req = ScriptRequest::get(s.url("/ok"));
+        let held = (p.reserve(&req, None).unwrap(), p.reserve(&req, None).unwrap());
+        // One token left of three.
+        for i in 0..1_000 {
+            let r = p.execute(&l, ScriptRequest::get(s.url("/ads/x.js"))).await;
+            assert_eq!(r.unwrap_err(), Denial::Shield(None), "blocked request {i}");
+        }
+        assert_eq!(s.hits(), 0);
+        let last = p.reserve(&req, None).expect("the one token left is still there");
+        assert!(
+            matches!(p.reserve(&req, None), Err(Denial::BudgetExhausted)),
+            "and exactly one: each blocked request gave back +1, no more"
+        );
+        drop((held, last));
+    }
+
+    /// REQUEST-CAP (#1641 R1): only a request that never reached the network is free. A redirect
+    /// chain the shield stops at a later hop has already been on the network (its first hop was
+    /// answered), so its token stays spent; the same blocked URL asked directly refunds.
+    #[tokio::test]
+    async fn a_redirect_into_a_blocked_url_spends_its_token_and_a_direct_one_does_not() {
+        let s = serve(|_| resp(200, &[("Access-Control-Allow-Origin", "*")], b"ad")).await;
+        let to = format!("http://127.0.0.1:{}/ads/y.js", s.port);
+        let r2 = serve(move |_| resp(302, &[("Location", &to), ("Access-Control-Allow-Origin", "*")], b"")).await;
+        let mut ic = RequestInterceptor::new();
+        ic.add_handler(Arc::new(BlockAds));
+        let l = ResourceLoader::with_interceptor(LoaderConfig::default(), Some(ic)).unwrap();
+        let limits = FetchLimits { max_request_burst: 2, request_refill_per_sec: 0, ..FetchLimits::default() };
+        let p = allow_ports(
+            FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits),
+            &[s.port, r2.port],
+        );
+        // Direct: blocked at the first hop, refunded; the bucket stays at 2.
+        assert_eq!(p.execute(&l, ScriptRequest::get(s.url("/ads/x.js"))).await.unwrap_err(), Denial::Shield(None));
+        // Through a redirect: the first hop went out (r2 answered 302), so this spends one.
+        assert_eq!(p.execute(&l, ScriptRequest::get(r2.url("/"))).await.unwrap_err(), Denial::Shield(None));
+        assert_eq!(r2.hits(), 1);
+        assert_eq!(s.hits(), 0);
+        let req = ScriptRequest::get(s.url("/ok"));
+        let one = p.reserve(&req, None).expect("one token left after the redirected request");
+        assert!(
+            matches!(p.reserve(&req, None), Err(Denial::BudgetExhausted)),
+            "the redirected request kept its token spent"
+        );
+        drop(one);
+    }
+
+    /// REQUEST-CAP: only a shield block gives the token back. A request that times out (or fails
+    /// on the network, or is cancelled) spent it: a runaway loop of failing requests is paced
+    /// like any other.
+    #[tokio::test]
+    async fn a_timed_out_request_still_spends_its_token() {
+        let slow = serve_with(Duration::from_secs(3), |_| resp(200, &[("Access-Control-Allow-Origin", "*")], b"late")).await;
+        let limits = FetchLimits {
+            max_request_burst: 1,
+            request_refill_per_sec: 0,
+            timeout: Duration::from_millis(200),
+            ..FetchLimits::default()
+        };
+        let p = allow_ports(FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits), &[slow.port]);
+        let l = loader();
+        assert_eq!(p.execute(&l, ScriptRequest::get(slow.url("/"))).await.unwrap_err(), Denial::Timeout);
+        assert!(matches!(p.reserve(&ScriptRequest::get(slow.url("/")), None), Err(Denial::BudgetExhausted)));
     }
 
     #[test]
@@ -1924,7 +2372,7 @@ mod tests {
     #[tokio::test]
     async fn after_cancel_every_call_is_refused_at_once_without_spending_the_budget() {
         let s = serve(|_| resp(200, &[("Access-Control-Allow-Origin", "*")], b"ok")).await;
-        let limits = FetchLimits { max_total_requests: 2, ..FetchLimits::default() };
+        let limits = FetchLimits { max_request_burst: 2, request_refill_per_sec: 0, ..FetchLimits::default() };
         let p = allow_ports(
             FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits),
             &[s.port],
@@ -2023,7 +2471,7 @@ mod tests {
     #[tokio::test]
     async fn an_already_aborted_token_is_refused_at_once_without_spending_the_budget() {
         let s = serve(|_| resp(200, &[("Access-Control-Allow-Origin", "*")], b"ok")).await;
-        let limits = FetchLimits { max_total_requests: 1, ..FetchLimits::default() };
+        let limits = FetchLimits { max_request_burst: 1, request_refill_per_sec: 0, ..FetchLimits::default() };
         let p = allow_ports(
             FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits),
             &[s.port],
@@ -2271,7 +2719,13 @@ mod tests {
         let m = module(&p, &loader(), &s.url("/m.js")).await.expect("module");
         assert_eq!(m.source, "export const a = 1;");
         assert_eq!(m.final_url, s.url("/m.js"));
-        assert_eq!(s.seen()[0].headers.get("origin"), None, "same-origin GET carries no Origin");
+        // A module script is a CORS request: Chrome 148 sends Origin even same-origin (chrome-148.json `/r/module.js`).
+        let origin = s.url("/").origin().ascii_serialization();
+        assert_eq!(
+            s.seen()[0].headers.get("origin").map(String::as_str),
+            Some(origin.as_str()),
+            "a same-origin module request carries the page's Origin"
+        );
     }
 
     #[tokio::test]
@@ -2443,7 +2897,7 @@ mod tests {
     #[tokio::test]
     async fn module_fetches_share_the_per_page_budgets() {
         let s = serve(|_| resp(200, &[("Content-Type", JS)], b"export {}")).await;
-        let limits = FetchLimits { max_total_requests: 2, ..FetchLimits::default() };
+        let limits = FetchLimits { max_request_burst: 2, request_refill_per_sec: 0, ..FetchLimits::default() };
         let p = FetchPolicy::with_limits(s.url("/"), None, limits);
         let l = loader();
         assert!(module(&p, &l, &s.url("/a.js")).await.is_ok());

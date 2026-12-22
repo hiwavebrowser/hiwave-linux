@@ -9,6 +9,7 @@ members = [
     "crates/hiwave-shield-intercept",
     "crates/hiwave-mcp",
     "crates/hiwave-vault",
+    "crates/hiwave-profile",
     "crates/hiwave-shell",
     "crates/hiwave-analytics",
     "crates/hiwave-app",
@@ -26,6 +27,15 @@ members = [
     "crates/rustkit-codecs",
     "crates/rustkit-layout",
     "crates/rustkit-js",
+    "crates/sg-engine",
+    "crates/sg-engine-api",
+    "crates/sg-value",
+    "crates/sg-heap",
+    "crates/sg-object",
+    "crates/sg-bytecode",
+    "crates/sg-vm",
+    "crates/sg-builtins",
+    "crates/sg-bench",
     "crates/rustkit-bindings",
     "crates/rustkit-net",
     "crates/rustkit-image",
@@ -107,6 +117,7 @@ hiwave-shield = { path = "crates/hiwave-shield" }
 hiwave-shield-intercept = { path = "crates/hiwave-shield-intercept" }
 hiwave-mcp = { path = "crates/hiwave-mcp" }
 hiwave-vault = { path = "crates/hiwave-vault" }
+hiwave-profile = { path = "crates/hiwave-profile" }
 hiwave-shell = { path = "crates/hiwave-shell" }
 hiwave-analytics = { path = "crates/hiwave-analytics" }
 hiwave-app = { path = "crates/hiwave-app" }

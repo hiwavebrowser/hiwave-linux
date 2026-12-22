@@ -4,6 +4,7 @@
     python3 tools/stress/run.py --suite speedometer --engine hiwave --binary target/release/hiwave
     python3 tools/stress/run.py --suite motionmark  --engine hiwave-headless --binary target/release/parity-capture
     python3 tools/stress/run.py --suite jetstream   --engine chrome --binary "<Chrome for Testing>"
+    STRESS_LADYBIRD=<ladybird> python3 tools/stress/run.py --suite motionmark --engine ladybird
 
 Suites: speedometer (3.1), motionmark (1.3.2), jetstream (2.2), pinned in
 pins.json and checked out by fetch.sh under $STRESS_SUITES (default
@@ -25,6 +26,15 @@ Engines:
   chrome           Chrome for Testing, headless unless --headed (headed takes
                    the same lock). Its non-loopback requests go to a local
                    sink that refuses and records them.
+  ladybird         a Ladybird release build (the executable inside
+                   Ladybird.app), headless, a fresh profile per launch, under
+                   the same loopback-only sandbox as hiwave-headless, with the
+                   socket watch over its whole process tree. --binary, or
+                   STRESS_LADYBIRD. The record's `ladybird_build` is read from
+                   the build receipt (build-receipt.json in a folder above the
+                   binary, or STRESS_LADYBIRD_RECEIPT): commit, preset, CMake
+                   options, compiler, and whether the receipt describes this
+                   binary.
 
 The page reports to this server (reporter.js, added to the served runner
 page; the suite on disk is not edited). Output: one JSON file per run in
@@ -37,7 +47,9 @@ start.
 """
 import argparse
 import datetime
+import errno
 import hashlib
+import hmac
 import json
 import os
 import pathlib
@@ -56,11 +68,19 @@ from urllib.parse import urlsplit, parse_qs
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import census2x as c2x  # noqa: E402  (beside this file)
+import ci_windows  # noqa: E402  (beside this file)
 sys.path.insert(0, str(REPO / "tools" / "real_window"))
 
 PINS = json.loads((HERE / "pins.json").read_text())["suites"]
 SUITES_DIR = pathlib.Path(os.environ.get("STRESS_SUITES", pathlib.Path.home() / "zg-measure" / "stress-suites"))
 LOCK = pathlib.Path.home() / ".claude" / "realwindow.lock"
+# Held for the whole of a timed run, so builds on the same machine can wait for it: "<pid> <run name>".
+# Seats check it before a cargo invocation. Removed at exit, error or signal included (a run killed
+# outright leaves its PID, which a reader can find is gone).
+TIMED_LOCK = pathlib.Path.home() / ".claude" / "timed-run.lock"
 MIN_IDLE_S = 180
 # The Mac's load rule (2026-11-11): nothing starts at a 1-minute load of
 # START_LOAD or more, and a score counts only when the run started below
@@ -85,11 +105,19 @@ SUITE = {
                     "env": {"HIWAVE_NESTED_CONTEXTS": "1"}},
     "motionmark": {"page": "/MotionMark/index.html", "timeout": 900, "stall": 180,
                    "env": {"HIWAVE_NESTED_CONTEXTS": "1"}},
-    "jetstream": {"page": "/index.html", "timeout": 3600, "stall": 600},
+    # JetStream runs each test in a frame made inside a frame (`magic` > `magicframe`, written with
+    # document.open/write): without the flag a headless run says `test <name>` and idles at 0% CPU.
+    "jetstream": {"page": "/index.html", "timeout": 3600, "stall": 600,
+                  "env": {"HIWAVE_NESTED_CONTEXTS": "1"}},
     # Not a benchmark: tools/stress/control/index.html tries one off-machine
     # fetch and then reports a score. A run of it must end `invalid` on
     # every engine; `ok` means the offline check is blind there.
     "control": {"page": "/index.html", "timeout": 60, "stall": 30},
+    # Our own pages (census2x.py, docs/design/CENSUS2X_BENCH.md), generated rather than pinned. The
+    # timing passes run each page in an iframe of the runner, so they need nested contexts too. A page
+    # that posts nothing for `stall` seconds is a HANG in its phase; the run goes on from the next page.
+    "census2x": {"page": "/index.html", "timeout": 1800, "stall": 60,
+                 "env": {"HIWAVE_NESTED_CONTEXTS": "1"}},
 }
 
 
@@ -119,6 +147,8 @@ def runner_url(base, suite, args):
         return base + "/MotionMark/index.html"
     if suite == "control":
         return base + "/index.html"
+    if suite == "census2x":
+        return base + args.c2x_launches.path()
     q = "?report=true"
     for t in args.only or []:
         q += "&test=" + t
@@ -176,6 +206,9 @@ class Record:
         self.last = time.time()
         self.last_path = None
         self.progress = []
+        # JS-HEAP-GROWTH: a callable giving the engine process's resident MB (set once it runs), read on
+        # each progress event so a test's start carries what the engine held when it began.
+        self.rss_probe = None
         self.errors = []
         self.result = None
         self.done_score = None
@@ -223,6 +256,10 @@ def make_handler(root, record, inject_page, inject_html):
             if url.path == "/__stress/done":
                 record.done_score = parse_qs(url.query).get("score", [None])[0]
                 return self.reply(200)
+            if url.path in ("/__stress/progress", "/__stress/error", "/__stress/result"):
+                # The plain-GET twin of the POST (?json=<body>), for an engine whose POST is broken.
+                body = parse_qs(url.query).get("json", [""])[0]
+                return self.reply(200) if store(url.path, body.encode("utf-8")) else self.reply(404, b"no such endpoint")
             if url.path in inject_page:
                 f = root / url.path.lstrip("/")
                 html = f.read_text(encoding="utf-8")
@@ -241,24 +278,35 @@ def make_handler(root, record, inject_page, inject_html):
             url = urlsplit(self.path)
             record.touch(url.path)
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            try:
-                data = json.loads(body.decode("utf-8", "replace") or "null")
-            except ValueError:
-                data = {"unparsed": body[:300].decode("utf-8", "replace")}
-            with record.lock:
-                if url.path == "/__stress/progress":
-                    data["t"] = record.at()
-                    record.progress.append(data)
-                elif url.path == "/__stress/error":
-                    data["t"] = record.at()
-                    record.errors.append(data)
-                elif url.path == "/__stress/result":
-                    record.result = data
-                elif url.path == "/report":
-                    record.jetstream_report = data
-                else:
-                    return self.reply(404, b"no such endpoint")
-            self.reply(200)
+            self.reply(200) if store(url.path, body) else self.reply(404, b"no such endpoint")
+
+    def store(path, body):
+        arrived = time.time()
+        try:
+            data = json.loads(body.decode("utf-8", "replace") or "null")
+        except ValueError:
+            data = {"unparsed": body[:300].decode("utf-8", "replace")}
+        if not isinstance(data, dict):
+            data = {"value": data}
+        with record.lock:
+            if path == "/__stress/progress":
+                data["t"] = record.at()
+                if str(data.get("event", "")).startswith("c2x-"):
+                    # census2x's clock check compares the page's clock with this one, to the ms.
+                    data["t_ms"] = round((arrived - record.t0) * 1000.0, 2)
+                if record.rss_probe is not None:
+                    data["rss_mb"] = record.rss_probe()
+                record.progress.append(data)
+            elif path == "/__stress/error":
+                data["t"] = record.at()
+                record.errors.append(data)
+            elif path == "/__stress/result":
+                record.result = data
+            elif path == "/report":
+                record.jetstream_report = data
+            else:
+                return False
+        return True
 
     return Handler
 
@@ -367,7 +415,7 @@ def engine_flags(engine, extra_env, inherited=None, turn_budget=None):
     with it: `start_hiwave`); for the headless engine it is an argument,
     not a variable. The record has the number as `live_turn_budget_ms`
     either way."""
-    if engine == "chrome":
+    if engine in ("chrome", "ladybird"):
         return {}
     inherited = os.environ if inherited is None else inherited
     forced, dropped = engine_env(extra_env, inherited)
@@ -443,9 +491,96 @@ def finite_load(load):
     return [round(x, 2) if x != float("inf") else None for x in load]
 
 
+def raw_hardware_id():
+    """This machine's hardware identity (macOS IOPlatformUUID, Linux machine-id, Windows MachineGuid), or None."""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True, text=True,
+                                 timeout=10).stdout
+            m = re.search(r'"IOPlatformUUID" = "([^"]+)"', out)
+            return m.group(1) if m else None
+        if WINDOWS:
+            out = subprocess.run(["reg", "query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            m = re.search(r"MachineGuid\s+REG_SZ\s+(\S+)", out)
+            return m.group(1) if m else None
+        for f in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+            if os.path.exists(f):
+                return pathlib.Path(f).read_text().strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+HWID_SALT_FILE = pathlib.Path.home() / ".config" / "hiwave" / "hwid-salt"
+
+
+SALT_RE = re.compile(r"[0-9a-f]{64}")
+
+
+SALT_SHOWN = "~/.config/hiwave/hwid-salt"   # how records name the salt file: never the expanded home path
+
+
+class SaltProblem(Exception):
+    """A salt that is not used; str() is a reason code and fixed words, safe to record."""
+    pass
+
+
+def hwid_salt():
+    """A random salt made once per machine and kept only on it (mode 600, outside any repository). It is written to
+    a temp file and linked into place, so the salt file is either absent or complete; a salt that is not 64 hex
+    digits, or (off Windows) a file others can read, is refused (SaltProblem), never used."""
+    def read():
+        if not WINDOWS:
+            mode = HWID_SALT_FILE.stat().st_mode & 0o777
+            if mode != 0o600:
+                raise SaltProblem("salt-mode: %s has mode %o, not 600: not used (chmod 600 it, or delete it to make a "
+                                  "new one)" % (SALT_SHOWN, mode))
+        salt = HWID_SALT_FILE.read_text().strip()
+        if not SALT_RE.fullmatch(salt):
+            raise SaltProblem("salt-content: %s does not hold 64 hex digits: not used (delete it to make a new one)"
+                              % SALT_SHOWN)
+        return salt
+
+    if HWID_SALT_FILE.exists():
+        return read()
+    HWID_SALT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".hwid-salt.", dir=str(HWID_SALT_FILE.parent))   # mkstemp: mode 600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(os.urandom(32).hex() + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, str(HWID_SALT_FILE))   # atomic, and fails if another run linked its salt first
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(tmp)
+    return read()
+
+
 def host_info():
+    """The machine a run ran on. `hw_id` tells machines of one model apart (report.py --paired holds a control to it).
+    It is HMAC-sha256 of the platform id keyed with this machine's private salt (hwid_salt), cut to 16 hex: the same
+    machine keeps its id, and the id cannot be linked to the platform id by anyone without the salt."""
     u = platform.uname()
-    return {"cpus": os.cpu_count(), "machine": u.machine, "os": (u.system + " " + u.version) if WINDOWS else u.release}
+    raw = raw_hardware_id()
+    out = {"cpus": os.cpu_count(), "machine": u.machine, "os": (u.system + " " + u.version) if WINDOWS else u.release,
+           "hw_id": None}
+    if raw:
+        try:
+            out["hw_id"] = hmac.new(bytes.fromhex(hwid_salt()), raw.encode(), hashlib.sha256).hexdigest()[:16]
+        except SaltProblem as e:
+            # The run goes on without an id (report.py matches it on the model only, with a warning).
+            out["hw_id_problem"] = str(e)
+        except OSError as e:
+            # errno name only: an OSError's text carries the expanded path
+            out["hw_id_problem"] = "salt-io: %s could not be read or made (%s)" % (
+                SALT_SHOWN, errno.errorcode.get(e.errno, "error") if e.errno else type(e).__name__)
+        if out.get("hw_id_problem"):
+            print("hw_id: %s" % out["hw_id_problem"], file=sys.stderr)
+    return out
 
 
 def sandboxed(binary, work):
@@ -471,9 +606,13 @@ class SocketWatch:
     (`log_off_machine`), and headless runs also have the engine's event log
     when they are left to write it."""
 
-    def __init__(self, interval=1.0):
+    def __init__(self, interval=1.0, tree=False):
+        # tree: also every descendant of the watched pids, looked up on each sample (a multi-process
+        # engine such as Ladybird talks to the network from a helper process).
         self.pids, self.interval, self.peers, self.stop = [], interval, set(), threading.Event()
+        self.tree = tree
         self.samples, self.failed = 0, 0  # samples that answered, samples that did not
+        self.seen = set()  # every pid sampled (the run's process tree, for the sandbox's deny log)
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.thread.start()
 
@@ -484,7 +623,12 @@ class SocketWatch:
 
     def loop(self):
         while not self.stop.is_set():
-            for pid in list(self.pids):
+            pids = list(self.pids)
+            if self.tree and pids:
+                ps = process_table()
+                pids = descendants(pids, ps) if ps is not None else pids
+            self.seen.update(pids)
+            for pid in pids:
                 out = netstat_sockets(pid) if WINDOWS else lsof_sockets(pid)
                 if out is None:
                     self.failed += 1  # not an answer: never read as "no sockets"
@@ -497,6 +641,31 @@ class SocketWatch:
         self.stop.set()
         self.thread.join(timeout=12)
         return sorted(self.peers)
+
+
+def process_table():
+    """`ps -axo pid,ppid` output, or None when ps did not answer."""
+    try:
+        r = subprocess.run(["ps", "-axo", "pid,ppid"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def descendants(pids, ps_text):
+    """`pids` and every process below them in `ps -axo pid,ppid` output, in pid order."""
+    children = {}
+    for line in ps_text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    seen, todo = set(), list(pids)
+    while todo:
+        pid = todo.pop()
+        if pid not in seen:
+            seen.add(pid)
+            todo.extend(children.get(pid, []))
+    return sorted(seen)
 
 
 def lsof_sockets(pid):
@@ -568,9 +737,69 @@ def log_off_machine(path):
     return sorted(h for h in hosts if not is_loopback(h))
 
 
-def off_machine(engine, sink, watch_peers, log_hosts, events):
+# The loopback-only sandbox's own record of what it refused (kernel "Sandbox: <name>(<pid>) deny(1) network-outbound
+# <target>", also inside "N duplicate reports for ..."): an engine whose request never shows in its own log or on a
+# socket (Ladybird's network helper, R2 on #1999) is still seen trying to leave. Read with `log show` over the run.
+DENY_LINE = re.compile(r"Sandbox: ([^\s()]+)\((\d+)\) deny\(\d+\) (network-outbound)\s*(\S*)")
+
+
+def sandbox_denials_from(text, pids):
+    """"<name>(<pid>) network-outbound <target>" for each refused connect of one of `pids` in `log show` output,
+    first seen first, each once."""
+    out = []
+    for m in DENY_LINE.finditer(text):
+        if int(m.group(2)) in pids:
+            item = ("%s(%s) %s %s" % m.groups()).strip()
+            if item not in out:
+                out.append(item)
+    return out
+
+
+def sandbox_denials(t0, t1, pids):
+    """The run's refused connects (sandbox_denials_from) between epoch seconds t0 and t1; None when the log could
+    not be read (then this check is not counted among the run's offline checks)."""
+    fmt = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))  # noqa: E731
+    try:
+        r = subprocess.run(["/usr/bin/log", "show", "--style", "compact", "--start", fmt(t0 - 1), "--end", fmt(t1 + 2),
+                            "--predicate", 'sender == "Sandbox" AND eventMessage CONTAINS "network-outbound"'],
+                           capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return sandbox_denials_from(r.stdout, set(pids)) if r.returncode == 0 else None
+
+
+DENY_CANARY_WAIT_S = 20.0  # the kernel's reports reach the log asynchronously
+CANARY = ("import socket\ns = socket.socket()\ns.settimeout(3)\ntry:\n    s.connect(('203.0.113.1', 80))\n"
+          "except OSError:\n    pass\n")  # TEST-NET-3 (RFC 5737): refused by the sandbox, routed nowhere besides
+
+
+def deny_log_check(t0, t1, pids, work):
+    """(the run's refused connects, True) once this run's canary, started under the same sandbox but outside the
+    run's tree, is itself seen refused in the log; (None, False) when it is not (the log cannot be read, or this
+    machine does not report sandbox denials): then nothing is said of the run either way."""
+    try:
+        probe = pathlib.Path(work) / "deny-canary.py"
+        probe.write_text(CANARY)
+        canary = subprocess.Popen([str(sandboxed(sys.executable, pathlib.Path(work))), str(probe)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        canary.wait(timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+    end = time.time() + DENY_CANARY_WAIT_S
+    while True:
+        if sandbox_denials(t0, time.time(), {canary.pid}):
+            denials = sandbox_denials(t0, max(t1, time.time()), set(pids) - {canary.pid})
+            return (denials, True) if denials is not None else (None, False)
+        if time.time() >= end:
+            return None, False
+        time.sleep(1.0)
+
+
+def off_machine(engine, sink, watch_peers, log_hosts, events, denials=None):
     """Everything this run saw leave the machine, by how it was seen."""
     seen = {}
+    if denials:
+        seen["sandbox_denials"] = list(denials)
     if sink is not None:
         page = [h for h in sorted(set(sink.hosts)) if h.split(" ")[-1] not in CHROME_OWN_HOSTS]
         if page:
@@ -677,18 +906,73 @@ class NotOffline(Exception):
     """The run cannot be made without leaving this machine."""
 
 
+def handle_pids(handle):
+    """The pids a run's handle knows: its process and, for a multi-process engine, the helpers it recorded."""
+    out = set()
+    proc = getattr(handle, "proc", None)
+    if proc is not None and getattr(proc, "pid", None):
+        out.add(proc.pid)
+    out.update(getattr(handle, "helpers", {}) or {})
+    return out
+
+
+def process_identity(pid):
+    """Who `pid` is: its start time (`ps -o lstart=`), or None when there is no such process. A pid can be given to
+    another process once its own ends, which then has its own start time; an exec keeps both pid and start time, so a
+    helper that execs into another command is still itself (gate 246 on #2010)."""
+    try:
+        r = subprocess.run(["ps", "-p", str(int(pid)), "-o", "lstart="], capture_output=True, text=True, timeout=10)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    out = r.stdout.strip()
+    return out if r.returncode == 0 and out else None
+
+
+def same_process(pid, identity):
+    """`pid` is still the process recorded as `identity` (process_identity)."""
+    return identity is not None and process_identity(pid) == identity
+
+
 class Proc:
     """A process this run started; stop() ends that pid and nothing else."""
 
-    def __init__(self, argv, log_path, env=None, cwd=None):
+    def __init__(self, argv, log_path, env=None, cwd=None, tree=False):
         self.log_path = log_path
         self.log = open(log_path, "wb")
         self.proc = subprocess.Popen(argv, env=env, cwd=cwd, stdout=self.log, stderr=subprocess.STDOUT)
+        # tree: the engine starts helper processes (Ladybird); stop() also ends those still running. Each helper is
+        # recorded with its identity while the run goes (`helpers`: pid -> process_identity), so one whose parent
+        # died first (and that was reparented) is still known at stop, and a pid is killed only while it is still
+        # that process (R2 on #1999).
+        self.tree = tree
+        self.helpers = {}
+        self._watching = threading.Event()
+        if tree:
+            threading.Thread(target=self._track, daemon=True).start()
+
+    def _note_helpers(self):
+        ps = process_table()
+        if not ps:
+            return
+        for pid in descendants([self.proc.pid], ps):
+            if pid != self.proc.pid and pid not in self.helpers:
+                ident = process_identity(pid)
+                if ident:
+                    self.helpers[pid] = ident
+
+    def _track(self):
+        while not self._watching.is_set() and self.proc.poll() is None:
+            self._note_helpers()
+            self._watching.wait(0.5)
 
     def alive(self):
         return self.proc.poll() is None
 
     def stop(self):
+        self._watching.set()
+        if self.tree and self.proc.poll() is None:
+            self._note_helpers()
+        helpers = dict(self.helpers)
         if self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -696,6 +980,14 @@ class Proc:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
+        if helpers:
+            time.sleep(2.0)  # the helpers' own shutdown when their parent goes
+            for pid, ident in sorted(helpers.items()):
+                if pid_alive(pid) and same_process(pid, ident):  # checked again just before the kill
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
         self.log.close()
         return self.proc.returncode
 
@@ -803,7 +1095,7 @@ def headless_pacing(binary):
 # is not a default-engine score.
 TURN_BUDGET_ENV = "HIWAVE_STRESS_TURN_BUDGET_MS"
 # The engine's own allowance (`EngineConfig::live_turn_budget_ms`), for messages. A running script is
-# stopped at 30 s (`LIVE_SCRIPT_STOP_MS`, Pete 2026-11-21) or at a raised allowance, whichever is higher.
+# stopped at 30 s (`LIVE_SCRIPT_STOP_MS`, owner 2026-11-21) or at a raised allowance, whichever is higher.
 ENGINE_TURN_BUDGET_MS = 5000
 # What parity-capture's --live-turn-budget-ms takes at most (an hour).
 TURN_BUDGET_MAX_MS = 3600000
@@ -847,17 +1139,40 @@ def script_budget_ms(turn_budget):
     return max(SCRIPT_BUDGET_MS, turn_budget or 0)
 
 
-def headless_argv(launcher, url, work, limit_s, turn_budget, frame_stages=False, flight=False):
+# The headless engine's timer horizon: how far its virtual timer clock runs after `load`
+# (`--timer-horizon-ms`). 0: none, so no timer or frame runs before its time on the real clock.
+HEADLESS_TIMER_HORIZON_MS = 0
+# The app's: the engine's live horizon (`rustkit_engine::LIVE_TIMER_HORIZON_MS`, which the app's
+# webview takes), 0 since TOPLEVEL-CLOCK-REAL (#1637). Before it the app's top-level page clock ran 5 s
+# ahead at the load as the headless engine's did, with nothing in its records to say so.
+APP_TIMER_HORIZON_MS = 0
+
+
+def timer_horizon_ms(engine):
+    """The timer horizon a run of `engine` has, for its record (`timer_horizon_ms`); None for Chrome,
+    which has none to state. A HiWave record without the field is from before TOPLEVEL-CLOCK-REAL
+    (report.py labels it pre-fix)."""
+    return {"hiwave-headless": HEADLESS_TIMER_HORIZON_MS, "hiwave": APP_TIMER_HORIZON_MS}.get(engine)
+
+
+def headless_argv(launcher, url, work, limit_s, turn_budget, frame_stages=False, flight=False, max_rss_mb=None):
     argv = [str(launcher), "--url", url, "--width", "1280", "--height", "800",
             "--live-ms", str(int(limit_s * 1000)), "--timeout-ms", str(int((limit_s + 120) * 1000)),
             "--post-load-live", "--animations", "--script-budget-ms", str(script_budget_ms(turn_budget)),
             "--interrupt-scripts",
             "--event-log", str(work / "events.jsonl"), "--event-summary",
-            "--event-log-error-text", "--event-log-console-text"]
+            "--event-log-error-text", "--event-log-console-text",
+            # No timer horizon (TOPLEVEL-CLOCK-REAL): with the engine's default, the load ran up to 5 s of a
+            # top-level page's timers and frames in about 0 ms of real time and performance.now() jumped with
+            # them. At 0 every timer waits for real time, as in an iframe. The record says so (`timer_horizon_ms`).
+            "--timer-horizon-ms", str(HEADLESS_TIMER_HORIZON_MS)]
     if turn_budget is not None:
         argv += ["--live-turn-budget-ms", str(turn_budget)]
     if frame_stages:
         argv.append("--frame-stages")
+    if max_rss_mb is not None:
+        # parity-capture's own cap (--max-rss-mb, default 6144) ends the process with exit 0.
+        argv += ["--max-rss-mb", str(max_rss_mb)]
     if flight:
         # FLIGHT-RECORDER: the engine's timeline, summarised into the record (`flight_summary`).
         argv += ["--flight-log", str(work / "flight.jsonl")]
@@ -916,13 +1231,13 @@ def keep_work(work, out, name, keep):
     return kept
 
 
-def start_headless(binary, url, work, limit_s, extra_env, turn_budget=None, frame_stages=False):
+def start_headless(binary, url, work, limit_s, extra_env, turn_budget=None, frame_stages=False, max_rss_mb=None):
     forced, dropped = engine_env(extra_env)
     env = dict(os.environ)
     for name in dropped:
         env.pop(name, None)
     env.update(forced)
-    argv = headless_argv(sandboxed(binary, work), url, work, limit_s, turn_budget, frame_stages, flight_on(env))
+    argv = headless_argv(sandboxed(binary, work), url, work, limit_s, turn_budget, frame_stages, flight_on(env), max_rss_mb)
     return Proc(argv, work / "app.log", env=env, cwd=str(work))
 
 
@@ -950,7 +1265,11 @@ def await_file(path, deadline):
 
 
 def start_chrome(binary, url, work, headed, sink, trace=None):
-    argv = [str(binary), "--user-data-dir=" + str(work / "chrome-profile"),
+    # A new profile for every launch: a launch after a stopped one in the same profile restores the
+    # stopped one's tab, which then runs beside the new page (census2x relaunches between page files;
+    # the restored runner re-ran its first run alongside the next launch's runs).
+    profile = tempfile.mkdtemp(prefix="chrome-profile-", dir=str(work))
+    argv = [str(binary), "--user-data-dir=" + profile,
             "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
             "--disable-component-update", "--disable-sync", "--disable-default-apps", "--disable-extensions",
             "--metrics-recording-only", "--password-store=basic", "--use-mock-keychain",
@@ -966,6 +1285,50 @@ def start_chrome(binary, url, work, headed, sink, trace=None):
     return Proc(argv, work / "app.log")
 
 
+# Ladybird (STRESS-LADYBIRD-ARM): headless with no screenshot to take (`manual`), the window size Chrome
+# runs at, and its own helper sandboxing off: the run's loopback-only sandbox (`sandboxed`) encloses the
+# whole process tree, and a helper's own sandbox cannot be applied inside it.
+LADYBIRD_ARGS = ["--headless=manual", "--window-width", "1280", "--window-height", "800", "--disable-sandbox"]
+LADYBIRD_ENV = "STRESS_LADYBIRD"
+LADYBIRD_RECEIPT_ENV = "STRESS_LADYBIRD_RECEIPT"
+LADYBIRD_RECEIPT = "build-receipt.json"
+
+
+def ladybird_argv(launcher, url, profile):
+    return [str(launcher)] + LADYBIRD_ARGS + ["--profile-path", str(profile), url]
+
+
+def start_ladybird(binary, url, work):
+    # A new profile for every launch, as Chrome's (census2x relaunches between page files).
+    profile = tempfile.mkdtemp(prefix="ladybird-profile-", dir=str(work))
+    return Proc(ladybird_argv(sandboxed(binary, work), url, profile), work / "app.log", cwd=str(work), tree=True)
+
+
+def ladybird_receipt(binary):
+    """The build receipt for `binary`: STRESS_LADYBIRD_RECEIPT, else the nearest build-receipt.json in a
+    folder above it (the build job writes it beside the source checkout). None when there is none."""
+    named = os.environ.get(LADYBIRD_RECEIPT_ENV)
+    candidates = [pathlib.Path(named)] if named else \
+        [d / LADYBIRD_RECEIPT for d in list(pathlib.Path(binary).resolve().parents)[:10]]
+    for path in candidates:
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def ladybird_build(binary):
+    """What the record says Ladybird was built from: the receipt's commit, preset, CMake options, compiler
+    and date, and whether the receipt's executable sha1 is this binary's."""
+    receipt = ladybird_receipt(binary)
+    if not isinstance(receipt, dict):
+        return {"commit": None, "receipt": "not found"}
+    return {"commit": receipt.get("sha"), "preset": receipt.get("preset"), "options": receipt.get("options"),
+            "compiler": receipt.get("compiler"), "built": receipt.get("built"),
+            "receipt_matches_binary": receipt.get("executable_sha1") == sha1(binary)}
+
+
 # ── one run ────────────────────────────────────────────────────────────────
 
 def sha1(path):
@@ -977,6 +1340,8 @@ def sha1(path):
 
 
 def check_pin(suite):
+    if suite == "census2x":
+        return c2x.pages_root(SUITES_DIR)
     if suite == "control":
         return HERE / "control", {"version": "offline positive control", "sha": "0" * 40}
     pin = PINS[suite]
@@ -1046,6 +1411,28 @@ def log_spares(path):
     return {"built": int(last.group(1)), "ms": round(float(last.group(2)), 1)}
 
 
+def log_memory_cut(path):
+    """parity-capture's memory cap (`--max-rss-mb`, default 6144 MB) ends the process with exit code 0 and
+    prints one JSON line, `{"status": "cut", "cut": "memory", "rss_mb": .., "max_rss_mb": ..}`, on stdout
+    (this run's app.log). Without this the run reads as the app quitting: "exited", rc 0, no errors.
+    {"rss_mb", "max_rss_mb"} from that line, or None. The line is the whole physical line: the same
+    words inside a console record are the page's."""
+    try:
+        text = pathlib.Path(path).read_text(errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and doc.get("status") == "cut" and doc.get("cut") == "memory":
+            return {"rss_mb": doc.get("rss_mb"), "max_rss_mb": doc.get("max_rss_mb")}
+    return None
+
+
 def log_findings(path):
     """Lines of the app's log that say why a page stopped (shapes only)."""
     try:
@@ -1065,7 +1452,7 @@ def log_findings(path):
 # count): a span this does not know, or one with any other text in its braces, is not the engine's prefix.
 # The names are every span the engine's code opens (tests/test_stress.py reads them out of crates/ and
 # holds this list to them: a span missing here would drop the records written inside it).
-ENGINE_SPAN_NAMES = ("relayout", "render", "build_display_list", "build_layout_tree", "layout_compute",
+ENGINE_SPAN_NAMES = ("relayout", "render", "build_display_list", "build_layout_tree", "style_only_build", "layout_compute",
                      "renderer_execute", "get_surface_size", "get_surface_texture", "get_headless_texture_view")
 ENGINE_SPAN = (r"(?:" + "|".join(ENGINE_SPAN_NAMES) + r")"
                r"(?:\{[a-z_]+=(?:EngineViewId\(\d+\)|\d+)(?: [a-z_]+=(?:EngineViewId\(\d+\)|\d+))*\})?")
@@ -1120,6 +1507,38 @@ def stage_split(engine, work):
         return {"error": "%s: %s" % (type(e).__name__, str(e)[:200])}
 
 
+def process_rss_mb(pid):
+    """Resident memory of `pid` in MB (a process this run started), or None. `ps -o rss=` reads KiB on
+    macOS and Linux alike; the engine is one process (its threads share the number)."""
+    try:
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout
+        return round(int(out.split()[0]) / 1024.0, 1)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def rss_probe_wanted(suite, engine):
+    """Whether this run reads the engine's resident memory on each progress event (one `ps` launch each):
+    JetStream's, whose `test` events are one per benchmark (a few dozen a run). Speedometer and MotionMark
+    post progress by the hundreds inside timed runs, so they get no probe; Chrome is several processes."""
+    return suite == "jetstream" and engine.startswith("hiwave")
+
+
+def rss_growth(progress):
+    """JS-HEAP-GROWTH: per test, the engine's resident MB when it started and what it held onto: the
+    next test's start minus this one's (the last test has no next start, so no growth). A test's own
+    growth is the difference between consecutive `test` events, so it includes what that test left
+    behind, not its peak. [{"test", "t", "rss_mb", "grew_mb"}] in run order; events without a reading
+    are left out."""
+    starts = [p for p in progress if p.get("event") == "test" and isinstance(p.get("rss_mb"), (int, float))]
+    rows = []
+    for i, p in enumerate(starts):
+        nxt = starts[i + 1]["rss_mb"] if i + 1 < len(starts) else None
+        rows.append({"test": str(p.get("test")), "t": p.get("t"), "rss_mb": p["rss_mb"],
+                     "grew_mb": None if nxt is None else round(nxt - p["rss_mb"], 1)})
+    return rows
+
+
 def frames_by_test(progress):
     """MotionMark: what each finished test measured (reporter.js `motionmarkFrames`), by test name."""
     return {str(p.get("test")): p["frames"] for p in progress if p.get("event") == "test-done" and p.get("frames")}
@@ -1151,11 +1570,237 @@ def headless_events(path):
             "script_errors": errors, "unsupported_apis": unsupported, "events": len(lines)}
 
 
+# ── census2x (census2x.py has the pages' side) ─────────────────────────────
+
+def keep_launch_log(work, n):
+    """Before a census2x relaunch: keep the stopped launch's log as app-launch<n>.log, and clear the
+    app's throwaway profile (start_hiwave makes a new one)."""
+    for name in ("app.log", "seed.log"):
+        f = work / name
+        if f.is_file():
+            f.rename(work / ("%s-launch%d.log" % (name[:-4], n)))
+    shutil.rmtree(work / "profile", ignore_errors=True)
+
+
+# How long a run waits for another live process's TIMED_LOCK before it refuses (HIWAVE_TIMED_LOCK_WAIT_S).
+TIMED_LOCK_WAIT_S = 1800
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def ancestors():
+    """This process's parent, its parent, and so on (ps), to pid 1."""
+    out, pid = set(), os.getppid()
+    while pid > 1 and pid not in out:
+        out.add(pid)
+        r = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True)
+        try:
+            pid = int(r.stdout.strip())
+        except ValueError:
+            break
+    return out
+
+
+def lock_holder():
+    """(pid or None, the lock's text) of TIMED_LOCK, or None when there is none."""
+    try:
+        text = TIMED_LOCK.read_text()
+    except FileNotFoundError:
+        return None
+    first = (text.split() or [""])[0]
+    return (int(first) if first.isdigit() else None), text
+
+
+def hold_timed_lock(name, wait_s=None, work=None):
+    """TIMED_LOCK for this run ("<pid> <name>", as cargo-serial reads it), taken away at exit if it is still this
+    process's. The text is written to a temp file and linked into place, so the lock never exists empty or half
+    written. A lock another live process holds is never overwritten: this run waits for it up to `wait_s`
+    (HIWAVE_TIMED_LOCK_WAIT_S, default TIMED_LOCK_WAIT_S) and then refuses (exit 2), saying which. A lock held by
+    this process or one of its parents (a job that holds the lock around several runs) is run under, untouched.
+    A lock whose holder is gone is stale and taken. A lock whose text is not "<pid> ..." (after a short grace for
+    a shell writer between truncating and writing it) is left as it is and the run refuses, naming the file. On a
+    refusal the run's `work` dir is removed."""
+    import atexit
+    if wait_s is None:
+        wait_s = float(os.environ.get("HIWAVE_TIMED_LOCK_WAIT_S", TIMED_LOCK_WAIT_S))
+    mine = "%d %s\n" % (os.getpid(), name)
+    end = time.time() + wait_s
+    said = False
+    unreadable_since = None
+
+    def refuse(why):
+        print(why, file=sys.stderr)
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
+        sys.exit(2)
+
+    while True:
+        try:
+            TIMED_LOCK.parent.mkdir(parents=True, exist_ok=True)
+            tmp = TIMED_LOCK.with_name(".%s.%d.tmp" % (TIMED_LOCK.name, os.getpid()))
+            tmp.write_text(mine)
+            try:
+                os.link(str(tmp), str(TIMED_LOCK))
+            finally:
+                tmp.unlink()
+            break
+        except FileExistsError:
+            held = lock_holder()
+            if held is None:
+                continue
+            pid, text = held
+            if pid is None:
+                # Not "<pid> ...": nothing says whose it is, so it is neither stale nor ours. A shell writer
+                # (`echo ... > lock`) can show it empty for a moment; past that it is left for a person.
+                unreadable_since = unreadable_since or time.time()
+                if time.time() - unreadable_since < 2.0:
+                    time.sleep(0.2)
+                    continue
+                refuse("timed-run lock %s holds %r, not \"<pid> <name>\"; left as it is, not run (remove it by "
+                       "hand if no timed run is going)" % (TIMED_LOCK, text[:80]))
+            unreadable_since = None
+            if pid == os.getpid() or pid in ancestors():
+                print("timed-run lock held by pid %d (this run or a parent: %s); running under it"
+                      % (pid, text.strip()), file=sys.stderr)
+                return
+            if not pid_alive(pid):
+                print("timed-run lock stale (%s); taking it" % text.strip(), file=sys.stderr)
+                try:
+                    if TIMED_LOCK.read_text() == text:
+                        TIMED_LOCK.unlink()
+                except OSError:
+                    pass
+                continue
+            if time.time() >= end:
+                refuse("timed-run lock held by live pid %d (%s) after waiting %.0f s; not run"
+                       % (pid, text.strip(), wait_s))
+            if not said:
+                print("timed-run lock held by live pid %d (%s); waiting up to %.0f s"
+                      % (pid, text.strip(), wait_s), file=sys.stderr)
+                said = True
+            time.sleep(min(5.0, max(0.1, end - time.time())))
+        except OSError:
+            return
+
+    def release():
+        try:
+            if TIMED_LOCK.read_text() == mine:
+                TIMED_LOCK.unlink()
+        except OSError:
+            pass
+    atexit.register(release)
+
+
+def ci_overlap(t0, t1):
+    """CI-OVERLAP-DETECT: the CI jobs whose run met [t0, t1], from the runners' own job records
+    (ci_windows.py, HIWAVE_CI_DIAG); [] for none, None when the records could not all be read or the check failed
+    in any way (not checked: never raised, so the record is still written)."""
+    try:
+        return ci_windows.overlapping(None, t0, t1)
+    except ci_windows.NotChecked as e:
+        print("CI NOT CHECKED: %s; report.py does not score this run" % e, file=sys.stderr)
+        return None
+    except Exception as e:  # noqa: BLE001  after a measurement nothing here may end the run: keep the record
+        print("CI NOT CHECKED: the check failed (%s: %s); report.py does not score this run"
+              % (type(e).__name__, e), file=sys.stderr)
+        return None
+
+
+def ci_fields(hits):
+    """The record's CI fields from ci_overlap's hits: `ci_overlap` the jobs that ran beside the run for
+    ci_windows.MIN_OVERLAP_S or more ([] none, None not checked), `ci_short` the shorter ones, a note that does not
+    unscore the run (NIGHTLY-CONTAM-MIN)."""
+    if hits is None:
+        return {"ci_overlap": None, "ci_short": []}
+    counted, short = ci_windows.split(hits)
+    return {"ci_overlap": counted, "ci_short": short}
+
+
+def browser_build(engine, binary, bin_sha):
+    if engine == "ladybird":
+        build = ladybird_build(binary)
+        return "ladybird %s %s" % ((build["commit"] or "unknown")[:12], build.get("preset") or "") if build["commit"] \
+            else "ladybird %s (no build receipt)" % bin_sha[:12]
+    if engine != "chrome":
+        return bin_sha
+    try:
+        r = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=20)
+        return (r.stdout.strip() or bin_sha)[:120]
+    except (OSError, subprocess.SubprocessError):
+        return bin_sha
+
+
+def census2x_ab(args):
+    """--ab BASE HEAD: quick runs of the two binaries, interleaved by round (base first in odd rounds,
+    head first in even ones), each a run of this script; then one census2x_ab_<stamp>.json with the
+    per-page and per-phase deltas (head - base, ms) and, with --chrome-ref, the score delta."""
+    out = pathlib.Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    arms = {"base": pathlib.Path(args.ab[0]).resolve(), "head": pathlib.Path(args.ab[1]).resolve()}
+    for b in arms.values():
+        if not b.is_file():
+            print("no binary at %s; not run" % b, file=sys.stderr)
+            return 2
+    passthrough = ["--suite", "census2x", "--engine", args.engine, "--out", str(out), "--quick",
+                   "--max-load", str(args.max_load), "--load-wait", str(args.load_wait), "--lock-wait", str(args.lock_wait)]
+    for e in args.env:
+        passthrough += ["--env", e]
+    for o in args.only or []:
+        passthrough += ["--only", o]
+    if args.chrome_ref:
+        passthrough += ["--chrome-ref", args.chrome_ref]
+    results = {"base": [], "head": []}
+    files = {"base": [], "head": []}
+    for r in range(args.rounds):
+        order = ["base", "head"] if r % 2 == 0 else ["head", "base"]
+        for arm in order:
+            before = set(out.glob("census2x_%s_*.json" % args.engine))
+            label = "%s-%s" % (arm, sha1(arms[arm])[:8])
+            rc = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve()), "--binary", str(arms[arm]),
+                                 "--label", label] + passthrough).returncode
+            new = sorted(set(out.glob("census2x_%s_*.json" % args.engine)) - before)
+            if rc == 2 or not new:
+                print("census2x --ab: the %s arm's round %d did not run (exit %d)" % (arm, r + 1, rc), file=sys.stderr)
+                return 2 if rc == 2 else 1
+            res = json.loads(new[-1].read_text())
+            results[arm].append(res)
+            files[arm].append(new[-1].name)
+            first = (results["base"] or results["head"])[0]["summary"]
+            differ = [k for k in ("page_set", "page_set_tree") if res["summary"].get(k) != first.get(k)]
+            if differ:
+                # Every arm and round must run the same pages from the same source, or the delta is the pages'.
+                print("census2x --ab: the %s arm's round %d ran %s; the first run had %s; not compared (%s)"
+                      % (arm, r + 1, ", ".join("%s %s" % (k, str(res["summary"].get(k))[:16]) for k in differ),
+                         ", ".join("%s %s" % (k, str(first.get(k))[:16]) for k in differ), new[-1].name),
+                      file=sys.stderr)
+                return 2
+    chrome_ref = c2x.load_chrome_ref(args.chrome_ref, results["base"][0]["summary"]["page_set"]) if args.chrome_ref else None
+    ab = c2x.ab_result(results["base"], results["head"], chrome_ref)
+    stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
+    path = out / ("census2x_ab_%s.json" % stamp)
+    doc = {"summary": dict(ab["summary"], engine=args.engine, base=str(arms["base"].name), head=str(arms["head"].name),
+                           rounds=args.rounds, page_set=results["base"][0]["summary"]["page_set"]),
+           "phase_delta": ab["phase_delta"], "runs": files}
+    path.write_text(json.dumps(doc, indent=1) + "\n")
+    print("census2x --ab: score delta %s, %d page(s) broken in an arm -> %s"
+          % (ab["summary"]["score_delta"], len(ab["summary"]["broken"]), path))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--suite", required=True, choices=sorted(SUITE))
-    ap.add_argument("--engine", required=True, choices=["hiwave", "hiwave-headless", "chrome"])
-    ap.add_argument("--binary", required=True, help="hiwave, parity-capture or Chrome for Testing executable")
+    ap.add_argument("--engine", required=True, choices=["hiwave", "hiwave-headless", "chrome", "ladybird"])
+    ap.add_argument("--binary", help="hiwave, parity-capture, Chrome for Testing or Ladybird executable (required but with --ab; "
+                         "ladybird: default $%s)" % LADYBIRD_ENV)
     ap.add_argument("--label", help="name for this binary in reports (default: its sha1's first 8)")
     ap.add_argument("--out", default=str(pathlib.Path.home() / "zg-measure" / "stress-runs"))
     ap.add_argument("--timeout", type=int, help="wall limit for the run, seconds")
@@ -1169,6 +1814,9 @@ def main():
     ap.add_argument("--complexity", type=int,
                     help="motionmark --only: hold the subtest at this complexity (the suite's fixed controller) "
                          "instead of the ramp; partial")
+    ap.add_argument("--max-rss-mb", type=int,
+                    help="hiwave-headless: parity-capture's memory cap in MB (its own default is 6144; 0 = off). Past "
+                         "it the engine ends itself with exit 0; the record's `engine_cut` says so")
     ap.add_argument("--frame-stages", action="store_true",
                     help="per-frame stage split: hiwave-headless prints a stage line per live turn, chrome writes "
                          "its own trace; the record's `stage_split` has the per-frame medians (frame_stages.py)")
@@ -1183,7 +1831,50 @@ def main():
     ap.add_argument("--until-exit", action="store_true",
                     help="hiwave-headless: never stop the engine early, so its event log (requests, script errors) is written")
     ap.add_argument("--keep", action="store_true", help="keep the work directory (profile, logs)")
+    c2 = ap.add_argument_group("census2x (docs/design/CENSUS2X_BENCH.md)")
+    modes = c2.add_mutually_exclusive_group()
+    modes.add_argument("--quick", action="store_true",
+                       help="census2x: 1x and 2x, %d iterations (the default)" % c2x.ITERATIONS["quick"])
+    modes.add_argument("--full", action="store_true",
+                       help="census2x: every scale, %d iterations" % c2x.ITERATIONS["full"])
+    modes.add_argument("--counters", action="store_true",
+                       help="census2x, HiWave only: one pass at 1x with HIWAVE_BENCH_HOOKS=1, each page top-level; "
+                            "its times are not timed-run times and never scored")
+    c2.add_argument("--chrome-ref", metavar="FILE",
+                    help="census2x: a chrome census2x result to score against (refused, exit 2, if its page set "
+                         "is not this run's)")
+    c2.add_argument("--ab", nargs=2, metavar=("BASE", "HEAD"),
+                    help="census2x: two HiWave binaries, quick runs interleaved (--rounds), a delta per page and phase")
+    c2.add_argument("--rounds", type=int, default=2, help="--ab: rounds, each running both arms (order alternates)")
+    ap.add_argument("--round", type=int, help="the round of a paired session (tools/stress/paired.py): report.py "
+                                               "--paired pairs the base and candidate runs of the same round")
     args = ap.parse_args()
+    if args.suite != "census2x" and (args.quick or args.full or args.counters or args.chrome_ref or args.ab):
+        sys.exit("--quick/--full/--counters/--chrome-ref/--ab are census2x options")
+    if args.suite == "census2x":
+        args.c2x_mode = "full" if args.full else "counters" if args.counters else "quick"
+        if args.engine == "chrome" and (args.counters or args.chrome_ref or args.ab):
+            print("census2x: --counters, --chrome-ref and --ab are for the HiWave engines", file=sys.stderr)
+            return 2
+        if args.engine == "ladybird" and (args.counters or args.ab):
+            print("census2x: --counters and --ab are for the HiWave engines", file=sys.stderr)
+            return 2
+        if args.ab:
+            if args.rounds < 1:
+                print("census2x --ab: --rounds %d; at least 1" % args.rounds, file=sys.stderr)
+                return 2
+            return census2x_ab(args)
+        if args.counters:
+            # The hook reads the work counters, which are on only with RUSTKIT_WORK_COUNTERS=1.
+            args.env = list(args.env) + ["HIWAVE_BENCH_HOOKS=1", "RUSTKIT_WORK_COUNTERS=1"]
+    if not args.binary and args.engine == "ladybird":
+        args.binary = os.environ.get(LADYBIRD_ENV)
+        if not args.binary:
+            sys.exit("--binary is required (ladybird: or set %s to the executable)" % LADYBIRD_ENV)
+    if not args.binary:
+        sys.exit("--binary is required")
+    if args.engine == "ladybird" and (args.headed or args.frame_stages or args.until_exit or args.max_rss_mb is not None):
+        sys.exit("--headed, --frame-stages, --until-exit and --max-rss-mb are not for ladybird")
 
     if args.complexity is not None and not (args.suite == "motionmark" and args.only):
         sys.exit("--complexity is for one motionmark subtest (--only)")
@@ -1200,8 +1891,9 @@ def main():
     extra_env = suite_env(args.suite, asked)
     turn_budget = turn_budget_ms()
     if turn_budget is not None:
-        if args.engine == "chrome":
-            sys.exit("%s is for the HiWave engines only (Chrome has no such watchdog)" % TURN_BUDGET_ENV)
+        if args.engine in ("chrome", "ladybird"):
+            sys.exit("%s is for the HiWave engines only (%s has no such watchdog)"
+                     % (TURN_BUDGET_ENV, "Chrome" if args.engine == "chrome" else "Ladybird"))
         if args.engine == "hiwave" and turn_budget > APP_TURN_BUDGET_MAX_MS:
             sys.exit("%s is at most %d ms for the app (it ignores more), not %d"
                      % (TURN_BUDGET_ENV, APP_TURN_BUDGET_MAX_MS, turn_budget))
@@ -1223,6 +1915,21 @@ def main():
                   % (now, max_load, args.load_wait), file=sys.stderr)
         return 2
     root, pin = check_pin(args.suite)
+    census, chrome_ref = None, None
+    if args.suite == "census2x":
+        manifest = pin.pop("manifest")
+        files, iterations = c2x.plan(manifest, args.c2x_mode, args.only)
+        if not files:
+            sys.exit("census2x: --only %s matches no page (pages: %s)"
+                     % (",".join(args.only), ", ".join(sorted({p["page"] for p in manifest["pages"]}))))
+        args.c2x_files, args.c2x_iterations = files, iterations
+        if args.chrome_ref:
+            try:
+                chrome_ref = c2x.load_chrome_ref(args.chrome_ref, pin["sha"])
+            except (c2x.RefusedRef, OSError, ValueError) as e:
+                print("census2x: %s; not run" % e, file=sys.stderr)
+                return 2
+        census = args.c2x_launches = c2x.Launches(files, iterations, args.c2x_mode)
     limit = args.timeout or SUITE[args.suite]["timeout"]
     if turn_budget is not None and turn_budget > limit * 1000:
         # No turn can outlast the run itself.
@@ -1240,6 +1947,7 @@ def main():
     stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
     name = "%s_%s_%s_%s" % (args.suite, args.engine, label, stamp)
     work = pathlib.Path(tempfile.mkdtemp(prefix="stress-" + name + "-"))
+    hold_timed_lock(name, work=work)
 
     record = Record()
     inject = runner_inject(args)
@@ -1255,6 +1963,7 @@ def main():
     sink = Sink() if args.engine == "chrome" else None
     handle = None
     watch, watch_peers = None, []
+    tree_pids = set()  # every process of the run's tree seen (the socket watch's samples, the handle's pids)
     status, exit_code = "not-started", None
 
     def bail(signum, frame):
@@ -1284,65 +1993,109 @@ def main():
                 load_before = load_avg()
                 started = time.time()
                 record.t0 = record.last = started
-                if args.engine != "chrome":
-                    watch = SocketWatch()
-                if args.engine == "hiwave":
-                    try:
-                        handle = start_hiwave(binary, url, work, extra_env, watch.add, turn_budget)
-                    except NotOffline as e:
-                        print("%s; not run" % e, file=sys.stderr)
-                        watch.close()
-                        httpd.shutdown()
-                        shutil.rmtree(work, ignore_errors=True)
-                        sys.exit(2)
-                    record.t0 = record.last = started = time.time()
-                elif args.engine == "hiwave-headless":
-                    handle = start_headless(binary, url, work, limit, extra_env, turn_budget, args.frame_stages)
-                    watch.add(handle.proc.pid)
-                else:
-                    trace = (work / "trace.json", trace_seconds) if args.frame_stages else None
-                    handle = start_chrome(binary, url, work, args.headed, sink, trace)
-                status = "running"
-                # --until-exit (headless): parity-capture writes its event log
-                # when its live window (--timeout) ends, so let it end.
-                until_exit = args.until_exit and args.engine == "hiwave-headless"
-                verdict = None
                 while True:
-                    time.sleep(0.5)
-                    if not handle.alive():
-                        status = verdict or "exited"
+                    if args.engine != "chrome":
+                        watch = SocketWatch(tree=args.engine == "ladybird")
+                    if args.engine == "hiwave":
+                        try:
+                            handle = start_hiwave(binary, url, work, extra_env, watch.add, turn_budget)
+                        except NotOffline as e:
+                            print("%s; not run" % e, file=sys.stderr)
+                            watch.close()
+                            httpd.shutdown()
+                            shutil.rmtree(work, ignore_errors=True)
+                            sys.exit(2)
+                        if census is None or census.launches == 0:
+                            record.t0 = record.last = started = time.time()
+                    elif args.engine == "hiwave-headless":
+                        handle = start_headless(binary, url, work, limit, extra_env, turn_budget, args.frame_stages, args.max_rss_mb)
+                        watch.add(handle.proc.pid)
+                    elif args.engine == "ladybird":
+                        handle = start_ladybird(binary, url, work)
+                        watch.add(handle.proc.pid)
+                    else:
+                        trace = (work / "trace.json", trace_seconds) if args.frame_stages else None
+                        handle = start_chrome(binary, url, work, args.headed, sink, trace)
+                    status = "running"
+                    if rss_probe_wanted(args.suite, args.engine):
+                        record.rss_probe = lambda pid=handle.proc.pid: process_rss_mb(pid)
+                    # --until-exit (headless): parity-capture writes its event log
+                    # when its live window (--timeout) ends, so let it end.
+                    until_exit = args.until_exit and args.engine == "hiwave-headless"
+                    verdict = None
+                    while True:
+                        time.sleep(0.5)
+                        if not handle.alive():
+                            status = verdict or "exited"
+                            break
+                        if verdict is None and (record.result is not None or record.jetstream_report is not None):
+                            time.sleep(1.0)  # let /report or the result's twin arrive
+                            failed = bool(record.result and record.result.get("failed")) and not record.jetstream_report
+                            verdict = "failed" if failed else "ok"
+                        if verdict is None and time.time() - started > limit and not until_exit:
+                            verdict = "timeout"
+                        if verdict is None and time.time() - record.last > stall:
+                            verdict = "hung"
+                        if until_exit and time.time() - started < limit + 150:
+                            continue
+                        if verdict:
+                            status = verdict
+                            break
+                    if args.frame_stages and args.engine == "chrome" and handle is not None and handle.alive():
+                        # The trace is written when its duration ends, after the result.
+                        await_file(work / "trace.json", started + trace_seconds + 60)
+                    if census is None or status not in ("hung", "exited", "ok"):
                         break
-                    if verdict is None and (record.result is not None or record.jetstream_report is not None):
-                        time.sleep(1.0)  # let /report or the result's twin arrive
-                        failed = bool(record.result and record.result.get("failed")) and not record.jetstream_report
-                        verdict = "failed" if failed else "ok"
-                    if verdict is None and time.time() - started > limit and not until_exit:
-                        verdict = "timeout"
-                    if verdict is None and time.time() - record.last > stall:
-                        verdict = "hung"
-                    if until_exit and time.time() - started < limit + 150:
-                        continue
-                    if verdict:
-                        status = verdict
+                    # census2x: the next engine launch (census2x.Launches), if any. A page that hung or took
+                    # the engine down is named, and its launch goes on from the next run.
+                    if status in ("hung", "exited"):
+                        print("census2x: %s; going on from the next run" % status, file=sys.stderr)
+                    if not census.after(status, record.progress):
                         break
-                if args.frame_stages and args.engine == "chrome" and handle is not None and handle.alive():
-                    # The trace is written when its duration ends, after the result.
-                    await_file(work / "trace.json", started + trace_seconds + 60)
+                    if watch is not None:
+                        tree_pids |= watch.seen
+                    tree_pids |= handle_pids(handle)
+                    watch_peers = (watch_peers or []) + (watch.close() if watch is not None else [])
+                    watch = None
+                    exit_code = handle.stop()
+                    keep_launch_log(work, census.launches)
+                    handle = None
+                    record.result = None
+                    record.last = time.time()
+                    url = runner_url(base, args.suite, args)
             except KeyboardInterrupt:
                 status = "interrupted"
             finally:
                 if watch is not None:
-                    watch_peers = watch.close()
+                    tree_pids |= watch.seen
+                    watch_peers = (watch_peers or []) + watch.close()
                 if handle is not None:
+                    tree_pids |= handle_pids(handle)
                     exit_code = handle.stop()
     finally:
         httpd.shutdown()
 
-    wall = round(time.time() - started, 1)
+    ended = time.time()
+    wall = round(ended - started, 1)
+    # Read now, from the runners' records: a CI job of a few seconds between two samples of a watcher is still
+    # there (CI-OVERLAP-DETECT). report.py keeps such a run's record but not its score.
+    ci = ci_fields(ci_overlap(started, ended))
+    ci_jobs = ci["ci_overlap"]
     score, sub, detail = scores(args.suite, record)
     partial = bool(args.only or args.skip or args.iterations or args.test_interval or args.complexity is not None) \
         or args.suite == "control"
-    if status == "ok" and score is None:
+    c2_summary = c2_detail = None
+    if census is not None:
+        if status in ("hung", "exited", "ok") and census.complete:
+            status = "ok"  # the last run hung or crashed, and that page says so
+        meta = {"engine": args.engine, "label": args.label or bin_sha[:8], "build": browser_build(args.engine, binary, bin_sha),
+                "page_set": pin["sha"], "page_set_tree": pin.get("tree"), "mode": args.c2x_mode,
+                "machine": os.environ.get("STRESS_MACHINE") or "%s, %d cpus" % (platform.machine(), os.cpu_count() or 0),
+                "started": datetime.datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds")}
+        c2_summary, c2_detail = c2x.build_result(args.c2x_files, args.c2x_iterations, record.progress, census.lost,
+                                                 meta, chrome_ref, args.chrome_ref, census.first_in_launch)
+        score, sub, detail = c2_summary["score"], c2_summary["totals"], None
+    elif status == "ok" and score is None:
         status = "failed"
     findings, tail = log_findings(work / "app.log") if handle is not None else ([], "")
     # Offline is a condition of the run, not a note on it: anything seen
@@ -1350,8 +2103,12 @@ def main():
     events = headless_events(work / "events.jsonl") if args.engine == "hiwave-headless" else None
     log_hosts = sorted(set(log_off_machine(work / "app.log") + log_off_machine(work / "seed.log"))) \
         if args.engine != "chrome" else []
-    left = off_machine(args.engine, sink, watch_peers, log_hosts, events)
-    if args.engine != "chrome" and handle is not None:
+    # The sandbox's own deny log (#1999 follow-up): every sandboxed engine, over the whole run, the run's tree only.
+    denials, deny_log_read = (deny_log_check(started, time.time(), tree_pids, work)
+                              if SANDBOXED and args.engine != "chrome" and tree_pids else (None, False))
+    left = off_machine(args.engine, sink, watch_peers, log_hosts, events, denials)
+    if args.engine.startswith("hiwave") and handle is not None:
+        # (Ladybird keeps no request log: the sandbox and the socket watch are its checks.)
         try:
             text = re.sub(r"\x1b\[[0-9;]*m", "", (work / "app.log").read_text(errors="replace"))
         except OSError:
@@ -1376,6 +2133,7 @@ def main():
         "binary": str(binary),
         "binary_sha1": bin_sha,
         "label": label,
+        "round": args.round,
         "url": url.replace(base, "http://127.0.0.1:<port>"),
         "complexity": args.complexity,
         "skipped": args.skip,
@@ -1388,6 +2146,10 @@ def main():
         "load_avg_before": finite_load(load_before),
         "load_valid": load_before[0] < SCORE_LOAD,
         "load_avg_after": finite_load(load_avg()),
+        # The CI jobs that ran in this run's window for ci_windows.MIN_OVERLAP_S or more ([] none; null: the
+        # runners' records were not read), and the shorter ones, a note only.
+        "ci_overlap": ci_jobs,
+        "ci_short": ci["ci_short"],
         "started": datetime.datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"),
         "exit_code": exit_code,
         "errors": record.errors,
@@ -1401,12 +2163,15 @@ def main():
         "log_findings": findings,
         # Uncaught exceptions and rejections in the engine's own log (the app's console log).
         "engine_errors": log_uncaught(work / "app.log") if handle is not None else [],
-        "frame_spares": log_spares(work / "app.log") if handle is not None and args.engine != "chrome" else None,
+        # The engine's own memory cap ended the process (exit 0): not the app quitting, not the page's end.
+        "engine_cut": log_memory_cut(work / "app.log") if handle is not None and args.engine == "hiwave-headless" else None,
+        "frame_spares": log_spares(work / "app.log") if handle is not None and args.engine.startswith("hiwave") else None,
         # Console lines that read like such a record but not behind the engine's own prefix: left out
         # of `engine_errors`, counted here. Not zero = a record was dropped or imitated; read the log.
         "engine_errors_refused": log_console_refused(work / "app.log") if handle is not None else 0,
         # MotionMark: frames by complexity for each finished test.
         "frames": frames_by_test(record.progress),
+        "rss_by_test": rss_growth(record.progress),
         "off_machine": left,
         "discarded_score": discarded_score,
         # Every HIWAVE_ variable the engine was started with (the suite's own, --env, the shell's).
@@ -1415,14 +2180,25 @@ def main():
         "live_turn_budget_ms": turn_budget,
         "offline_checks": (["sink_proxy"] if sink is not None else
                            (["loopback-only sandbox"] if SANDBOXED else [])
+                           + (["sandbox deny log (canary seen)"] if deny_log_read else [])
                            + [
                             "sockets (%d samples, %d failed)" % ((watch.samples, watch.failed) if watch else (0, 0)),
                             "engine_log_urls"]
                            + (["event_log_origins"] if events else [])),
         "host": host_info(),
     }
+    if census is not None:
+        # The flat summary block first (its keys are a contract: census2x.py), the detail after.
+        run = dict({"summary": c2_summary}, **run)
+        run["census2x"] = c2_detail
+        run["census2x_launches"] = census.launches
+        run["census2x_abandoned"] = census.abandoned
     if status not in ("ok",):
         run["log_tail"] = tail
+    if args.engine == "ladybird":
+        # The commit and build flags the score belongs to (STRESS-LADYBIRD-ARM), and what it was started with.
+        run["ladybird_build"] = ladybird_build(binary)
+        run["engine_args"] = LADYBIRD_ARGS
     if sink is not None:
         # Chrome asks these for itself (sign-in, component updates, autofill)
         # whatever page is open. The sink refused them, so they did not
@@ -1430,6 +2206,11 @@ def main():
         run["browser_own_requests"] = [h for h in sorted(set(sink.hosts)) if h.split(" ")[-1] in CHROME_OWN_HOSTS]
     if args.frame_stages:
         run["stage_split"] = stage_split(args.engine, work)
+    # The horizon the run's engine had (headless_argv; the app's webview). A HiWave record without the
+    # field is from before TOPLEVEL-CLOCK-REAL: its top-level page clock jumped at the load (5 s).
+    horizon = timer_horizon_ms(args.engine)
+    if horizon is not None:
+        run["timer_horizon_ms"] = horizon
     if args.engine == "hiwave-headless":
         run["headless_events"] = events
         run["live_pacing"] = headless_pacing(binary)
@@ -1440,13 +2221,24 @@ def main():
             run["flight"] = flight
     path = out / (name + ".json")
     path.write_text(json.dumps(run, indent=1) + "\n")
+    if c2_summary is not None:
+        print(c2x.verdict_line(c2_summary))
     if left:
         print("INVALID: this run was not offline: %s" % json.dumps(left), file=sys.stderr)
+    if ci_jobs:
+        print("CI OVERLAP: %s; report.py does not score this run"
+              % "; ".join(ci_windows.describe(j) for j in ci_jobs), file=sys.stderr)
+    if ci["ci_short"]:
+        print("CI note (under %d s, run kept): %s" % (ci_windows.MIN_OVERLAP_S,
+              "; ".join(ci_windows.describe(j) for j in ci["ci_short"])), file=sys.stderr)
     keep_work(work, out, name, args.keep or status != "ok" or args.frame_stages)
     shutil.rmtree(work, ignore_errors=True)
-    print("%s %s %s: %s%s%s score=%s wall=%ss errors=%d engine_errors=%d%s -> %s"
+    cut = run.get("engine_cut")
+    cut_note = "" if not cut else (" (ENGINE MEMORY CAP: resident %s MB over the %s MB cap; raise it with --max-rss-mb)"
+                                   % (cut["rss_mb"], cut["max_rss_mb"]))
+    print("%s %s %s: %s%s%s%s score=%s wall=%ss errors=%d engine_errors=%d%s -> %s"
           % (args.suite, args.engine, label, status, "" if run["load_valid"] else " (load %.1f: score not valid)" % load_before[0],
-             "" if turn_budget is None else " (TURN BUDGET RAISED to %d ms: not a default-engine score)" % turn_budget,
+             "" if turn_budget is None else " (TURN BUDGET RAISED to %d ms: not a default-engine score)" % turn_budget, cut_note,
              "%.2f" % score if isinstance(score, (int, float)) else score, wall, len(record.errors),
              len(run["engine_errors"]),
              " engine_errors_refused=%d" % run["engine_errors_refused"] if run["engine_errors_refused"] else "", path))

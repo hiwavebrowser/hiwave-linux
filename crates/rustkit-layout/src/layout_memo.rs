@@ -118,35 +118,21 @@ pub fn memo_totals() -> MemoCounters {
     }
 }
 
-fn env_mode() -> MemoMode {
-    static MODE: std::sync::OnceLock<MemoMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("RUSTKIT_LAYOUT_MEMO").as_deref() {
-        Ok("off") => MemoMode::Off,
-        Ok("verify") => MemoMode::Verify,
-        _ => MemoMode::On,
-    })
-}
-
-fn env_min() -> usize {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| std::env::var("RUSTKIT_LAYOUT_MEMO_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
-}
-
 pub fn memo_mode() -> MemoMode {
-    MODE_OVERRIDE.with(|m| m.get()).unwrap_or_else(env_mode)
+    MODE_OVERRIDE.with(|m| m.get()).unwrap_or(MemoMode::On)
 }
 
 /// The smallest subtree, in descendant boxes, that is memoised.
 pub fn memo_min_subtree() -> usize {
-    MIN_OVERRIDE.with(|m| m.get()).unwrap_or_else(env_min)
+    MIN_OVERRIDE.with(|m| m.get()).unwrap_or(1)
 }
 
-/// Set this thread's memo mode, overriding `RUSTKIT_LAYOUT_MEMO` (`None` restores the variable).
+/// Set this thread's memo mode (`None` restores the default `MemoMode::On`).
 pub fn set_memo_mode(mode: Option<MemoMode>) {
     MODE_OVERRIDE.with(|m| m.set(mode));
 }
 
-/// Set this thread's smallest memoised subtree, overriding `RUSTKIT_LAYOUT_MEMO_MIN`.
+/// Set this thread's smallest memoised subtree (`None` restores the default `1`).
 pub fn set_memo_min_subtree(min: Option<usize>) {
     MIN_OVERRIDE.with(|m| m.set(min));
 }
@@ -603,7 +589,7 @@ impl LayoutBox {
             || self.context_floats.as_ref().is_some_and(|f| !f.is_empty())
             || !descendants_at_least(self, memo_min_subtree())
         {
-            return self.layout_block_children_with_collapse_run(margin_context, float_context, definite_height);
+            return self.layout_block_children_with_collapse_run(margin_context, float_context, definite_height, true);
         }
         let epoch = EPOCH.with(|e| e.get());
         let key = key_for(self, definite_height, margin_context);
@@ -683,7 +669,7 @@ impl LayoutBox {
         // prepared tree, could never match a result recorded under the key taken before it.
         let margin_in = margin_context.clone();
         let shares_in = key.shares_floats;
-        self.layout_block_children_with_collapse_run(margin_context, float_context, definite_height);
+        self.layout_block_children_with_collapse_run(margin_context, float_context, definite_height, true);
 
         if verifying {
             count(|c| c.verified += 1);
@@ -851,6 +837,7 @@ fn flex_key(
     positioning_cb: Option<&Dimensions>,
     used_inner_height: Option<f32>,
     resolved: Option<f32>,
+    percent_min: Option<f32>,
 ) -> MemoKey {
     use std::hash::{Hash, Hasher};
     let mut h = crate::hashers::fingerprint_hasher();
@@ -865,6 +852,7 @@ fn flex_key(
     }
     positioning_cb.is_some().hash(&mut h);
     resolved.map(f32::to_bits).hash(&mut h);
+    percent_min.map(f32::to_bits).hash(&mut h);
     // The flex algorithm places the items from the containing box's origin, and the outputs are
     // stored relative to the container's own content origin: where the two differ, the offset is an
     // input (a positioning box's origin too, for absolutely positioned items).
@@ -903,6 +891,7 @@ impl LayoutBox {
         positioning_cb: Option<&Dimensions>,
         used_inner_height: Option<f32>,
         resolved: Option<f32>,
+        percent_min: Option<f32>,
         run: impl FnOnce(&mut LayoutBox),
     ) {
         let mode = memo_mode();
@@ -915,7 +904,7 @@ impl LayoutBox {
             return run(self);
         }
         let epoch = EPOCH.with(|e| e.get());
-        let key = flex_key(self, container_box, positioning_cb, used_inner_height, resolved);
+        let key = flex_key(self, container_box, positioning_cb, used_inner_height, resolved, percent_min);
         let mut memo = self
             .layout_memo
             .take()
@@ -999,7 +988,7 @@ impl LayoutBox {
             match snapshot(self) {
                 Some(outputs) => {
                     count(|c| c.stored += 1);
-                    let key = flex_key(self, container_box, positioning_cb, used_inner_height, resolved);
+                    let key = flex_key(self, container_box, positioning_cb, used_inner_height, resolved, percent_min);
                     let mut entry =
                         MemoEntry::new(key, outputs, self.dimensions.content.height, MarginCollapseContext::new());
                     entry.end_width = self.dimensions.content.width;
