@@ -1286,6 +1286,11 @@ fn main() {
     let dmabuf_renderer_disabled = apply_gpu_workarounds();
     #[cfg(target_os = "linux")]
     ensure_main_thread_stack_16mib();
+    // The window thread runs the page unless the content thread is asked for (HIWAVE_CONTENT_THREAD=1):
+    // half its real stack is the native-recursion budget, as on every other thread that runs script.
+    // Without this a script here gets the engine's 1 MiB fallback.
+    #[cfg(all(target_os = "linux", feature = "rustkit"))]
+    rustkit_engine::set_thread_native_stack_budget(Some(main_thread_stack_size() / 2));
 
     #[cfg(target_os = "linux")]
     if std::env::args().any(|a| a == "--check-stack") {
