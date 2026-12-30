@@ -721,8 +721,46 @@ impl<S: Store> Vm<S> {
     /// The state of a `for-in` loop over `value`, or `undefined` when there is nothing to go through.
     #[inline(never)]
     pub(crate) fn for_in_start(&self, value: &Cell<S::V>) -> R<S::V> {
-        if value.get().is_nullish() {
+        let raw = value.get();
+        if raw.is_nullish() {
             return Ok(S::V::undefined());
+        }
+        // Fast path: ordinary non-dictionary object with no dense elements and a prototype chain
+        // with zero enumerable string properties or dense elements (e.g. plain object -> Object.prototype).
+        if raw.is_object() {
+            let mut atoms = Vec::new();
+            if let Some(shape_bits) = self.store.fast_for_in_atoms(raw, &mut atoms) {
+                if atoms.is_empty() {
+                    return Ok(S::V::undefined());
+                }
+                self.charge(atoms.len() as u32)?;
+                let cx = Scope::open(self);
+                let object = cx.root(raw)?;
+                let list = match self.store.new_atom_array(cx.cell(cx.at(intrinsic::ARRAY_PROTO))?, &atoms).map_err(Failure::halt)? {
+                    Some(arr) => cx.root(arr)?,
+                    None => {
+                        let arr = cx.array()?;
+                        let (list_cell, val_cell) = (cx.cell(arr)?, cx.cell(cx.undefined())?);
+                        for (n, &atom) in atoms.iter().enumerate() {
+                            val_cell.set(self.store.atom(atom));
+                            if !self.store.put_element(list_cell, n as u32, val_cell).map_err(Failure::halt)? {
+                                let each = cx.child();
+                                let rooted = each.root(val_cell.get())?;
+                                each.define(arr, Key::Index(n as u32), rooted, Attrs::DATA)?;
+                            }
+                        }
+                        arr
+                    }
+                };
+                let state = cx.object_with(cx.null(), Class::Ordinary, 4)?;
+                self.store.set_slot(cx.peek(state), 0, cx.peek(object));
+                self.store.set_slot(cx.peek(state), 1, cx.peek(list));
+                self.store.set_slot(cx.peek(state), 2, S::V::int32(0));
+                // Slot 3 holds `int32(shape_bits)` for shape-guarded fast `for_in_next`
+                // (distinct from `bool(has_proxy)` used by the generic path).
+                self.store.set_slot(cx.peek(state), 3, S::V::int32(shape_bits as i32));
+                return Ok(cx.peek(state));
+            }
         }
         let cx = Scope::open(self);
         let object = cx.root(self.to_object(value)?)?;
@@ -825,10 +863,27 @@ impl<S: Store> Vm<S> {
     /// The next key of a `for-in` loop, or `None` at the end.
     #[inline(never)]
     pub(crate) fn for_in_next(&self, state: &Cell<S::V>) -> R<Option<S::V>> {
-        if !state.get().is_object() {
+        let st = state.get();
+        if !st.is_object() {
             return Ok(None);
         }
-        let has_proxy = self.store.slot(state.get(), 3).as_bool().unwrap_or(false);
+        let guard = self.store.slot(st, 3);
+        if let Some(saved_shape) = guard.as_int32() {
+            let list = self.store.slot(st, 1);
+            let done = self.store.slot(st, 2).as_int32().unwrap_or(0) as u32;
+            if done >= self.store.length(list) {
+                return Ok(None);
+            }
+            let obj = self.store.slot(st, 0);
+            if self.store.fast_shape_bits(obj) == saved_shape as u32 {
+                if let Some(name) = self.store.ic_get_elem(list, done) {
+                    self.store.set_slot(st, 2, S::V::int32(done as i32 + 1));
+                    self.charge(1)?;
+                    return Ok(Some(name));
+                }
+            }
+        }
+        let has_proxy = guard.as_bool().unwrap_or(false);
         loop {
             let list = self.store.slot(state.get(), 1);
             let done = self.store.slot(state.get(), 2).as_int32().unwrap_or(0) as u32;

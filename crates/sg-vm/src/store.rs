@@ -1008,4 +1008,69 @@ pub trait Store {
     fn script_function_tag(&self, _realm: u32) -> u32 {
         0
     }
+
+    /// Raw 32-bit `ShapeId` bits of an object for O(1) shape guards (`0` if unsupported/non-object).
+    fn fast_shape_bits(&self, _object: Self::V) -> u32 {
+        0
+    }
+
+    /// Allocates a packed `Class::Array` whose elements are the interned string values for `atoms`.
+    /// Returns `Ok(None)` when the store wants the caller to fall back to the generic path.
+    fn new_atom_array(&self, _proto: &Cell<Self::V>, _atoms: &[u32]) -> Result<Option<Self::V>, OutOfMemory> {
+        Ok(None)
+    }
+
+    /// Allocates a packed `Class::Array` populated by reading encoded slots (from `fast_plain_data_props`)
+    /// directly from `source`. Never holds unrooted values across GC; returns `Ok(None)` on fallback.
+    fn new_dense_array_from_slots(
+        &self,
+        _proto: &Cell<Self::V>,
+        _source: Self::V,
+        _slots: &[u32],
+    ) -> Result<Option<Self::V>, OutOfMemory> {
+        Ok(None)
+    }
+
+    /// Fast `for..in` enumeration for an ordinary non-dictionary object with no dense elements whose
+    /// prototype chain has no enumerable string properties or dense elements. Appends enumerable string
+    /// atom IDs into `out_atoms` and returns `Some(shape_bits)` (guaranteed `<= i32::MAX`) for shape-guarded
+    /// `for_in_next`, or `None` to fall back.
+    fn fast_for_in_atoms(&self, _object: Self::V, _out_atoms: &mut Vec<u32>) -> Option<u32> {
+        None
+    }
+
+    /// Fast own enumerable string key collection for `Object.keys` on non-dictionary objects with no
+    /// dense elements. Returns `true` if handled.
+    fn fast_own_enum_atoms(&self, _object: Self::V, _out_atoms: &mut Vec<u32>) -> bool {
+        false
+    }
+
+    /// Fast own property snapshot for objects whose shape contains only enumerable, non-symbol,
+    /// non-private data properties and no dense elements. Appends `(Key, encoded_slot)` pairs and
+    /// returns `Some(shape_bits)` for shape-guarded reads (`fast_read_slot`).
+    fn fast_plain_data_props(&self, _object: Self::V, _out: &mut Vec<(Key, u32)>) -> Option<u32> {
+        None
+    }
+
+    /// Reads a property slot encoded by `fast_plain_data_props` directly from `object` without shape lookup.
+    fn fast_read_slot(&self, _object: Self::V, _encoded_slot: u32) -> Option<Self::V> {
+        None
+    }
+
+    /// Single-pass extraction of property-descriptor fields from a plain ordinary non-dictionary object
+    /// whose prototype is `null` or an unmodified `obj_proto` lacking descriptor keys.
+    fn fast_plain_descriptor(&self, _object: Self::V, _obj_proto: Self::V) -> Option<PlainDescriptor<Self::V>> {
+        None
+    }
+}
+
+/// Fields extracted in a single pass from a plain ordinary property-descriptor object.
+#[derive(Clone, Copy, Debug)]
+pub struct PlainDescriptor<V> {
+    pub enumerable: Option<V>,
+    pub configurable: Option<V>,
+    pub value: Option<V>,
+    pub writable: Option<V>,
+    pub getter: Option<V>,
+    pub setter: Option<V>,
 }

@@ -3,10 +3,11 @@
 
 use crate::{attrs, handle, oom, pack_tag, property_key, vm_key, HeapStore, A, B, EXTRA, FIXED, INLINE, PROTO, SCRIPT};
 use sg_heap::{PropRead, PropReadResult, PropWrite, TypedElemAccess};
-use sg_object::{object, Attributes};
+use sg_object::{object, Attributes, Root, SlotIndex};
 use sg_value::Value;
 use sg_vm::{
-    names, Attrs, Class, Key, OutOfMemory, Own, PropIc, Store, IC_ARRAY_LENGTH, IC_ELEM_DENSE, IC_ELEM_TYPED,
+    names, Attrs, Class, Key, OutOfMemory, Own, PlainDescriptor, PropIc, Store, Word, IC_ARRAY_LENGTH, IC_ELEM_DENSE,
+    IC_ELEM_TYPED,
     IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW, IC_OWN_INLINE, IC_OWN_OVERFLOW,
     IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER, IC_TRANSITION_INLINE, IC_TRANSITION_OVERFLOW,
 };
@@ -1155,5 +1156,256 @@ impl HeapStore {
             self.set_fixed(object.get(), A, Value::number(f64::from(index + 1)));
         }
         Ok(added)
+    }
+
+    #[inline(always)]
+    fn has_no_dense_elements(&self, object: Value) -> bool {
+        match self.heap.read_slot(object, ELEMENTS_SLOT) {
+            None => true,
+            Some(elems) if elems.kind() != sg_value::Kind::Object => true,
+            Some(elems) => self.heap.read_slot(elems, 0).and_then(elem_len_of).unwrap_or(1) == 0,
+        }
+    }
+
+    #[inline(always)]
+    fn encode_slot(slot: SlotIndex) -> u32 {
+        match slot.as_inline() {
+            Some(i) => u32::from(i),
+            None => 0x8000_0000 | slot.as_overflow().expect("inline or overflow"),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_shape_bits_impl(&self, object: Value) -> u32 {
+        self.heap.shape_of(object).map_or(0, |w| w as u32)
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_read_slot_impl(&self, object: Value, encoded_slot: u32) -> Option<Value> {
+        if encoded_slot & 0x8000_0000 == 0 {
+            self.heap.read_slot(object, encoded_slot)
+        } else {
+            let ov = self.heap.read_slot(object, OVERFLOW_SLOT)?;
+            self.heap.read_slot(ov, encoded_slot & 0x7FFF_FFFF)
+        }
+    }
+
+    #[inline]
+    fn array_root_word(&self) -> u64 {
+        let mut word = self.cached_shapes.array_root.get();
+        if word == 0 {
+            let shape = self
+                .shapes
+                .borrow_mut()
+                .root(Root { proto: None, class: Class::Array as u8, inline_slots: INLINE });
+            word = u64::from(shape.to_bits()) | (u64::from(Class::Array as u8) << object::CLASS_AT);
+            self.cached_shapes.array_root.set(word);
+        }
+        word
+    }
+
+    #[inline]
+    fn alloc_nursery_packed_array(&self, proto: &Cell<Value>, values: &[Value]) -> Option<Value> {
+        let len_i32 = i32::try_from(values.len()).ok()?;
+        let len_val = Value::int32(len_i32);
+        let word = self.array_root_word();
+        let elems_val = if values.is_empty() {
+            Value::undefined()
+        } else {
+            self.heap
+                .alloc_nursery_dense_elements_values(object::SLOTS_KIND, values, len_val)?
+        };
+        let inits = [(ELEMENTS_SLOT, elems_val), (EXTRA + A, len_val)];
+        self.heap.alloc_nursery_object_fast(
+            object::OBJECT_KIND,
+            EXTRA + FIXED,
+            word,
+            EXTRA + PROTO,
+            proto.get(),
+            &inits,
+        )
+    }
+
+    pub(crate) fn new_atom_array_impl(&self, proto: &Cell<Value>, atoms: &[u32]) -> Result<Option<Value>, OutOfMemory> {
+        let atom_table = self.roots.atoms.borrow();
+        let values: Vec<Value> = atoms.iter().map(|&a| atom_table[a as usize]).collect();
+        drop(atom_table);
+        Ok(self.alloc_nursery_packed_array(proto, &values))
+    }
+
+    pub(crate) fn new_dense_array_from_slots_impl(
+        &self,
+        proto: &Cell<Value>,
+        source: Value,
+        slots: &[u32],
+    ) -> Result<Option<Value>, OutOfMemory> {
+        let mut values = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            let Some(v) = self.fast_read_slot_impl(source, slot) else {
+                return Ok(None);
+            };
+            values.push(v);
+        }
+        Ok(self.alloc_nursery_packed_array(proto, &values))
+    }
+
+    pub(crate) fn fast_for_in_atoms_impl(&self, object: Value, out_atoms: &mut Vec<u32>) -> Option<u32> {
+        let shape_word = self.heap.shape_of(object)?;
+        let class = class_of_word(shape_word)?;
+        if !is_ic_class(class) {
+            return None;
+        }
+        let id = sg_object::ShapeId::from_bits(shape_word as u32)?;
+        if id.to_bits() > i32::MAX as u32 || !self.has_no_dense_elements(object) {
+            return None;
+        }
+        let shapes = self.shapes.borrow();
+        let enum_count = shapes.enumerable_string_count(id)?;
+        let mut proto = self.heap.read_slot(object, PROTO_SLOT)?;
+        let mut hops = 0u8;
+        while proto.kind() == sg_value::Kind::Object {
+            if hops >= MAX_PROTO_HOPS {
+                return None;
+            }
+            hops += 1;
+            let pw = self.heap.shape_of(proto)?;
+            if !class_of_word(pw).is_some_and(is_ic_class) {
+                return None;
+            }
+            let pid = sg_object::ShapeId::from_bits(pw as u32)?;
+            if shapes.enumerable_string_count(pid) != Some(0) || !self.has_no_dense_elements(proto) {
+                return None;
+            }
+            proto = self.heap.read_slot(proto, PROTO_SLOT)?;
+        }
+        if enum_count > 0 {
+            out_atoms.reserve(enum_count as usize);
+            shapes.visit_enumerable_string_atoms(id, |atom, _| out_atoms.push(atom));
+        }
+        self.count_walked(u64::from(enum_count));
+        Some(id.to_bits())
+    }
+
+    pub(crate) fn fast_own_enum_atoms_impl(&self, object: Value, out_atoms: &mut Vec<u32>) -> bool {
+        let Some(shape_word) = self.heap.shape_of(object) else { return false };
+        let Some(class) = class_of_word(shape_word) else { return false };
+        if !is_ic_class(class) || !self.has_no_dense_elements(object) {
+            return false;
+        }
+        let Some(id) = sg_object::ShapeId::from_bits(shape_word as u32) else { return false };
+        let shapes = self.shapes.borrow();
+        let Some(enum_count) = shapes.enumerable_string_count(id) else { return false };
+        if enum_count > 0 {
+            out_atoms.reserve(enum_count as usize);
+            shapes.visit_enumerable_string_atoms(id, |atom, _| out_atoms.push(atom));
+        }
+        self.count_walked(u64::from(enum_count));
+        true
+    }
+
+    pub(crate) fn fast_plain_data_props_impl(&self, object: Value, out: &mut Vec<(Key, u32)>) -> Option<u32> {
+        let shape_word = self.heap.shape_of(object)?;
+        let class = class_of_word(shape_word)?;
+        if !is_ic_class(class) || !self.has_no_dense_elements(object) {
+            return None;
+        }
+        let id = sg_object::ShapeId::from_bits(shape_word as u32)?;
+        let shapes = self.shapes.borrow();
+        if !shapes.is_plain_data_strings(id) {
+            return None;
+        }
+        let count = shapes.property_count(id);
+        if count > 0 {
+            out.reserve(count as usize);
+            shapes.visit_enumerable_string_atoms(id, |atom, slot| {
+                out.push((Key::Name(atom), Self::encode_slot(slot)));
+            });
+        }
+        self.count_walked(u64::from(count));
+        Some(id.to_bits())
+    }
+
+    pub(crate) fn fast_plain_descriptor_impl(&self, object: Value, obj_proto: Value) -> Option<PlainDescriptor<Value>> {
+        let shape_word = self.heap.shape_of(object)?;
+        if class_of_word(shape_word) != Some(Class::Ordinary) {
+            return None;
+        }
+        let id = sg_object::ShapeId::from_bits(shape_word as u32)?;
+        let proto = self.heap.read_slot(object, PROTO_SLOT)?;
+        let shapes = self.shapes.borrow();
+        if shapes.is_dictionary(id) {
+            return None;
+        }
+        if !proto.is_nullish() {
+            if proto.bits() != obj_proto.bits() {
+                return None;
+            }
+            if !self.heap.read_slot(proto, PROTO_SLOT)?.is_nullish() {
+                return None;
+            }
+            let pw = self.heap.shape_of(proto)?;
+            let pid = sg_object::ShapeId::from_bits(pw as u32)?;
+            if shapes.is_dictionary(pid) {
+                return None;
+            }
+            if self.cached_shapes.desc_clean_proto.get() != pid.to_bits() {
+                const DESC_KEYS: [Key; 6] = [
+                    names::ENUMERABLE,
+                    names::CONFIGURABLE,
+                    names::VALUE,
+                    names::WRITABLE,
+                    names::GET,
+                    names::SET,
+                ];
+                if DESC_KEYS.iter().any(|&k| shapes.lookup(pid, property_key(k)).is_some()) {
+                    return None;
+                }
+                self.cached_shapes.desc_clean_proto.set(pid.to_bits());
+            }
+        }
+        let mut desc = PlainDescriptor {
+            enumerable: None,
+            configurable: None,
+            value: None,
+            writable: None,
+            getter: None,
+            setter: None,
+        };
+        let mut bail = false;
+        let k_enum = property_key(names::ENUMERABLE);
+        let k_conf = property_key(names::CONFIGURABLE);
+        let k_val = property_key(names::VALUE);
+        let k_writ = property_key(names::WRITABLE);
+        let k_get = property_key(names::GET);
+        let k_set = property_key(names::SET);
+        shapes.visit_non_dict_entries(id, |key, slot, attrs| {
+            if bail {
+                return;
+            }
+            let field = if key == k_enum {
+                &mut desc.enumerable
+            } else if key == k_conf {
+                &mut desc.configurable
+            } else if key == k_val {
+                &mut desc.value
+            } else if key == k_writ {
+                &mut desc.writable
+            } else if key == k_get {
+                &mut desc.getter
+            } else if key == k_set {
+                &mut desc.setter
+            } else {
+                return;
+            };
+            if attrs.contains(Attributes::ACCESSOR) {
+                bail = true;
+                return;
+            }
+            match self.fast_read_slot_impl(object, Self::encode_slot(slot)) {
+                Some(v) => *field = Some(v),
+                None => bail = true,
+            }
+        });
+        (!bail).then_some(desc)
     }
 }
