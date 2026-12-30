@@ -11,7 +11,7 @@ use crate::compile::{
 };
 use crate::x86_64::*;
 use crate::{
-    JitHelpers, PropIc, PropIcSlot, IC_ARRAY_LENGTH, IC_ELEM_DENSE, IC_FLAG_OVERFLOW,
+    JitHelpers, PropIc, PropIcSlot, IC_ARRAY_LENGTH, IC_ELEM_DENSE, IC_ELEM_TYPED, IC_FLAG_OVERFLOW,
     IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW, IC_OWN_INLINE, IC_OWN_OVERFLOW,
     IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER, IC_TRANSITION_INLINE,
     IC_TRANSITION_OVERFLOW, IC_WAYS,
@@ -465,6 +465,7 @@ fn emit_get_elem(a: &mut Asm, pc: usize, d: u8, o: u8, k: u8, fb: u16, epilogue:
     let dense_probe = a.label();
     let dense_next = a.label();
     let dense_hit = a.label();
+    let typed_hit = a.label();
     let str_probe = a.label();
     let str_next = a.label();
     let str_hit = a.label();
@@ -488,16 +489,30 @@ fn emit_get_elem(a: &mut Asm, pc: usize, d: u8, o: u8, k: u8, fb: u16, epilogue:
     a.load8(RDI, RSI, OFF_IC_KIND);
     a.test32(RDI, RDI);
     a.jcc(Cond::E, slow);
-    a.cmp32_imm(RDI, i32::from(IC_ELEM_DENSE));
-    a.jcc(Cond::Ne, dense_next);
     a.load32(RAX, RSI, OFF_IC_SHAPE);
     a.cmp32(RDX, RAX);
+    a.jcc(Cond::Ne, dense_next);
+    a.cmp32_imm(RDI, i32::from(IC_ELEM_DENSE));
     a.jcc(Cond::E, dense_hit);
+    a.cmp32_imm(RDI, i32::from(IC_ELEM_TYPED));
+    a.jcc(Cond::E, typed_hit);
     a.bind(dense_next);
     a.sub32_imm(R11, 1);
     a.jcc(Cond::E, slow);
     a.add64_imm(RSI, PROP_IC_SIZE);
     a.jmp(dense_probe);
+
+    a.bind(typed_hit);
+    a.mov64(RDI, RBX);
+    a.mov64(RSI, R8);
+    a.mov32(RDX, RCX);
+    a.load64(RAX, RBX, OFF_HELPERS);
+    a.call_mem(RAX, offset_of!(JitHelpers, get_typed_elem) as i32);
+    a.mov_imm64(RDX, T_HOLE);
+    a.cmp64(RAX, RDX);
+    a.jcc(Cond::E, slow);
+    a.store64(RBP, i32::from(d) * 8, RAX);
+    a.jmp(done);
 
     a.bind(dense_hit);
     a.load64(R11, R9, OFF_ELEMENTS as i32);
@@ -581,6 +596,7 @@ fn emit_set_elem(a: &mut Asm, pc: usize, o: u8, k: u8, ra: u8, fb: u16, strict: 
     let dense_probe = a.label();
     let dense_next = a.label();
     let dense_hit = a.label();
+    let typed_hit = a.label();
     let str_probe = a.label();
     let str_next = a.label();
     let str_hit = a.label();
@@ -604,16 +620,29 @@ fn emit_set_elem(a: &mut Asm, pc: usize, o: u8, k: u8, ra: u8, fb: u16, strict: 
     a.load8(RDI, RSI, OFF_IC_KIND);
     a.test32(RDI, RDI);
     a.jcc(Cond::E, slow);
-    a.cmp32_imm(RDI, i32::from(IC_ELEM_DENSE));
-    a.jcc(Cond::Ne, dense_next);
     a.load32(RAX, RSI, OFF_IC_SHAPE);
     a.cmp32(RDX, RAX);
+    a.jcc(Cond::Ne, dense_next);
+    a.cmp32_imm(RDI, i32::from(IC_ELEM_DENSE));
     a.jcc(Cond::E, dense_hit);
+    a.cmp32_imm(RDI, i32::from(IC_ELEM_TYPED));
+    a.jcc(Cond::E, typed_hit);
     a.bind(dense_next);
     a.sub32_imm(R11, 1);
     a.jcc(Cond::E, slow);
     a.add64_imm(RSI, PROP_IC_SIZE);
     a.jmp(dense_probe);
+
+    a.bind(typed_hit);
+    a.mov64(RDI, RBX);
+    a.mov64(RSI, R8);
+    a.mov32(RDX, RCX);
+    a.load64(RCX, RBP, i32::from(ra) * 8);
+    a.load64(RAX, RBX, OFF_HELPERS);
+    a.call_mem(RAX, offset_of!(JitHelpers, set_typed_elem) as i32);
+    a.test32(RAX, RAX);
+    a.jcc(Cond::Ne, slow);
+    a.jmp(done);
 
     a.bind(dense_hit);
     a.mov32(RAX, RCX); // RAX = index

@@ -39,6 +39,7 @@ pub const IC_PROTO_SETTER: u8 = 9;
 pub const IC_PROTO_MISSING: u8 = 10;
 pub const IC_KEYED_OWN_INLINE: u8 = 11;
 pub const IC_KEYED_OWN_OVERFLOW: u8 = 12;
+pub const IC_ELEM_TYPED: u8 = 13;
 
 /// Inline-cache flag bits for [`PropIc::flags`].
 pub const IC_FLAG_OVERFLOW: u8 = 1;
@@ -85,7 +86,8 @@ impl PropIcSlot {
                 || (e.shape == entry.shape
                     && e.p1_shape == entry.p1_shape
                     && e.kind == entry.kind
-                    && (entry.kind < IC_KEYED_OWN_INLINE || e.to_shape == entry.to_shape))
+                    && (!matches!(entry.kind, IC_KEYED_OWN_INLINE | IC_KEYED_OWN_OVERFLOW)
+                        || e.to_shape == entry.to_shape))
             {
                 *e = entry;
                 return;
@@ -302,6 +304,8 @@ pub struct JitHelpers {
     pub set_prop_slow: extern "C" fn(*mut JitCtx, u32, u32, u32, u32, u32, u32) -> u32,
     pub get_elem_slow: extern "C" fn(*mut JitCtx, u32, u32, u32, u32, u32) -> u32,
     pub set_elem_slow: extern "C" fn(*mut JitCtx, u32, u32, u32, u32, u32, u32) -> u32,
+    pub get_typed_elem: extern "C" fn(*mut JitCtx, u64, u32) -> u64,
+    pub set_typed_elem: extern "C" fn(*mut JitCtx, u64, u32, u64) -> u32,
     pub load_global: extern "C" fn(*mut JitCtx, u32, u32, u32, u32) -> u32,
     pub store_global: extern "C" fn(*mut JitCtx, u32, u32, u32, u32) -> u32,
     pub load_env: extern "C" fn(*mut JitCtx, u32, u32, u32, u32),
@@ -361,6 +365,14 @@ pub trait JitHost {
         fb: u16,
         strict: bool,
     ) -> u32;
+    /// Leaf fast path for `IC_ELEM_TYPED` indexed reads (`object[index]`): returns NaN-boxed value bits
+    /// (including `T_UNDEFINED` for out-of-bounds/detached), or `T_HOLE` to fall back to `jit_get_elem_slow`.
+    /// Must not allocate, trigger GC, invoke JS, or panic.
+    fn jit_get_typed_elem(&self, obj_bits: u64, index: u32) -> u64;
+    /// Leaf fast path for `IC_ELEM_TYPED` indexed writes (`object[index] = value`): returns `0` if handled
+    /// (written or detached/OOB no-op after side-effect-free conversion), or `1` to fall back to `jit_set_elem_slow`.
+    /// Must not allocate, trigger GC, invoke JS, or panic.
+    fn jit_set_typed_elem(&self, obj_bits: u64, index: u32, val_bits: u64) -> u32;
     /// Executes `LoadGlobal` / `LoadGlobalOrUndefined`.
     fn jit_load_global(&self, loaded_id: u32, pc: u32, base: u32, top: u32, d: u8, name: u16, or_undef: bool) -> u32;
     /// Executes `StoreGlobal` / `StoreGlobalStrict`.

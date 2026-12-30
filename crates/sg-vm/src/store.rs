@@ -542,9 +542,9 @@ impl Room {
 
 pub use sg_jit::{
     CallIc, CallIcSlot, PropIc, PropIcSlot, CALL_IC_LEXICAL, CALL_IC_NEEDS_THIS_OBJ, IC_ARRAY_LENGTH, IC_ELEM_DENSE,
-    IC_EMPTY, IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW, IC_OWN_INLINE,
-    IC_OWN_OVERFLOW, IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER, IC_TRANSITION_INLINE,
-    IC_TRANSITION_OVERFLOW,
+    IC_ELEM_TYPED, IC_EMPTY, IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW,
+    IC_OWN_INLINE, IC_OWN_OVERFLOW, IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER,
+    IC_TRANSITION_INLINE, IC_TRANSITION_OVERFLOW,
 };
 
 /// The most bytes a store lets one buffer have. A program can see where that ends, so it is the same in every store.
@@ -912,17 +912,27 @@ pub trait Store {
         None
     }
 
-    /// Fast dense element read for `object[index]` on plain `Array`/`Ordinary` objects.
+    /// Fast dense element read for `object[index]` on plain `Array`/`Ordinary` objects (and numeric TypedArrays).
     fn ic_get_elem(&self, _object: Self::V, _index: u32) -> Option<Self::V> {
         None
     }
 
-    /// Fast in-place dense element overwrite for `object[index] = value` on plain `Array`/`Ordinary` objects.
+    /// Fast in-place dense element overwrite for `object[index] = value` on plain `Array`/`Ordinary` objects (and numeric TypedArrays).
     fn ic_set_elem(&self, _object: Self::V, _index: u32, _value: Self::V) -> bool {
         false
     }
 
-    /// Computes a dense-element [`PropIc`] for `object` (`Class::Array` or `Class::Ordinary`) for JIT fast paths.
+    /// Fast guarded typed-array indexed read for `IC_ELEM_TYPED`. Returns `None` to fall back to generic dispatch.
+    fn ic_get_typed_elem(&self, _object: Self::V, _index: u32) -> Option<Self::V> {
+        None
+    }
+
+    /// Fast guarded typed-array indexed write for `IC_ELEM_TYPED`. Returns `false` to fall back to generic dispatch.
+    fn ic_set_typed_elem(&self, _object: Self::V, _index: u32, _value: Self::V) -> bool {
+        false
+    }
+
+    /// Computes an element [`PropIc`] (`IC_ELEM_DENSE` or `IC_ELEM_TYPED`) for JIT fast paths.
     fn ic_plan_elem(&self, _object: Self::V) -> Option<PropIc> {
         None
     }
