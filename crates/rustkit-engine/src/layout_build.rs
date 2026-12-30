@@ -717,16 +717,15 @@ impl layout_ctx::LayoutCtx {
         let Some(mut tree) = lay.script_unlaid.borrow_mut().take() else {
             return miss("no kept tree");
         };
-        // A running transition or animation moves boxes no write reached: their kept boxes hold
-        // last frame's values (#1246 R1 item 1, carried into the splice).
-        if lay.animations.borrow().running() || lay.animations.borrow().svg_moving() {
+        // SVG paint transitions rasterize inline SVGs outside element ComputedStyle: fall back
+        // to a full build while one runs or was running when the kept tree was built.
+        if lay.animations.borrow().svg_moving() || lay.script_unlaid_svg_animated.get() {
             return miss("animations running");
         }
-        // One that moved while the kept tree was built may have moved on or ended since, in frames
-        // no build saw (a paint-only animation frame patches the laid-out tree, not the kept one):
-        // the boxes no write reaches would keep its value (#1247 R1 item 2).
-        if lay.script_unlaid_animated.get() {
-            return miss("the kept tree was built while animations ran");
+        // Script animation controls (`pause`/`play`/`cancel`/`finish`) may alter a paused or
+        // finished CSS animation without a DOM write: fall back to a full build.
+        if lay.animations.borrow().control_generation != lay.script_unlaid_anim_controls.get() {
+            return miss("animation controls ran since the kept tree was built");
         }
         // `running()` covers CSS transitions and animations only. A script animation is applied
         // from the view's script layer, and can start, move or fill in frames no build saw: any
@@ -739,14 +738,40 @@ impl layout_ctx::LayoutCtx {
         if self.image_generation(lay) != lay.script_unlaid_images.get() {
             return miss("an image arrived since the kept tree was built");
         }
+        // Active CSS transitions/animations and elements that were animating when the kept tree
+        // was built (#1246 R1 item 1, #1247 R1 item 2): include their originating elements in the
+        // splice roots so they are rebuilt with their current animated (or post-animation) styles
+        // instead of throwing away the whole kept box tree.
+        let active_anim_keys = lay.animations.borrow().moving_keys();
+        let stale_anim_nodes = lay.script_unlaid_animated_nodes.borrow().clone();
         // RETAINED-STYLES-SPLICE cluster A: a written element an ancestor's one box draws is built
         // as that ancestor.
-        let mut drawn_by: Vec<usize> = Vec::with_capacity(written.len());
+        let mut drawn_by: Vec<usize> = Vec::with_capacity(
+            written.len() + active_anim_keys.len() + stale_anim_nodes.len(),
+        );
         for raw in written {
             let raw = drawing_ancestor(document, *raw).unwrap_or(*raw);
             if !drawn_by.contains(&raw) {
                 drawn_by.push(raw);
             }
+        }
+        for key in &active_anim_keys {
+            let raw = animations::split_key(*key).0;
+            let raw = drawing_ancestor(document, raw).unwrap_or(raw);
+            if !drawn_by.contains(&raw) {
+                drawn_by.push(raw);
+            }
+        }
+        for raw in &stale_anim_nodes {
+            let raw = drawing_ancestor(document, *raw).unwrap_or(*raw);
+            if !drawn_by.contains(&raw) {
+                drawn_by.push(raw);
+            }
+        }
+        if (!active_anim_keys.is_empty() || !stale_anim_nodes.is_empty())
+            && drawn_by.len() > SCRIPT_RESTYLE_MAX_WRITTEN
+        {
+            return miss("too many animated elements");
         }
         // Cluster D: a kept inline svg whose paint moved with no write reaching it (a `:focus` or
         // `:hover` paint rule, the paint map of another build's element state) is built again: its
@@ -799,6 +824,15 @@ impl layout_ctx::LayoutCtx {
         };
         if let Some(why) = build.refused {
             return miss(why);
+        }
+        // Every active CSS transition/animation key must have been visited by `on_style` during
+        // this partial build; otherwise an ancestor became `display: none` or a pseudo-element
+        // disappeared, and a full build is needed so `end_build` cancels its records.
+        if !active_anim_keys.is_empty() {
+            let anims = lay.animations.borrow();
+            if active_anim_keys.iter().any(|key| !anims.visited_this_build(*key)) {
+                return miss("an animated element was not visited");
+            }
         }
         // Backstop for any other way the plan's path and the build's walk differ: a root with a
         // kept box that the build never reached has no fresh box, and is not one whose box went.
@@ -1073,8 +1107,16 @@ impl layout_ctx::LayoutCtx {
             lay.forced_splice_stamp.borrow_mut().take();
             let keep = forced || (lay.want_script_unlaid.get() && lay.retain_script_unlaid_now.get());
             lay.script_unlaid_unpublished.set(keep && forced);
-            lay.script_unlaid_animated
-                .set(keep && (lay.animations.borrow().running() || lay.animations.borrow().svg_moving()));
+            {
+                let anims = lay.animations.borrow();
+                lay.script_unlaid_svg_animated.set(keep && anims.svg_moving());
+                lay.script_unlaid_anim_controls.set(anims.control_generation);
+                let mut nodes = lay.script_unlaid_animated_nodes.borrow_mut();
+                nodes.clear();
+                if keep {
+                    nodes.extend(anims.moving_originating_nodes());
+                }
+            }
             lay.script_unlaid_generation.set(lay.animated.borrow().generation);
             lay.script_unlaid_images.set(self.image_generation(lay));
             // FORCED-EMPTY-SET: every path below stores a new kept tree (or none).
