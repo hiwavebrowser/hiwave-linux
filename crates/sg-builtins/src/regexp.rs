@@ -13,6 +13,23 @@ use crate::{built, constructor, kept, link, members, proto_from, Out};
 pub(crate) use symbol::by_pattern;
 use sg_regexp::{Flags, Refused};
 use sg_vm::{is_space, names, Args, Attrs, Class, ErrorKind, Halt, Key, Local, NativeFn, Own, Scope, Store, Word};
+use std::cell::Cell;
+
+thread_local! {
+    /// Thread-local switch allowing differential tests to compare the optimized `RegExp`
+    /// fast paths directly against the reference specification slow paths.
+    static REGEXP_FAST_PATH: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Enables or disables the `RegExp` fast paths on the current thread, returning the previous state.
+pub fn set_regexp_fast_path(enabled: bool) -> bool {
+    REGEXP_FAST_PATH.with(|c| c.replace(enabled))
+}
+
+#[inline]
+pub(super) fn regexp_fast_path_enabled() -> bool {
+    REGEXP_FAST_PATH.with(Cell::get)
+}
 
 /// The slots of the object.
 const SOURCE: u8 = 0;
@@ -88,6 +105,9 @@ pub(crate) fn install<S: Store>(outer: &Scope<'_, S>) -> Result<(), Halt> {
 /// relevant `RegExp.prototype` (and, when `check_species`, `RegExp[Symbol.species]`) intrinsics are
 /// unmodified, so symbol methods can execute directly without observable JS property-lookup side effects.
 pub(super) fn is_fast_regexp<S: Store>(cx: &Scope<'_, S>, rx: Local, check_species: bool) -> bool {
+    if !regexp_fast_path_enabled() {
+        return false;
+    }
     let store = cx.store();
     let rx_val = cx.peek(rx);
     if !rx_val.is_object() || store.class(rx_val) != Class::RegExp {
@@ -149,6 +169,9 @@ pub(super) fn is_fast_regexp<S: Store>(cx: &Scope<'_, S>, rx: Local, check_speci
 
 /// Lightweight check that `rx` is a built-in `RegExp` whose `exec` resolves directly to `%RegExp.prototype%.exec`.
 pub(super) fn is_fast_exec<S: Store>(cx: &Scope<'_, S>, rx: Local) -> bool {
+    if !regexp_fast_path_enabled() {
+        return false;
+    }
     let store = cx.store();
     let rx_val = cx.peek(rx);
     if !rx_val.is_object() || store.class(rx_val) != Class::RegExp {

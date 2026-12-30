@@ -1,5 +1,8 @@
 //! From an object to its compiled program, and from a match to what `exec` returns.
-use super::{flags_of, is_fast_exec, is_ours, last, read_fast_last_index, set_last, write_fast_last_index, FLAGS, PROGRAM, SOURCE};
+use super::{
+    flags_of, is_fast_exec, is_ours, last, read_fast_last_index, regexp_fast_path_enabled, set_last,
+    write_fast_last_index, FLAGS, PROGRAM, SOURCE,
+};
 use crate::iterator::wrong_receiver;
 use crate::string::cut;
 use crate::string::text::{lend, length, work, Lent};
@@ -212,9 +215,15 @@ fn find<S: Store>(cx: &Scope<'_, S>, program: &Program, text: Local, start: usiz
 
 /// `RegExpBuiltinExec` as far as the match: `regexp` is one, `text` a string.
 fn matched<S: Store>(cx: &Scope<'_, S>, regexp: Local, text: Local) -> Result<Option<(Range<usize>, Rc<Program>)>, Halt> {
+    let fast = regexp_fast_path_enabled();
     // Fast path when `lastIndex` is a plain numeric data property; falls back to full `Get` + `ToLength` otherwise.
-    let from = if let Some((len, _, _)) = read_fast_last_index(cx, regexp) {
-        len
+    let from = if fast {
+        if let Some((len, _, _)) = read_fast_last_index(cx, regexp) {
+            len
+        } else {
+            let scope = cx.child();
+            scope.to_length(scope.get(regexp, names::LAST_INDEX)?)?
+        }
     } else {
         let scope = cx.child();
         scope.to_length(scope.get(regexp, names::LAST_INDEX)?)?
@@ -225,12 +234,12 @@ fn matched<S: Store>(cx: &Scope<'_, S>, regexp: Local, text: Local) -> Result<Op
     let units = length(cx, text);
     let found = if from > units { None } else { find(cx, &program, text, from)? };
     let Some(range) = found else {
-        if moves && !write_fast_last_index(cx, regexp, 0) {
+        if moves && (!fast || !write_fast_last_index(cx, regexp, 0)) {
             set_last(cx, regexp, 0)?;
         }
         return Ok(None);
     };
-    if moves && !write_fast_last_index(cx, regexp, range.end as u64) {
+    if moves && (!fast || !write_fast_last_index(cx, regexp, range.end as u64)) {
         set_last(cx, regexp, range.end as u64)?;
     }
     cx.charge(work(range.end.saturating_sub(from)))?;
