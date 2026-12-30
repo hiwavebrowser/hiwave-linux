@@ -111,6 +111,11 @@ fn emit_direct_call_fast(
     done: Label,
     epilogue: Label,
 ) {
+    // Bounded loop-iteration frames each receive their own fresh budget; defer to `call_op`
+    // so the VM initializes the callee's loop limit and preserves the caller's `remaining`.
+    a.ldr_w(W9, X20, offset_of!(JitCtx, bounded) as u32);
+    a.cbnz_w(W9, slow_call);
+
     a.ldr_x(X0, X19, u32::from(w) * 8);
     a.eor_x(X9, X0, X24);
     a.tst_x_hi16(X9);

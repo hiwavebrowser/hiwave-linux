@@ -36,9 +36,9 @@ impl Loaded {
 }
 
 impl<S: Store> Vm<S> {
-    /// Enables or disables the ARM64 JIT on this VM (useful for differential interpreter-vs-JIT tests).
+    /// Enables or disables the native JIT on this VM (useful for differential interpreter-vs-JIT tests).
     pub fn set_jit_enabled(&self, on: bool) {
-        self.jit_enabled.set(on && cfg!(all(target_os = "macos", target_arch = "aarch64")));
+        self.jit_enabled.set(on && sg_jit::is_platform_supported());
     }
 
     /// Returns whether the ARM64 JIT is currently enabled on this VM.

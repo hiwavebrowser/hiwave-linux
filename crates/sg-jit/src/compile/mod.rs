@@ -22,43 +22,43 @@ use crate::{CompiledFn, JitArena, JitCtx, JitHelpers, EXIT_BAILOUT};
 use sg_bytecode::{Function, Op};
 use std::mem::offset_of;
 
-pub(super) const T_INT32_TAG: u64 = 0xFFF1_0000_0000_0000;
-pub(super) const T_UNDEFINED: u64 = 0xFFF2_0000_0000_0000;
-pub(super) const T_NULL: u64 = 0xFFF3_0000_0000_0000;
-pub(super) const T_BOOL_FALSE: u64 = 0xFFF4_0000_0000_0000;
-pub(super) const T_BOOL_TRUE: u64 = 0xFFF4_0000_0000_0001;
-pub(super) const T_HOLE: u64 = 0xFFF5_0000_0000_0000;
-pub(super) const T_OBJECT_TAG: u64 = 0xFFFD_0000_0000_0000;
-pub(super) const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
+pub(crate) const T_INT32_TAG: u64 = 0xFFF1_0000_0000_0000;
+pub(crate) const T_UNDEFINED: u64 = 0xFFF2_0000_0000_0000;
+pub(crate) const T_NULL: u64 = 0xFFF3_0000_0000_0000;
+pub(crate) const T_BOOL_FALSE: u64 = 0xFFF4_0000_0000_0000;
+pub(crate) const T_BOOL_TRUE: u64 = 0xFFF4_0000_0000_0001;
+pub(crate) const T_HOLE: u64 = 0xFFF5_0000_0000_0000;
+pub(crate) const T_OBJECT_TAG: u64 = 0xFFFD_0000_0000_0000;
+pub(crate) const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
 
 /// Maximum bytecode instructions in a single function eligible for JIT compilation.
 const MAX_CODE_LEN: usize = 16_384;
 /// Mirror of `sg_vm::FUEL`.
-pub(super) const FUEL_RELOAD: u32 = 4096;
+pub(crate) const FUEL_RELOAD: u32 = 4096;
 /// Mirror of `sg_vm::MAX_FRAMES` and `RESERVE`.
-pub(super) const MAX_FRAMES: u32 = 10_000;
-pub(super) const RESERVE: u32 = 64;
+pub(crate) const MAX_FRAMES: u32 = 10_000;
+pub(crate) const RESERVE: u32 = 64;
 
 /// Object slot byte offsets matching `sg-heap` (`HEADER_WORDS = 2`) and `sg-store` (`INLINE = 4`).
-pub(super) const OFF_SHAPE_ID: u32 = 8;
-pub(super) const OFF_OVERFLOW: u32 = (2 + 4) * 8; // 0x30
-pub(super) const OFF_ELEMENTS: u32 = (2 + 5) * 8; // 0x38
-pub(super) const OFF_PROTO: u32 = (2 + 6) * 8; // 0x40
-pub(super) const OFF_TAG: u32 = (2 + 7) * 8; // 0x48
-pub(super) const OFF_FN_CODE: u32 = (2 + 8) * 8; // 0x50
-pub(super) const OFF_FN_ENV: u32 = (2 + 9) * 8; // 0x58
-pub(super) const OFF_ARRAY_LEN: u32 = (2 + 8) * 8; // 0x50
-pub(super) const OFF_ELEMS_LEN: u32 = 2 * 8; // 0x10 (slot 0 of elements array)
-pub(super) const OFF_ENV_OUTER: u32 = 2 * 8; // 0x10 (slot 0 of Env)
-pub(super) const OBJECT_KIND: u16 = 1;
-pub(super) const ENV_KIND: u16 = 9;
+pub(crate) const OFF_SHAPE_ID: u32 = 8;
+pub(crate) const OFF_OVERFLOW: u32 = (2 + 4) * 8; // 0x30
+pub(crate) const OFF_ELEMENTS: u32 = (2 + 5) * 8; // 0x38
+pub(crate) const OFF_PROTO: u32 = (2 + 6) * 8; // 0x40
+pub(crate) const OFF_TAG: u32 = (2 + 7) * 8; // 0x48
+pub(crate) const OFF_FN_CODE: u32 = (2 + 8) * 8; // 0x50
+pub(crate) const OFF_FN_ENV: u32 = (2 + 9) * 8; // 0x58
+pub(crate) const OFF_ARRAY_LEN: u32 = (2 + 8) * 8; // 0x50
+pub(crate) const OFF_ELEMS_LEN: u32 = 2 * 8; // 0x10 (slot 0 of elements array)
+pub(crate) const OFF_ENV_OUTER: u32 = 2 * 8; // 0x10 (slot 0 of Env)
+pub(crate) const OBJECT_KIND: u16 = 1;
+pub(crate) const ENV_KIND: u16 = 9;
 
 /// Inline-cache tag for dense elements on `GetElem`/`SetElem`.
 pub const IC_ELEM_DENSE: u8 = 6;
 
 /// Returns whether `func` is eligible for ARM64 JIT compilation.
 pub fn is_eligible(func: &Function) -> bool {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if !cfg!(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64")) {
         return false;
     }
     if func.code.is_empty() || func.code.len() > MAX_CODE_LEN {

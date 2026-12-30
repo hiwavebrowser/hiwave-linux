@@ -1,8 +1,9 @@
-//! `sg-jit`: W^X ARM64 baseline + inline-cache JIT compiler for Striped Gorilla.
+//! `sg-jit`: W^X baseline + inline-cache JIT compiler for Striped Gorilla (ARM64 + x86-64).
 //!
 //! Safety & security posture:
-//! - Executable memory allocation is strictly isolated to [`mem::JitArena`] (`MAP_JIT` +
-//!   `pthread_jit_write_protect_np` + `sys_icache_invalidate`; never RWX).
+//! - Executable memory allocation is strictly isolated to [`mem::JitArena`] (never RWX:
+//!   `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate` on macOS arm64;
+//!   dual-mapped anonymous `memfd_create` RW/RX views or RAII `mprotect` fallback on Linux).
 //! - Kill switch: `HIWAVE_JS_JIT=0` disables JIT compilation globally.
 //! - Exposes a completely safe Rust API (`JitHost`, `JitArena`, `CompiledFn`, `execute`) so
 //!   `sg-vm` retains `#![forbid(unsafe_code)]`.
@@ -11,8 +12,10 @@
 
 pub mod arm64;
 pub mod compile;
+pub mod compile_x86_64;
 pub mod mem;
 mod trampolines;
+pub mod x86_64;
 
 use sg_bytecode::Function;
 use sg_value::Value;
@@ -90,14 +93,20 @@ pub const EXIT_THROW: u32 = 1;
 pub const EXIT_INTERRUPTED: u32 = 2;
 pub const EXIT_BAILOUT: u32 = 3;
 
-/// Returns whether the ARM64 JIT is enabled for this process.
+/// Returns whether the current OS + CPU target has a native W^X JIT backend.
+pub const fn is_platform_supported() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        || cfg!(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))
+}
+
+/// Returns whether the native JIT is enabled for this process.
 ///
 /// Controlled by `HIWAVE_JS_JIT`: `"0"` / `"false"` / `"off"` disables it; otherwise enabled
-/// on supported platforms (`macos` + `aarch64`).
+/// on supported platforms (`macos/aarch64`, `linux/x86_64`, `linux/aarch64`).
 pub fn jit_enabled_by_env() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        if !is_platform_supported() {
             return false;
         }
         match std::env::var("HIWAVE_JS_JIT") {
@@ -303,10 +312,17 @@ pub trait JitHost {
     fn jit_nursery_range(&self) -> (u64, u64);
 }
 
-/// Compiles `func` into ARM64 machine code inside `arena`, returning `None` if the function
+/// Compiles `func` into native machine code inside `arena`, returning `None` if the function
 /// is ineligible (e.g. generator/async/direct-eval/too large) or on unsupported targets.
 pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<CompiledFn> {
-    compile::compile_function(arena, func)
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        compile_x86_64::compile_function(arena, func)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        compile::compile_function(arena, func)
+    }
 }
 
 /// Executes `compiled` starting at `entry_pc` (`0` for function entry, or a loop target for OSR).

@@ -1,0 +1,284 @@
+//! Direct monomorphic `CallIc`, slow `Call`/`Construct`, and `Return` codegen for x86-64 JIT.
+
+use super::{
+    emit_check_int32, emit_sync_fuel_and_call, emit_unbox_object, OFF_BOUNDED, OFF_CALLS,
+    OFF_CALL_IC_PTR, OFF_CONSTRUCTING, OFF_DEPTH, OFF_EXIT_KIND, OFF_EXIT_PC, OFF_EXPECTED_FN_TAG,
+    OFF_FRAME_BASE, OFF_FRAME_TOP, OFF_FUEL, OFF_IC_PTR, OFF_LOADED_ID, OFF_REFUELS, OFF_REGS_LEN,
+    OFF_RETURN_VALUE,
+};
+use crate::compile::{FUEL_RELOAD, MAX_FRAMES, OBJECT_KIND, OFF_FN_CODE, OFF_TAG, RESERVE, T_UNDEFINED};
+use crate::x86_64::*;
+use crate::{CallIc, JitHelpers, EXIT_RETURN};
+use sg_bytecode::{Function, Op};
+use std::mem::offset_of;
+
+const CALL_IC_SIZE: i32 = std::mem::size_of::<CallIc>() as i32;
+const OFF_CIC_CODE_ID: i32 = offset_of!(CallIc, code_id) as i32;
+const OFF_CIC_PARAMS: i32 = offset_of!(CallIc, params) as i32;
+const OFF_CIC_FRAME_SIZE: i32 = offset_of!(CallIc, frame_size) as i32;
+const OFF_CIC_NEEDS_THIS: i32 = offset_of!(CallIc, needs_this_obj) as i32;
+const OFF_CIC_ENTRY: i32 = offset_of!(CallIc, entry) as i32;
+const OFF_CIC_IC_PTR: i32 = offset_of!(CallIc, ic_ptr) as i32;
+const OFF_CIC_CALL_IC_PTR: i32 = offset_of!(CallIc, call_ic_ptr) as i32;
+
+pub(super) fn try_emit(a: &mut Asm, func: &Function, pc: usize, op: Op, epilogue: Label) -> bool {
+    match op {
+        Op::Call { d, w, argc, fb } => emit_call(a, func, pc, d, w, argc, fb, epilogue),
+        Op::Construct { d, w, argc, fb } | Op::ConstructAs { d, w, argc, fb } => {
+            let kind: u32 = if matches!(op, Op::Construct { .. }) { 1 } else { 2 };
+            a.inc64_mem(RBX, OFF_CALLS);
+            a.mov64(RDI, RBX);
+            a.mov_imm32(RSI, pc as u32);
+            a.mov_imm32(RDX, u32::from(d) | (u32::from(w) << 8));
+            a.mov_imm32(RCX, u32::from(argc) | (kind << 8));
+            a.mov_imm32(R8, u32::from(fb));
+            a.mov_imm32(R9, 0);
+            emit_sync_fuel_and_call(a, offset_of!(JitHelpers, call_op), true, epilogue);
+        }
+        Op::Return { a: ra } => {
+            a.load64(RAX, RBP, i32::from(ra) * 8);
+            let store_ret = a.label();
+            a.load32(RCX, RBX, OFF_CONSTRUCTING);
+            a.test32(RCX, RCX);
+            a.jcc(Cond::E, store_ret);
+            a.mov64(R10, RAX);
+            a.xor64(R10, R13);
+            a.shr64_imm(R10, 48);
+            a.jcc(Cond::E, store_ret);
+            a.load64(RAX, RBP, 8);
+            a.bind(store_ret);
+            a.store64(RBX, OFF_RETURN_VALUE, RAX);
+            a.mov_imm32(RAX, EXIT_RETURN);
+            a.store32(RBX, OFF_EXIT_KIND, RAX);
+            a.jmp(epilogue);
+        }
+        Op::ReturnUndefined {} => {
+            let is_ctor = a.label();
+            let store_ret = a.label();
+            a.load32(RCX, RBX, OFF_CONSTRUCTING);
+            a.test32(RCX, RCX);
+            a.jcc(Cond::Ne, is_ctor);
+            a.mov_imm64(RAX, T_UNDEFINED);
+            a.jmp(store_ret);
+            a.bind(is_ctor);
+            a.load64(RAX, RBP, 8);
+            a.bind(store_ret);
+            a.store64(RBX, OFF_RETURN_VALUE, RAX);
+            a.mov_imm32(RAX, EXIT_RETURN);
+            a.store32(RBX, OFF_EXIT_KIND, RAX);
+            a.jmp(epilogue);
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_call(a: &mut Asm, func: &Function, pc: usize, d: u8, w: u8, argc: u8, fb: u16, epilogue: Label) {
+    let slow_call = a.label();
+    let do_refuel = a.label();
+    let after_refuel = a.label();
+    let done = a.label();
+
+    a.inc64_mem(RBX, OFF_CALLS);
+    a.sub32_imm(R15, 1);
+    a.jcc(Cond::E, do_refuel);
+    a.jmp(after_refuel);
+
+    a.bind(do_refuel);
+    a.mov_imm32(R15, FUEL_RELOAD);
+    a.inc64_mem(RBX, OFF_REFUELS);
+    a.mov64(RDI, RBX);
+    a.mov_imm32(RSI, pc as u32);
+    emit_sync_fuel_and_call(a, offset_of!(JitHelpers, refuel), true, epilogue);
+
+    a.bind(after_refuel);
+    if func.far == 0 {
+        emit_direct_call_fast(a, pc, d, w, argc, fb, slow_call, done, epilogue);
+    }
+
+    a.bind(slow_call);
+    a.mov64(RDI, RBX);
+    a.mov_imm32(RSI, pc as u32);
+    a.mov_imm32(RDX, u32::from(d) | (u32::from(w) << 8));
+    a.mov_imm32(RCX, u32::from(argc));
+    a.mov_imm32(R8, u32::from(fb));
+    a.mov_imm32(R9, 0);
+    emit_sync_fuel_and_call(a, offset_of!(JitHelpers, call_op), true, epilogue);
+
+    a.bind(done);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_direct_call_fast(
+    a: &mut Asm,
+    pc: usize,
+    d: u8,
+    w: u8,
+    argc: u8,
+    fb: u16,
+    slow_call: Label,
+    done: Label,
+    epilogue: Label,
+) {
+    // Bounded loop-iteration frames each receive their own fresh budget; defer to `call_op`
+    // so the VM initializes the callee's loop limit and preserves the caller's `remaining`.
+    a.load32(RAX, RBX, OFF_BOUNDED);
+    a.test32(RAX, RAX);
+    a.jcc(Cond::Ne, slow_call);
+
+    // Check callee in `r[w]` is an Object with `OBJECT_KIND`.
+    a.load64(RAX, RBP, i32::from(w) * 8);
+    emit_unbox_object(a, RAX, R9, slow_call);
+    a.load16(RCX, R9, 2);
+    a.cmp32_imm(RCX, i32::from(OBJECT_KIND));
+    a.jcc(Cond::Ne, slow_call);
+
+    // Load `CallIc` entry pointer into `R8`, native `entry` into `R11`.
+    a.load64(R8, RBX, OFF_CALL_IC_PTR);
+    a.add64_imm(R8, i32::from(fb) * CALL_IC_SIZE);
+    a.load64(R11, R8, OFF_CIC_ENTRY);
+    a.test64(R11, R11);
+    a.jcc(Cond::E, slow_call);
+
+    // Verify `OFF_TAG` is an int32 matching `ctx.expected_fn_tag` (realm-isolated).
+    a.load64(RAX, R9, OFF_TAG as i32);
+    emit_check_int32(a, RAX, slow_call);
+    a.load32(RCX, RBX, OFF_EXPECTED_FN_TAG);
+    a.cmp32(RAX, RCX);
+    a.jcc(Cond::Ne, slow_call);
+
+    // Verify `OFF_FN_CODE` matches `CallIc::code_id`.
+    a.load64(RAX, R9, OFF_FN_CODE as i32);
+    a.load32(RCX, R8, OFF_CIC_CODE_ID);
+    a.cmp32(RAX, RCX);
+    a.jcc(Cond::Ne, slow_call);
+
+    // If callee is sloppy and reads `this`, require `r[w + 1]` to already be an Object.
+    let this_ok = a.label();
+    a.load8(RAX, R8, OFF_CIC_NEEDS_THIS);
+    a.test32(RAX, RAX);
+    a.jcc(Cond::E, this_ok);
+    a.load64(RAX, RBP, (i32::from(w) + 1) * 8);
+    a.mov64(R10, RAX);
+    a.xor64(R10, R13);
+    a.shr64_imm(R10, 48);
+    a.jcc(Cond::Ne, slow_call);
+    a.bind(this_ok);
+
+    // Depth check: `ctx.depth < MAX_FRAMES`.
+    a.load32(RDI, RBX, OFF_DEPTH);
+    a.cmp32_imm(RDI, MAX_FRAMES as i32);
+    a.jcc(Cond::Ae, slow_call);
+
+    // Register stack capacity check: `max(new_base + frame_size, new_base + 256) + RESERVE <= regs_len`.
+    a.load32(RSI, RBX, OFF_FRAME_BASE);
+    a.add32_imm(RSI, i32::from(w)); // RSI = new_base (zero-extended)
+    a.load16(RCX, R8, OFF_CIC_PARAMS); // RCX = params
+    a.load16(RDX, R8, OFF_CIC_FRAME_SIZE); // RDX = frame_size
+    a.mov64(R9, RSI);
+    a.add64(R9, RDX); // R9 = new_end = new_base + frame_size
+
+    a.lea_mem(RAX, RSI, 256);
+    let use_end = a.label();
+    let check_len = a.label();
+    a.cmp64(R9, RAX);
+    a.jcc(Cond::Ae, use_end);
+    a.jmp(check_len);
+    a.bind(use_end);
+    a.mov64(RAX, R9);
+    a.bind(check_len);
+    a.add64_imm(RAX, RESERVE as i32);
+    a.load64(R10, RBX, OFF_REGS_LEN);
+    a.cmp64(RAX, R10);
+    a.jcc(Cond::A, slow_call);
+
+    // Fill `T_UNDEFINED` into `r[w + min(argc, params) + 2 .. w + frame_size]`.
+    a.lea_mem(R10, RBP, i32::from(w) * 8);
+    a.mov_imm32(RAX, u32::from(argc));
+    let use_argc = a.label();
+    a.cmp32(RAX, RCX);
+    a.jcc(Cond::B, use_argc);
+    a.mov32(RAX, RCX);
+    a.bind(use_argc);
+    a.add32_imm(RAX, 2);
+    let fill_loop = a.label();
+    let fill_done = a.label();
+    a.mov_imm64(RCX, T_UNDEFINED);
+    a.bind(fill_loop);
+    a.cmp32(RAX, RDX);
+    a.jcc(Cond::Ae, fill_done);
+    a.store64_sib8(R10, RAX, 0, RCX);
+    a.add32_imm(RAX, 1);
+    a.jmp(fill_loop);
+    a.bind(fill_done);
+
+    // Save caller metadata on stack (64 bytes keeps RSP 16-byte aligned).
+    a.sub64_imm(RSP, 64);
+    a.load32(RAX, RBX, OFF_FRAME_BASE);
+    a.load32(RCX, RBX, OFF_FRAME_TOP);
+    a.load32(RDX, RBX, OFF_LOADED_ID);
+    a.load32(R10, RBX, OFF_CONSTRUCTING);
+    a.store32(RSP, 0, RAX);
+    a.store32(RSP, 4, RCX);
+    a.store32(RSP, 8, RDX);
+    a.store32(RSP, 12, R10);
+    a.store64(RSP, 16, R14);
+    a.load64(RAX, RBX, OFF_CALL_IC_PTR);
+    a.store64(RSP, 24, RAX);
+    a.store32(RSP, 32, RDI); // old depth
+
+    // Install callee metadata into `ctx`.
+    let top_ok = a.label();
+    a.cmp32(RCX, R9);
+    a.jcc(Cond::Ae, top_ok);
+    a.mov32(RCX, R9);
+    a.bind(top_ok);
+    a.store32(RBX, OFF_FRAME_BASE, RSI);
+    a.store32(RBX, OFF_FRAME_TOP, RCX);
+    a.load32(RAX, R8, OFF_CIC_CODE_ID);
+    a.store32(RBX, OFF_LOADED_ID, RAX);
+    a.store32_imm(RBX, OFF_CONSTRUCTING, 0);
+    a.add32_imm(RDI, 1);
+    a.store32(RBX, OFF_DEPTH, RDI);
+    a.load64(RAX, R8, OFF_CIC_IC_PTR);
+    a.store64(RBX, OFF_IC_PTR, RAX);
+    a.load64(RAX, R8, OFF_CIC_CALL_IC_PTR);
+    a.store64(RBX, OFF_CALL_IC_PTR, RAX);
+    a.store32(RBX, OFF_FUEL, R15);
+
+    // Direct native JIT-to-JIT call: `callee(ctx: RDI = RBX, entry_off: RSI = 0) -> EAX`.
+    a.mov64(RDI, RBX);
+    a.xor32(RSI, RSI);
+    a.call_reg(R11);
+
+    // Reload fuel and restore caller metadata (preserving callee's `EAX` status).
+    a.load32(R15, RBX, OFF_FUEL);
+    a.load32(RCX, RSP, 0);
+    a.load32(RDX, RSP, 4);
+    a.load32(R8, RSP, 8);
+    a.load32(R9, RSP, 12);
+    a.load64(R14, RSP, 16);
+    a.load64(R10, RSP, 24);
+    a.load32(R11, RSP, 32);
+    a.add64_imm(RSP, 64);
+
+    a.store32(RBX, OFF_FRAME_BASE, RCX);
+    a.store32(RBX, OFF_FRAME_TOP, RDX);
+    a.store32(RBX, OFF_LOADED_ID, R8);
+    a.store32(RBX, OFF_CONSTRUCTING, R9);
+    a.store64(RBX, OFF_IC_PTR, R14);
+    a.store64(RBX, OFF_CALL_IC_PTR, R10);
+    a.store32(RBX, OFF_DEPTH, R11);
+
+    let call_ok = a.label();
+    a.test32(RAX, RAX);
+    a.jcc(Cond::E, call_ok);
+    a.store32_imm(RBX, OFF_EXIT_PC, pc as u32);
+    a.jmp(epilogue);
+
+    a.bind(call_ok);
+    a.load64(RAX, RBX, OFF_RETURN_VALUE);
+    a.store64(RBP, i32::from(d) * 8, RAX);
+    a.jmp(done);
+}

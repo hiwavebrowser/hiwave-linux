@@ -267,3 +267,85 @@ fn shared_loaded_program_call_ic_and_templates_stay_realm_isolated() {
     vm.run(check_r0).unwrap();
     assert_eq!(vm.output(), vec!["r1 r0 true true", "r0 true"]);
 }
+
+#[test]
+fn jit_differential_nan_branches_strict_7arg_helpers_and_osr_loops() {
+    assert_jit_matches_interp(
+        "nan_branches_strict_and_osr",
+        r#"
+        "use strict";
+        function cmpEdges(a, b) {
+            var r = 0;
+            if (a < b) r |= 1;
+            if (!(a < b)) r |= 2;
+            if (a <= b) r |= 4;
+            if (!(a <= b)) r |= 8;
+            if (a > b) r |= 16;
+            if (!(a > b)) r |= 32;
+            if (a >= b) r |= 64;
+            if (!(a >= b)) r |= 128;
+            if (a == b) r |= 256;
+            if (a != b) r |= 512;
+            if (a === b) r |= 1024;
+            if (a !== b) r |= 2048;
+            return r;
+        }
+        var vals = [0, -0, 1, -1, 1.5, NaN, Infinity, -Infinity];
+        var acc = 0;
+        for (var rep = 0; rep < 20; rep++) {
+            for (var i = 0; i < vals.length; i++) {
+                for (var j = 0; j < vals.length; j++) {
+                    acc = (acc * 31 + cmpEdges(vals[i], vals[j])) | 0;
+                }
+            }
+        }
+        print("cmp", acc);
+
+        // Div/Mod edge cases (including INT32_MIN / -1, 0 / -1, negative mod)
+        function divModEdges(a, b) {
+            return [a / b, a % b];
+        }
+        var dm = [];
+        for (var k = 0; k < 25; k++) {
+            dm = [
+                divModEdges(-2147483648, -1)[0],
+                1 / divModEdges(0, -1)[0],
+                divModEdges(7, 2)[0],
+                divModEdges(-7, 3)[1],
+                divModEdges(7, -3)[1],
+            ];
+        }
+        print("dm", dm.join(","));
+
+        // Strict-mode 7-arg SetProp/SetElem slow path must throw TypeError on read-only prop/elem.
+        var frozen = Object.freeze({ x: 1, 0: 10 });
+        function writeStrictProp(o, v) { o.x = v; }
+        function writeStrictElem(o, i, v) { o[i] = v; }
+        var pThrows = 0;
+        var eThrows = 0;
+        for (var t = 0; t < 25; t++) {
+            try { writeStrictProp(frozen, t); } catch (e) { pThrows += (e instanceof TypeError) ? 1 : 0; }
+            try { writeStrictElem(frozen, 0, t); } catch (e) { eThrows += (e instanceof TypeError) ? 1 : 0; }
+        }
+        print("strict", pThrows, eThrows);
+
+        // OSR mid-loop tier-up inside a single long-running top-level loop.
+        var osrSum = 0;
+        for (var n = 1; n <= 5000; n++) {
+            osrSum += (n * 3) % 17;
+        }
+        print("osr", osrSum);
+        "#,
+    );
+}
+
+#[test]
+fn jit_actually_enables_on_supported_linux_and_macos() {
+    let vm = Vm::new(HeapStore::new(1 << 16, 0)).expect("vm");
+    vm.set_jit_enabled(true);
+    let expected = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        || cfg!(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")));
+    assert_eq!(vm.jit_enabled(), expected, "JIT enabled state should match platform support");
+    vm.set_jit_enabled(false);
+    assert!(!vm.jit_enabled());
+}
