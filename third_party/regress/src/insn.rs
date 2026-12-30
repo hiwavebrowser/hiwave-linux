@@ -192,6 +192,21 @@ pub enum StartPredicate {
     StartAnchored,
 }
 
+/// HIWAVE PATCH (regex-u16-startpred): start predicate for UTF-16 / UCS-2 `&[u16]` inputs.
+/// Every unit is a non-surrogate BMP code unit (`!(0xD800..=0xDFFF)`), so scanning `&[u16]`
+/// directly never lands inside a surrogate pair and is exact for both `Ucs2Input<u16>` and `Utf16Input`.
+#[cfg(feature = "utf16")]
+#[derive(Debug, Clone)]
+pub enum U16StartPredicate {
+    Arbitrary,
+    Unit1(u16),
+    Unit2(u16, u16),
+    Unit3(u16, u16, u16),
+    Unit4(u16, u16, u16, u16),
+    UnitSeq(Box<[u16]>),
+    Latin1Bitmap(ByteBitmap),
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledRegex {
     // Sequence of instructions.
@@ -202,6 +217,14 @@ pub struct CompiledRegex {
 
     // Predicate to rapidly find the first potential match.
     pub start_pred: StartPredicate,
+
+    // HIWAVE PATCH (regex-one-byte-startpred): Latin-1 (0x00..=0xFF) start predicate for OneByte inputs.
+    #[cfg(feature = "utf16")]
+    pub one_byte_start_pred: StartPredicate,
+
+    // HIWAVE PATCH (regex-u16-startpred): BMP non-surrogate start predicate for &[u16] inputs.
+    #[cfg(feature = "utf16")]
+    pub u16_start_pred: U16StartPredicate,
 
     // HIWAVE PATCH (regex-memory): for each loop the index of its `EnterLoop`; upstream has only their number.
     pub loops: Vec<u32>,
