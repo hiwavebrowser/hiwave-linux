@@ -196,6 +196,29 @@ fn jit_differential_major_gc_shape_sweep_invalidates_transition_ics() {
 }
 
 #[test]
+fn jit_differential_lexical_receivers_and_forwarding() {
+    let source = r#"
+        function make() { return (x, y) => this.n + x + (y === undefined ? 1 : y); }
+        var a = make.call({n: 2}), b = make.call({n: 7});
+        function run(f) { return f(3); }
+        var sum = 0;
+        for (var i = 0; i < 300; ++i) sum += run(i % 2 ? a : b);
+        print(sum);
+        function tail() { return this.n + arguments.length + arguments[8]; }
+        var log = "";
+        var list = {length: 2, get 0() { log += "a"; return 4; },
+                    get 1() { log += "b"; return 6; }};
+        print(Reflect.apply(a, {n: 12}, list), log);
+        print(tail.call({n: 1},1,2,3,4,5,6,7,8,9), tail.apply({n: 2},[1,2,3,4,5,6,7,8,9]));
+        try { new a(); } catch (e) { print(e.name); }
+    "#;
+    let (out, status) = run_mode(source, false, 0);
+    assert_eq!(status, Ok(()));
+    assert_eq!(out[0], "2550");
+    assert_jit_matches_interp("lexical receivers and forwarding", source);
+}
+
+#[test]
 fn shared_loaded_program_call_ic_and_templates_stay_realm_isolated() {
     let source = r#"
         function leaf() { return REALM_TAG; }
@@ -348,4 +371,561 @@ fn jit_actually_enables_on_supported_linux_and_macos() {
     assert_eq!(vm.jit_enabled(), expected, "JIT enabled state should match platform support");
     vm.set_jit_enabled(false);
     assert!(!vm.jit_enabled());
+}
+
+#[test]
+fn jit_differential_overflow_transitions_and_polymorphic_call_ic() {
+    assert_jit_matches_interp(
+        "overflow transitions and 4-way polymorphic call IC",
+        r#"
+        function makeWide(i, proto) {
+            var o = proto ? Object.create(proto) : {};
+            o.p0 = i;
+            o.p1 = i + 1;
+            o.p2 = i + 2;
+            o.p3 = i + 3;
+            // Overflow slots 0..7 exercise both overflow allocation/growth and IC_TRANSITION_OVERFLOW.
+            o.p4 = { v: i + 4 };
+            o.p5 = { v: i + 5 };
+            o.p6 = { v: i + 6 };
+            o.p7 = { v: i + 7 };
+            o.p8 = i + 8;
+            o.p9 = i + 9;
+            o.p10 = i + 10;
+            return o;
+        }
+        var sum = 0;
+        var kept = [];
+        for (var i = 0; i < 120; i++) {
+            var o = makeWide(i, null);
+            if (i % 10 === 0) kept.push(o);
+            sum += o.p0 + o.p4.v + o.p7.v + o.p10;
+        }
+        // Prototype setter on an overflow property must trap instead of taking IC_TRANSITION_OVERFLOW.
+        var trapped = 0;
+        var proto = {};
+        Object.defineProperty(proto, "p6", {
+            set: function(v) { trapped += v.v; },
+            get: function() { return { v: 1 }; }
+        });
+        var w = makeWide(5, proto);
+        sum += w.p5.v + w.p6.v + w.p9;
+
+        // 4-way polymorphic CallIcSlot mixing regular functions and arrow functions.
+        function f0(x) { return x + 1; }
+        function f1(x) { return x * 2; }
+        var ctx = { base: 10 };
+        var f2 = (function() { return (x) => this.base + x; }).call(ctx);
+        function f3(x) { return x - 3; }
+        var fns = [f0, f1, f2, f3];
+        function dispatch(fn, x) { return fn(x); }
+        var callSum = 0;
+        for (var j = 0; j < 400; j++) {
+            callSum += dispatch(fns[j & 3], j);
+        }
+        print(sum, trapped, callSum, kept.length);
+        "#,
+    );
+}
+
+#[test]
+fn jit_differential_deep_proto_ic_getters_and_invalidation() {
+    assert_jit_matches_interp(
+        "deep 6-hop proto IC, accessor getter IC, expando transitions, and proto mutation invalidation",
+        r#"
+        // Build a 6-hop DOM-like prototype chain: p6 -> p5 -> p4 -> p3 -> p2 -> p1 -> leaf
+        var p6 = { baseVal: 100 };
+        Object.defineProperty(p6, "deepGetter", {
+            get: function() { return this.x * 3 + 1; },
+            configurable: true
+        });
+        Object.defineProperty(p6, "setOnly", {
+            set: function(v) { this._set = v; },
+            configurable: true
+        });
+        var p5 = Object.create(p6);
+        p5.method = function(a) { return this.x + a; };
+        var p4 = Object.create(p5);
+        var p3 = Object.create(p4);
+        var p2 = Object.create(p3);
+        var p1 = Object.create(p2);
+
+        function readDeep(o) {
+            return o.baseVal + o.method(2) + o.deepGetter + (o.setOnly === undefined ? 1 : 0);
+        }
+        function addExpandos(o, i) {
+            o.x = i;
+            o.e1 = i + 1;
+            o.e2 = i + 2;
+            o.e3 = i + 3;
+            o.e4 = i + 4;
+            o.e5 = i + 5;
+            return o;
+        }
+        var sum = 0;
+        for (var i = 0; i < 60; i++) {
+            var leaf = addExpandos(Object.create(p1), i);
+            sum += readDeep(leaf);
+            if (i === 20) {
+                // Shadow baseVal mid-chain (hop 3) — must invalidate IC_PROTO_DATA immediately.
+                p3.baseVal = 200;
+            }
+            if (i === 35) {
+                // Redefine deepGetter on hop 6 — must invalidate IC_PROTO_GETTER immediately.
+                Object.defineProperty(p6, "deepGetter", {
+                    get: function() { return this.x * 5 + 2; },
+                    configurable: true
+                });
+            }
+            if (i === 45) {
+                // Re-parent p2 — must invalidate IC_PROTO_DATA and IC_PROTO_GETTER.
+                var alt = Object.create(p6);
+                alt.baseVal = 300;
+                alt.method = function(a) { return this.x + a + 10; };
+                Object.setPrototypeOf(p2, alt);
+            }
+        }
+        // Test PROTO_HOLDER guard on JIT IC_TRANSITION_INLINE when a plain object later becomes a prototype.
+        function setFlag(o, v) { o.flag = v; }
+        for (var j = 0; j < 20; j++) setFlag({}, j);
+        var parent = {};
+        var child = Object.create(parent);
+        function getFlag(o) { return o.flag; }
+        var before = 0;
+        for (var j = 0; j < 20; j++) before += (getFlag(child) === undefined ? 1 : 0);
+        setFlag(parent, 77); // parent has PROTO_HOLDER -> must bump shape_epoch!
+        var after = getFlag(child);
+
+        // Test 0-arg and multi-arg Function.prototype.bind fast paths.
+        function add3(a, b, c) { return this.k + a + b + c; }
+        var b0 = add3.bind({ k: 10 });
+        var b1 = add3.bind({ k: 20 }, 1);
+        var b2 = b1.bind({ k: 99 }, 2);
+        var bindSum = 0;
+        for (var k = 0; k < 40; k++) {
+            bindSum += b0(1, 2, k) + b1(2, k) + b2(k);
+        }
+        print(sum, before, after, bindSum);
+        "#,
+    );
+}
+
+#[test]
+fn jit_differential_define_prop_setter_ic_and_call_apply_fast_paths() {
+    assert_jit_matches_interp(
+        "DefineProp IC (inline+overflow+proto-setter immunity), IC_PROTO_SETTER (deep+strict+sloppy), NewObject/NewArray, call/apply",
+        r#"
+        // 1. Op::DefineProp IC must ignore Object.prototype setters and handle inline + overflow + duplicate keys.
+        var protoSetterHits = 0;
+        Object.defineProperty(Object.prototype, "litTrap", {
+            set: function() { protoSetterHits++; },
+            configurable: true
+        });
+        function makeLit(i) {
+            return { a: i, b: i + 1, c: i + 2, d: i + 3, e: i + 4, litTrap: i + 5, a: i * 2 };
+        }
+        var litSum = 0;
+        for (var i = 0; i < 60; i++) {
+            var o = makeLit(i);
+            litSum += o.a + o.e + o.litTrap;
+        }
+        delete Object.prototype.litTrap;
+
+        // 2. IC_PROTO_SETTER across 6-hop chain, own accessor, getter-only sloppy/strict, and invalidation.
+        var p6 = {};
+        Object.defineProperty(p6, "val", {
+            get: function() { return this._v || 0; },
+            set: function(x) { this._v = x * 2; },
+            configurable: true
+        });
+        Object.defineProperty(p6, "ro", {
+            get: function() { return 9; },
+            configurable: true
+        });
+        var p5 = Object.create(p6);
+        var p4 = Object.create(p5);
+        var p3 = Object.create(p4);
+        var p2 = Object.create(p3);
+        var p1 = Object.create(p2);
+
+        function writeSloppy(o, x) { o.val = x; o.ro = x; }
+        function writeStrict(o, x) { "use strict"; o.ro = x; }
+
+        var setSum = 0;
+        var strictErrs = 0;
+        for (var i = 0; i < 60; i++) {
+            var leaf = Object.create(p1);
+            writeSloppy(leaf, i);
+            setSum += leaf.val;
+            try { writeStrict(leaf, i); } catch (e) { strictErrs++; }
+            if (i === 25) {
+                Object.defineProperty(p3, "val", {
+                    get: function() { return this._v || 0; },
+                    set: function(x) { this._v = x * 3 + 1; },
+                    configurable: true
+                });
+            }
+            if (i === 40) {
+                Object.defineProperty(p6, "ro", {
+                    get: function() { return 9; },
+                    set: function(x) { this._ro = x; },
+                    configurable: true
+                });
+            }
+        }
+
+        // 3. NewObject/NewArray + Function.prototype.call + apply + Reflect.apply (dense, empty, holey).
+        function combine(a, b, c) {
+            return (this ? this.k : 0) + (a || 0) + (b || 0) * 2 + (c || 0) * 3;
+        }
+        var callSum = 0;
+        var ctx = { k: 7 };
+        for (var i = 0; i < 60; i++) {
+            var empty = [];
+            var dense = [i, i + 1, i + 2];
+            var holey = [i, , i + 2];
+            var obj = {};
+            obj.k = i;
+            callSum += combine.call(ctx, i, i + 1, i + 2);
+            callSum += combine.call(obj);
+            callSum += combine.apply(ctx, dense);
+            callSum += combine.apply(ctx, empty);
+            callSum += combine.apply(ctx, holey);
+            callSum += Reflect.apply(combine, ctx, dense);
+            callSum += Reflect.apply(combine, ctx, empty);
+        }
+        print(protoSetterHits, litSum, setSum, strictErrs, callSum);
+        "#,
+    );
+}
+
+#[test]
+fn jit_differential_try_catch_fast_call_and_bound_dispatch() {
+    assert_jit_matches_interp(
+        "try/catch/finally fast_callable direct JIT calls, new.target calls, and chained 0-arg bound dispatch",
+        r#"
+        var finCount = 0;
+        function maybeThrow(x) {
+            try {
+                if (x % 5 === 0) throw x + 100;
+                return x * 2;
+            } finally {
+                finCount++;
+            }
+        }
+        function guarded(x) {
+            try {
+                return maybeThrow(x) + 1;
+            } catch (e) {
+                return e * 3;
+            }
+        }
+        function innerCatch(x) {
+            try {
+                if (x % 7 === 0) return (null).prop;
+                return x + 5;
+            } catch (e) {
+                return e.name === "TypeError" ? 42 : -1;
+            }
+        }
+        function usesNewTarget(x) {
+            return new.target ? x + 1000 : x + 1;
+        }
+        var sum = 0;
+        for (var i = 0; i < 80; i++) {
+            sum += guarded(i) + innerCatch(i) + usesNewTarget(i);
+            if (i === 50) {
+                var inst = new usesNewTarget(i);
+                sum += typeof inst === "object" ? 1 : 0;
+            }
+        }
+
+        // Chained 0-arg .bind(), mixed 0-arg + arg .bind(), and .call() on bound functions.
+        function compute(a, b) { return this.base + a * 3 + b * 5; }
+        var b1 = compute.bind({ base: 10 });
+        var b2 = b1.bind({ base: 999 }); // inner `this` (10) must win!
+        var bArg = compute.bind({ base: 20 }, 4);
+        var bArg2 = bArg.bind({ base: 888 });
+        var boundSum = 0;
+        for (var j = 0; j < 60; j++) {
+            boundSum += b1(j, j + 1) + b2(j, j + 1) + b2.call({ base: 777 }, j, j + 1);
+            boundSum += bArg(j) + bArg2(j) + bArg2.call({ base: 666 }, j);
+        }
+
+        // IC_PROTO_MISSING on deep chain + invalidation when property is later defined on mid-chain prototype.
+        var m4 = {};
+        var m3 = Object.create(m4);
+        var m2 = Object.create(m3);
+        var m1 = Object.create(m2);
+        function readMissing(o) { return o.nonExistent === undefined ? 1 : o.nonExistent; }
+        var missSum = 0;
+        for (var k = 0; k < 50; k++) {
+            var leaf = Object.create(m1);
+            missSum += readMissing(leaf);
+            if (k === 25) m3.nonExistent = 7;
+        }
+
+        // Dynamic string-keyed lookups exercising STRING_KIND cached atom & index keys.
+        var dict = { alpha: 11, beta: 22, 0: 33, 12: 44 };
+        var keys = ["al" + "pha", "be" + "ta", "" + 0, "1" + "2"];
+        var keySum = 0;
+        for (var k = 0; k < 50; k++) {
+            keySum += dict[keys[k & 3]];
+        }
+        print(sum, finCount, boundSum, missSum, keySum);
+        "#,
+    );
+}
+
+#[test]
+fn jit_matches_interpreter_keyed_elem_ic_brand_classes_and_for_in() {
+    assert_jit_matches_interp(
+        "keyed_elem_ic_brand_classes_and_for_in",
+        r#"
+        // 1. Keyed GetElem/SetElem inline + overflow + mixed dense + non-writable + numeric string keys.
+        function readKey(o, k) { return o[k]; }
+        function writeKey(o, k, v) { o[k] = v; }
+        function writeKeyStrict(o, k, v) { "use strict"; o[k] = v; }
+        var inlineObj = { a: 1, b: 2, c: 3, d: 4 };
+        var overflowObj = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 };
+        var roObj = {};
+        Object.defineProperty(roObj, "x", { value: 99, writable: false, configurable: true, enumerable: true });
+        var arr = [10, 20, 30, 40];
+        var ks = ["a", "b", "e", "f"];
+        var total = 0;
+        for (var i = 0; i < 60; i++) {
+            total += readKey(inlineObj, ks[i & 1]);
+            total += readKey(overflowObj, ks[2 + (i & 1)]);
+            total += readKey(arr, i & 3);
+            total += readKey(arr, "" + (i & 3));
+            writeKey(inlineObj, ks[i & 1], (i & 7) + 1);
+            writeKey(overflowObj, ks[2 + (i & 1)], (i & 7) + 2);
+            writeKey(arr, i & 3, (i & 7) + 10);
+            writeKey(roObj, "x", i);
+        }
+        var strictCaught = 0;
+        for (var i = 0; i < 40; i++) {
+            try { writeKeyStrict(roObj, "x", i); } catch (e) { strictCaught++; }
+        }
+
+        // 2. Brand classes (Map, Set, RegExp, Date) hitting property ICs.
+        function useBrands(m, s, r, d) {
+            m.set("k", d.getTime() & 255);
+            s.add(m.get("k"));
+            return (r.test("abc123") ? 1 : 0) + s.size + m.size;
+        }
+        var m = new Map(), s = new Set(), r = /\d+/, d = new Date(1700000000000);
+        var brandSum = 0;
+        for (var i = 0; i < 60; i++) brandSum += useBrands(m, s, r, d);
+
+        // 3. for..in over empty, plain, prototype-shadowed (non-enum shadows enum!), array, and Proxy.
+        var proto = { shared: 1, hidden: 2, extra: 3 };
+        var child = Object.create(proto);
+        child.own = 10;
+        Object.defineProperty(child, "hidden", { value: 20, enumerable: false });
+        var seenChild = [];
+        for (var k in child) seenChild.push(k);
+        var seenEmpty = 0;
+        for (var k in {}) seenEmpty++;
+        var pTarget = { p1: 1, p2: 2 };
+        var proxyLog = 0;
+        var p = new Proxy(pTarget, {
+            get: function(t, prop, recv) { proxyLog++; return t[prop]; },
+            set: function(t, prop, v, recv) { proxyLog++; t[prop] = v; return true; }
+        });
+        for (var i = 0; i < 50; i++) { p.p1 = p.p1 + 1; }
+        var seenProxy = [];
+        for (var k in p) seenProxy.push(k);
+
+        // 4. Nursery closure/env/furnish + string concat fast paths.
+        function makeAdder(base) {
+            return function(x) { return base + x; };
+        }
+        var fnSum = 0;
+        var strAcc = "";
+        for (var i = 0; i < 60; i++) {
+            var fn = makeAdder(i);
+            fnSum += fn(3) + fn.length + (fn.prototype && fn.prototype.constructor === fn ? 1 : 0);
+            if (i < 10) strAcc = strAcc + ("s" + i);
+        }
+
+        print(total, roObj.x, strictCaught, brandSum, seenChild.join(","), seenEmpty, p.p1, proxyLog, seenProxy.join(","), fnSum, strAcc);
+        "#,
+    );
+}
+
+#[test]
+fn jit_matches_interpreter_put_element_loops_furnish_and_define_property() {
+    assert_jit_matches_interp(
+        "put_element_loops_furnish_and_define_property",
+        r#"
+        // 1. Hot fast_callable functions containing for..in and for..of loops (no JIT bailout).
+        function sumForIn(o) {
+            var s = 0;
+            for (var k in o) s += o[k];
+            return s;
+        }
+        function sumForOf(arr) {
+            var s = 0;
+            for (var v of arr) s += v;
+            return s;
+        }
+        var obj = { a: 3, b: 5, c: 7, d: 11 };
+        var nums = [];
+        for (var i = 0; i < 64; i++) {
+            nums.push(i + 1);
+            if (i % 5 === 0) nums[nums.length] = i * 2;
+        }
+        var loopSum = 0;
+        for (var i = 0; i < 50; i++) {
+            loopSum += sumForIn(obj) + sumForOf(nums);
+        }
+
+        // 2. put_element edge cases: non-writable length + prototype index setter.
+        var fixed = [1, 2];
+        Object.defineProperty(fixed, "length", { writable: false });
+        var fixedCaught = 0;
+        try { fixed.push(3); } catch (e) { fixedCaught++; }
+        var protoHits = 0;
+        var arrWithProto = [10];
+        var customProto = Object.create(Array.prototype);
+        Object.defineProperty(customProto, "1", {
+            set: function(v) { protoHits += v; },
+            configurable: true
+        });
+        Object.setPrototypeOf(arrWithProto, customProto);
+        arrWithProto[1] = 42;
+
+        // 3. furnish_function fast path: arrow + regular functions, prototype.constructor, length, name.
+        function makePair(n) {
+            var arrow = (x, y) => x + y + n;
+            function named(a, b, c) { return a + b + c + n; }
+            return arrow.length * 100 + named.length * 10
+                + (named.name === "named" ? 1 : 0)
+                + (named.prototype.constructor === named ? 2 : 0)
+                + arrow(1, 2) + named(1, 2, 3);
+        }
+        var fSum = 0;
+        for (var i = 0; i < 50; i++) fSum += makePair(i);
+
+        // 4. Object.defineProperty fast path (ordinary + inherited descriptor + accessor).
+        var target = {};
+        var descProto = { writable: false };
+        var inhDesc = Object.create(descProto);
+        inhDesc.value = 77;
+        inhDesc.enumerable = true;
+        Object.defineProperty(target, "a", { value: 12, writable: true, configurable: true, enumerable: true });
+        Object.defineProperty(target, "b", inhDesc);
+        Object.defineProperty(target, "c", { get: function() { return this.a + this.b; }, enumerable: true });
+        target.b = 999; // non-writable inherited from descProto!
+
+        print(nums.length, loopSum, fixed.length, fixedCaught, protoHits, fSum, target.a, target.b, target.c);
+        "#,
+    );
+}
+
+#[test]
+fn jit_matches_interpreter_arguments_fast_path_and_apply() {
+    assert_jit_matches_interp(
+        "arguments_fast_path_and_apply",
+        r#"
+        function target(a, b, c) {
+            return (this ? this.base : 0) + (a || 0) + (b || 0) * 10 + (c || 0) * 100;
+        }
+        function forwardStrict() {
+            "use strict";
+            var err = 0;
+            try { void arguments.callee; } catch (e) { err = 1; }
+            var spread = [...arguments];
+            return target.apply(this, arguments) + Reflect.apply(target, this, arguments)
+                + spread.length + err * 1000;
+        }
+        function forwardSloppy(a, b) {
+            a = a + 5;
+            var mappedCheck = (arguments[0] === a && arguments.callee === forwardSloppy) ? 1 : 0;
+            return target.apply(this, arguments) + mappedCheck * 1000;
+        }
+        function forwardAccessor() {
+            "use strict";
+            Object.defineProperty(arguments, 0, { get: function() { return 77; }, configurable: true });
+            return target.apply(this, arguments);
+        }
+        var sum = 0;
+        var ctx = { base: 3 };
+        for (var i = 0; i < 60; i++) {
+            sum += forwardStrict.call(ctx, i, i + 1, i + 2);
+            sum += forwardStrict.call(ctx);
+            sum += forwardSloppy.call(ctx, i, i + 1);
+            sum += forwardAccessor.call(ctx, i, i + 1, i + 2);
+        }
+        print(sum);
+        "#,
+    );
+}
+
+/// Helper status 2 from `for_in_next`, `iterator_step`, and `cmp_slow` used to
+/// leak into a handler-less JIT epilogue as `EXIT_INTERRUPTED`, so a caller's
+/// `catch` never ran. These functions have no handlers of their own.
+#[test]
+fn jit_matches_interpreter_throws_from_for_in_for_of_and_fused_compare() {
+    assert_jit_matches_interp(
+        "for_in_throw_is_caught",
+        r#"
+        function walk(o) {
+            var n = 0;
+            for (var k in o) n++;
+            return n;
+        }
+        for (var i = 0; i < 16; i++) walk({ a: 1 });
+        var caught = "none";
+        try {
+            walk(new Proxy({ a: 1 }, {
+                ownKeys: function() { return ["a"]; },
+                getOwnPropertyDescriptor: function() { throw new Error("desc-trap"); }
+            }));
+        } catch (e) {
+            caught = e.message;
+        }
+        print(caught);
+        "#,
+    );
+    assert_jit_matches_interp(
+        "for_of_throw_is_caught",
+        r#"
+        function sum(it) {
+            var s = 0;
+            for (var v of it) s += v;
+            return s;
+        }
+        for (var i = 0; i < 16; i++) sum([1, 2, 3]);
+        var caught = "none";
+        try {
+            sum({
+                [Symbol.iterator]: function() {
+                    return { next: function() { throw new Error("next-trap"); } };
+                }
+            });
+        } catch (e) {
+            caught = e.message;
+        }
+        print(caught);
+        "#,
+    );
+    assert_jit_matches_interp(
+        "fused_compare_throw_is_caught",
+        r#"
+        function lt(a, b) {
+            if (a < b) return 1;
+            return 0;
+        }
+        for (var i = 0; i < 16; i++) lt(i, 100);
+        var caught = "none";
+        try {
+            lt({ valueOf: function() { throw new Error("vo-trap"); } }, 1);
+        } catch (e) {
+            caught = e.message;
+        }
+        print(caught);
+        "#,
+    );
 }

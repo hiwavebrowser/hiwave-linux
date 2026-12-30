@@ -1,11 +1,11 @@
 //! Safe `sg_jit::JitHost` implementation for [`Vm`] (zero `unsafe` in `sg-vm`).
 
-use super::{as_number, power, seen, truthy, window, Failure, Halt, Loaded, Relation, Seen, Vm};
+use super::{as_number, intrinsic, power, seen, truthy, window, Failure, Halt, Loaded, Relation, Seen, Vm};
 use crate::convert::to_int32;
 use crate::numeric::Operator;
-use crate::store::{Callable, ErrorKind, Kind, Store, Word};
+use crate::store::{Class, ErrorKind, Kind, Store, Word};
 use sg_bytecode::{Op, NEAR};
-use sg_jit::{CallIc, JitHost, EXIT_BAILOUT, EXIT_INTERRUPTED, EXIT_THROW};
+use sg_jit::{CallIc, JitHost, CALL_IC_LEXICAL, CALL_IC_NEEDS_THIS_OBJ, EXIT_BAILOUT, EXIT_INTERRUPTED, EXIT_THROW};
 use std::cell::Cell;
 
 fn halt_to_exit(h: Halt) -> u32 {
@@ -22,35 +22,34 @@ impl<S: Store> Vm<S> {
         S::V::from_value_bits(bits).expect("JIT runs only on sg_value::Value stores")
     }
 
-    /// Populates `at.call_ic[fb]` if `callee` is a fast-callable compiled script function in the active realm.
-    fn try_populate_call_ic(&self, at: &Loaded, fb: u16, callee: S::V) {
-        let Some(slot) = at.ensure_call_ic().get(usize::from(fb)) else {
+    /// Only near ordinary calls emit a direct-call probe. Reuse dispatch's resolution.
+    pub(super) fn try_populate_call_ic(&self, at: &Loaded, fb: u16, code: u32, realm: u16, lexical: bool) {
+        if u32::from(realm) != self.store.active_realm() {
             return;
-        };
-        if let Some(Callable::Script { code, realm, this: None }) = self.store.callable(callee) {
-            if u32::from(realm) != self.store.active_realm() {
-                return;
-            }
-            let target = self.loaded(code);
-            if let Some(compiled) = self.ensure_compiled(target) {
-                if compiled.fast_callable {
-                    let expected_tag = self.store.script_function_tag(u32::from(realm));
-                    if expected_tag != 0 {
-                        slot.set(CallIc {
-                            code_id: code,
-                            params: compiled.params,
-                            frame_size: compiled.frame_size,
-                            expected_tag,
-                            needs_this_obj: u8::from(compiled.needs_this_obj),
-                            _pad: [0; 3],
-                            entry: compiled.entry_ptr(),
-                            ic_ptr: target.ensure_ic().as_ptr().cast(),
-                            call_ic_ptr: target.ensure_call_ic().as_ptr().cast(),
-                        });
-                    }
-                }
-            }
         }
+        let target = self.loaded(code);
+        let Some(compiled) = self.ensure_compiled(target) else { return };
+        if !compiled.fast_callable || lexical != target.f.flags.arrow {
+            return;
+        }
+        let expected_tag = self.store.script_function_tag(u32::from(realm));
+        if expected_tag == 0 {
+            return;
+        }
+        let Some(slot) = at.ensure_call_ic().get(usize::from(fb)) else { return };
+        let flags = (if lexical { CALL_IC_LEXICAL } else { 0 })
+            | (if compiled.needs_this_obj { CALL_IC_NEEDS_THIS_OBJ } else { 0 });
+        let mut bucket = slot.get();
+        bucket.insert(CallIc {
+            code_id: code,
+            frame_size: compiled.frame_size,
+            params: compiled.params as u8,
+            flags,
+            entry: compiled.entry_ptr(),
+            ic_ptr: target.ensure_ic().as_ptr().cast(),
+            call_ic_ptr: target.ensure_call_ic().as_ptr().cast(),
+        });
+        slot.set(bucket);
     }
 
     fn jit_exec_arith_op(&self, op: &Op, r: &[Cell<S::V>; NEAR], feedback: &[Cell<u8>]) -> Option<Result<(), Halt>> {
@@ -272,10 +271,18 @@ impl<S: Store> JitHost for Vm<S> {
         };
         r[usize::from(d)].set(v);
         self.sync_all_ics();
-        if let Some(plan) = self.store.ic_plan_elem(r[usize::from(o)].get()) {
+        let (obj, key) = (r[usize::from(o)].get(), r[usize::from(k)].get());
+        let plan = if key.as_int32().is_some_and(|i| i >= 0) {
+            self.store.ic_plan_elem(obj)
+        } else if key.kind() == Kind::String {
+            self.store.ic_plan_keyed_get(obj, key)
+        } else {
+            None
+        };
+        if let Some(plan) = plan {
             if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
                 let mut bucket = cell.get();
-                bucket.entries[0] = plan;
+                bucket.insert(plan);
                 cell.set(bucket);
                 self.note_ic_populated(at);
             }
@@ -302,10 +309,18 @@ impl<S: Store> JitHost for Vm<S> {
             return halt_to_exit(h);
         }
         self.sync_all_ics();
-        if let Some(plan) = self.store.ic_plan_elem(r[usize::from(o)].get()) {
+        let (obj, key) = (r[usize::from(o)].get(), r[usize::from(k)].get());
+        let plan = if key.as_int32().is_some_and(|i| i >= 0) {
+            self.store.ic_plan_elem(obj)
+        } else if key.kind() == Kind::String {
+            self.store.ic_plan_keyed_set(obj, key)
+        } else {
+            None
+        };
+        if let Some(plan) = plan {
             if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
                 let mut bucket = cell.get();
-                bucket.entries[0] = plan;
+                bucket.insert(plan);
                 cell.set(bucket);
                 self.note_ic_populated(at);
             }
@@ -361,12 +376,9 @@ impl<S: Store> JitHost for Vm<S> {
         if kind == 1 {
             registers[from + 1].set(registers[from].get());
         }
-        let callee_val = registers[from].get();
-        if kind == 0 {
-            self.try_populate_call_ic(at, fb, callee_val);
-        }
         let result = if at.f.far == 0 {
-            self.call_window(from, usize::from(argc), construct)
+            let site = (!construct).then_some((at, fb));
+            self.dispatch_window(from, usize::from(argc), construct, None, site)
         } else {
             let n = 2 + usize::from(argc);
             let dst = top as usize;
@@ -390,6 +402,110 @@ impl<S: Store> JitHost for Vm<S> {
             }
             Err(h) => halt_to_exit(h),
         }
+    }
+
+    fn jit_call_getter(&self, loaded_id: u32, pc: u32, base: u32, top: u32, d: u8, o: u8, getter_bits: u64) -> u32 {
+        self.store.set_top(top as usize);
+        let _origin = self.origin.enter_jit_frame(loaded_id, pc);
+        let registers = self.store.registers();
+        let dst = top as usize;
+        if dst + 2 + super::RESERVE > registers.len() {
+            return halt_to_exit(self.error(ErrorKind::Range, "Maximum call stack size exceeded"));
+        }
+        let getter = Self::from_bits(getter_bits);
+        let receiver = registers[base as usize + usize::from(o)].get();
+        registers[dst].set(getter);
+        registers[dst + 1].set(receiver);
+        self.store.set_top(dst + 2);
+        let result = self.dispatch_window(dst, 0, false, None, None);
+        self.store.set_top(top as usize);
+        match result {
+            Ok(v) => {
+                self.store.registers()[base as usize + usize::from(d)].set(v);
+                0
+            }
+            Err(h) => halt_to_exit(h),
+        }
+    }
+
+    fn jit_call_setter(&self, loaded_id: u32, pc: u32, base: u32, top: u32, o: u8, a: u8, setter_bits: u64) -> u32 {
+        self.store.set_top(top as usize);
+        let _origin = self.origin.enter_jit_frame(loaded_id, pc);
+        let registers = self.store.registers();
+        let dst = top as usize;
+        if dst + 3 + super::RESERVE > registers.len() {
+            return halt_to_exit(self.error(ErrorKind::Range, "Maximum call stack size exceeded"));
+        }
+        let setter = Self::from_bits(setter_bits);
+        let receiver = registers[base as usize + usize::from(o)].get();
+        let val = registers[base as usize + usize::from(a)].get();
+        registers[dst].set(setter);
+        registers[dst + 1].set(receiver);
+        registers[dst + 2].set(val);
+        self.store.set_top(dst + 3);
+        let result = self.dispatch_window(dst, 1, false, None, None);
+        self.store.set_top(top as usize);
+        match result {
+            Ok(_) => 0,
+            Err(h) => halt_to_exit(h),
+        }
+    }
+
+    fn jit_define_prop_slow(&self, loaded_id: u32, pc: u32, base: u32, top: u32, o: u8, name: u16, a: u8, fb: u16) -> u32 {
+        self.store.set_top(top as usize);
+        let at = self.loaded(loaded_id);
+        let _origin = self.origin.enter_jit_frame(loaded_id, pc);
+        let r = window(self.store.registers(), base as usize);
+        match self.define_prop_slow(r, at, o, name, a, fb) {
+            Ok(()) => 0,
+            Err(h) => halt_to_exit(h),
+        }
+    }
+
+    fn jit_new_object(&self, base: u32, top: u32, d: u8) -> u32 {
+        self.store.set_top(top as usize);
+        let registers = self.store.registers();
+        match self.store.new_object(&registers[intrinsic::OBJECT_PROTO], Class::Ordinary, 0) {
+            Ok(obj) => {
+                registers[base as usize + usize::from(d)].set(obj);
+                0
+            }
+            Err(e) => halt_to_exit(Failure::halt(e)),
+        }
+    }
+
+    fn jit_new_array(&self, base: u32, top: u32, d: u8) -> u32 {
+        self.store.set_top(top as usize);
+        let registers = self.store.registers();
+        match self.store.new_object(&registers[intrinsic::ARRAY_PROTO], Class::Array, 0) {
+            Ok(arr) => {
+                registers[base as usize + usize::from(d)].set(arr);
+                0
+            }
+            Err(e) => halt_to_exit(Failure::halt(e)),
+        }
+    }
+
+    fn jit_catch_throw(&self, loaded_id: u32, exit_pc: u32, base: u32, top: u32) -> u64 {
+        let at = self.loaded(loaded_id);
+        let Some(h) = at.f.handler(exit_pc as usize) else {
+            return 0;
+        };
+        let Some(compiled) = at.compiled.get().and_then(|c| c.as_ref()) else {
+            return 0;
+        };
+        let Some(offset) = compiled.pc_offset(h.target as usize) else {
+            return 0;
+        };
+        if self.pending_needs_stack() {
+            self.capture_pending_stack(None);
+        }
+        self.store.set_top(top as usize);
+        let thrown = self.store.take_pending();
+        let r = window(self.store.registers(), base as usize);
+        r[usize::from(h.value)].set(thrown);
+        self.sync_all_ics();
+        u64::from(offset) + 1
     }
 
     fn jit_load_const_atom(&self, loaded_id: u32, k: u16) -> u64 {
@@ -427,6 +543,36 @@ impl<S: Store> JitHost for Vm<S> {
         match res {
             Ok(false) => 0,
             Ok(true) => 1,
+            Err(Halt::Interrupted) => 3,
+            Err(_) => 2,
+        }
+    }
+
+    fn jit_for_in_next(&self, loaded_id: u32, pc: u32, base: u32, top: u32, d: u8, a: u8) -> u32 {
+        self.store.set_top(top as usize);
+        let _origin = self.origin.enter_jit_frame(loaded_id, pc);
+        let r = window(self.store.registers(), base as usize);
+        match self.for_in_next(&r[usize::from(a)]) {
+            Ok(Some(key)) => {
+                r[usize::from(d)].set(key);
+                0
+            }
+            Ok(None) => 1,
+            Err(Halt::Interrupted) => 3,
+            Err(_) => 2,
+        }
+    }
+
+    fn jit_iterator_step(&self, loaded_id: u32, pc: u32, base: u32, top: u32, d: u8, i: u8, n: u8) -> u32 {
+        self.store.set_top(top as usize);
+        let _origin = self.origin.enter_jit_frame(loaded_id, pc);
+        let r = window(self.store.registers(), base as usize);
+        match self.iterator_step(&r[usize::from(i)], &r[usize::from(n)]) {
+            Ok(Some(val)) => {
+                r[usize::from(d)].set(val);
+                0
+            }
+            Ok(None) => 1,
             Err(Halt::Interrupted) => 3,
             Err(_) => 2,
         }

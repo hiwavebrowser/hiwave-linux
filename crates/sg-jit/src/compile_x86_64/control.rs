@@ -20,6 +20,22 @@ pub(super) fn try_emit(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], epil
     try_emit_jump_compare(a, pc, op, pc_labels, epilogue)
 }
 
+/// Branches to `target` if `val` has an identity-compared tag (`undefined`, `null`, `bool`,
+/// `hole`, `symbol`, or `object`). Given `RAX != RCX`, if either operand is identity-tagged then
+/// `RAX === RCX` is guaranteed false. Clobbers `R10`.
+fn emit_branch_if_identity_tagged(a: &mut Asm, val: Reg, target: Label) {
+    // Tags: Undefined=0xFFF2, Null=0xFFF3, Bool=0xFFF4, Hole=0xFFF5, Symbol=0xFFFB, Object=0xFFFD.
+    a.mov64(R10, val);
+    a.shr64_imm(R10, 48);
+    a.sub32_imm(R10, 0xFFF2);
+    a.cmp32_imm(R10, 3);
+    a.jcc(Cond::Be, target);
+    a.cmp32_imm(R10, 9);
+    a.jcc(Cond::E, target);
+    a.cmp32_imm(R10, 11);
+    a.jcc(Cond::E, target);
+}
+
 #[derive(Clone, Copy)]
 enum FpCmp {
     Lt,
@@ -124,6 +140,8 @@ fn try_emit_compare(a: &mut Asm, pc: usize, op: Op, epilogue: Label) -> bool {
     a.bind(try_f64);
     if is_strict {
         let not_same = a.label();
+        let is_distinct = a.label();
+        let try_num = a.label();
         a.cmp64(RAX, RCX);
         a.jcc(Cond::Ne, not_same);
         a.cmp64(RAX, R12);
@@ -132,6 +150,14 @@ fn try_emit_compare(a: &mut Asm, pc: usize, op: Op, epilogue: Label) -> bool {
         a.store64(RBP, i32::from(d) * 8, RDX);
         a.jmp(done);
         a.bind(not_same);
+        emit_branch_if_identity_tagged(a, RAX, is_distinct);
+        emit_branch_if_identity_tagged(a, RCX, is_distinct);
+        a.jmp(try_num);
+        a.bind(is_distinct);
+        a.mov_imm64(RDX, if is_ne { T_BOOL_TRUE } else { T_BOOL_FALSE });
+        a.store64(RBP, i32::from(d) * 8, RDX);
+        a.jmp(done);
+        a.bind(try_num);
     }
     emit_as_f64(a, RAX, XMM0, slow);
     emit_as_f64(a, RCX, XMM1, slow);
@@ -216,6 +242,23 @@ fn try_emit_jump(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], epilogue: 
             a.cmp64(RAX, RCX);
             a.jcc(Cond::Ne, pc_labels[to as usize]);
         }
+        Op::ForInNext { d, a: ra, to } => {
+            a.mov64(RDI, RBX);
+            a.mov_imm32(RSI, pc as u32);
+            a.mov_imm32(RDX, u32::from(d));
+            a.mov_imm32(RCX, u32::from(ra));
+            emit_sync_fuel_and_call(a, offset_of!(JitHelpers, for_in_next), false, epilogue);
+            emit_private_helper_status(a, pc_labels[to as usize], epilogue);
+        }
+        Op::IteratorStep { d, i, n, to } => {
+            a.mov64(RDI, RBX);
+            a.mov_imm32(RSI, pc as u32);
+            a.mov_imm32(RDX, u32::from(d));
+            a.mov_imm32(RCX, u32::from(i));
+            a.mov_imm32(R8, u32::from(n));
+            emit_sync_fuel_and_call(a, offset_of!(JitHelpers, iterator_step), false, epilogue);
+            emit_private_helper_status(a, pc_labels[to as usize], epilogue);
+        }
         _ => return false,
     }
     true
@@ -260,20 +303,8 @@ fn try_emit_jump_compare(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], ep
         a.bind(not_same);
         if matches!(op, Op::JumpStrictEq { .. } | Op::JumpStrictNe { .. }) {
             let distinct_target = if matches!(op, Op::JumpStrictNe { .. }) { target } else { done };
-            let check_second = a.label();
-            a.mov64(R10, RAX);
-            a.xor64(R10, R13);
-            a.shr64_imm(R10, 48);
-            a.jcc(Cond::Ne, check_second);
-            a.jmp(distinct_target);
-            a.bind(check_second);
-            a.mov64(R10, RCX);
-            a.xor64(R10, R13);
-            a.shr64_imm(R10, 48);
-            let not_obj = a.label();
-            a.jcc(Cond::Ne, not_obj);
-            a.jmp(distinct_target);
-            a.bind(not_obj);
+            emit_branch_if_identity_tagged(a, RAX, distinct_target);
+            emit_branch_if_identity_tagged(a, RCX, distinct_target);
         }
     }
     emit_as_f64(a, RAX, XMM0, slow);
@@ -287,8 +318,29 @@ fn try_emit_jump_compare(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], ep
     emit_sync_fuel_and_call(a, offset_of!(JitHelpers, cmp_slow), false, epilogue);
     a.cmp32_imm(RAX, 1);
     a.jcc(Cond::E, target);
-    a.jcc(Cond::A, epilogue);
+    a.jcc(Cond::Be, done);
+    // EAX is 2 (throw) or 3 (interrupt). Reload `ctx.exit_kind` so a handler-less
+    // epilogue returns `EXIT_THROW` rather than treating helper status 2 as `EXIT_INTERRUPTED`.
+    emit_exit_kind(a, epilogue);
 
     a.bind(done);
     true
+}
+
+/// `for_in_next` / `iterator_step` return 0 (continue), 1 (loop done), 2 (throw),
+/// or 3 (interrupt). Reload `exit_kind` on the error path so the epilogue reports
+/// `EXIT_THROW` rather than treating helper status 2 as an interrupt.
+fn emit_private_helper_status(a: &mut Asm, done: Label, epilogue: Label) {
+    let ok = a.label();
+    a.cmp32_imm(RAX, 2);
+    a.jcc(Cond::B, ok);
+    emit_exit_kind(a, epilogue);
+    a.bind(ok);
+    a.test32(RAX, RAX);
+    a.jcc(Cond::Ne, done);
+}
+
+fn emit_exit_kind(a: &mut Asm, epilogue: Label) {
+    a.load32(RAX, RBX, OFF_EXIT_KIND);
+    a.jmp(epilogue);
 }

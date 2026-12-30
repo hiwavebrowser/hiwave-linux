@@ -18,7 +18,7 @@ mod control;
 mod prop;
 
 use crate::arm64::*;
-use crate::{CompiledFn, JitArena, JitCtx, JitHelpers, EXIT_BAILOUT};
+use crate::{CompiledFn, JitArena, JitCtx, JitHelpers, EXIT_BAILOUT, EXIT_THROW};
 use sg_bytecode::{Function, Op};
 use std::mem::offset_of;
 
@@ -28,8 +28,16 @@ pub(crate) const T_NULL: u64 = 0xFFF3_0000_0000_0000;
 pub(crate) const T_BOOL_FALSE: u64 = 0xFFF4_0000_0000_0000;
 pub(crate) const T_BOOL_TRUE: u64 = 0xFFF4_0000_0000_0001;
 pub(crate) const T_HOLE: u64 = 0xFFF5_0000_0000_0000;
+pub(crate) const T_STRING_HI16: u16 = 0xFFFA;
+pub(crate) const T_SYMBOL_HI16: u16 = 0xFFFB;
 pub(crate) const T_OBJECT_TAG: u64 = 0xFFFD_0000_0000_0000;
 pub(crate) const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
+/// `Class::HtmlDda as u8`, pinned by `const assert!` in `sg-store`.
+pub(crate) const CLASS_HTML_DDA: u16 = 47;
+/// Byte 4 of the 64-bit shape word at `OFF_SHAPE_ID` holds `HOLEY` (bit 0) and 7-bit class (bits 1..7).
+pub(crate) const OFF_CLASS_BYTE: u32 = OFF_SHAPE_ID + 4;
+/// Low 32 bits of word 0 of a string data object (`HEADER_WORDS * 8 = 16`) store UTF-16 unit length.
+pub(crate) const OFF_STRING_LEN: u32 = 2 * 8;
 
 /// Maximum bytecode instructions in a single function eligible for JIT compilation.
 const MAX_CODE_LEN: usize = 16_384;
@@ -50,6 +58,8 @@ pub(crate) const OFF_FN_ENV: u32 = (2 + 9) * 8; // 0x58
 pub(crate) const OFF_ARRAY_LEN: u32 = (2 + 8) * 8; // 0x50
 pub(crate) const OFF_ELEMS_LEN: u32 = 2 * 8; // 0x10 (slot 0 of elements array)
 pub(crate) const OFF_ENV_OUTER: u32 = 2 * 8; // 0x10 (slot 0 of Env)
+pub(crate) const OFF_PAIR_GETTER: u32 = 2 * 8; // 0x10 (slot 0 of PAIR_KIND accessor pair)
+pub(crate) const OFF_PAIR_SETTER: u32 = 3 * 8; // 0x18 (slot 1 of PAIR_KIND accessor pair)
 pub(crate) const OBJECT_KIND: u16 = 1;
 pub(crate) const ENV_KIND: u16 = 9;
 
@@ -75,22 +85,17 @@ pub fn is_fast_callable(func: &Function) -> bool {
     let f = func.flags;
     !f.class
         && !f.derived
-        && !f.arrow
         && !f.arguments
         && !f.rest
-        && !f.new_target
         && !f.generator
         && !f.async_fn
         && func.far == 0
         && func.frame_size() <= 256
-        && func.handlers.is_empty()
         && func.eval_sites.is_empty()
         && !func.code.iter().any(|op| {
             matches!(
                 op,
                 Op::ReturnDerived { .. }
-                    | Op::ForInNext { .. }
-                    | Op::IteratorStep { .. }
                     | Op::DirectEval { .. }
                     | Op::DirectEvalList { .. }
                     | Op::Generator { .. }
@@ -135,6 +140,8 @@ pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<Compile
     a.ldr_x(X28, X20, offset_of!(JitCtx, remaining) as u32);
 
     // OSR dispatch: X1 is byte offset relative to `pc_labels[0]`.
+    let osr_dispatch = a.label();
+    a.bind(osr_dispatch);
     a.cbz_x(X1, pc_labels[0]);
     a.emit(0x1000_0069); // ADR X9, .+12 (points right at pc_labels[0])
     a.add_x(X9, X9, X1);
@@ -151,6 +158,26 @@ pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<Compile
 
     // ---- Shared Epilogue (W0 = exit_kind) ----
     a.bind(epilogue);
+    if !func.handlers.is_empty() {
+        let real_epilogue = a.label();
+        let uncaught = a.label();
+        a.ldr_w(W0, X20, offset_of!(JitCtx, exit_kind) as u32);
+        a.cmp_w_imm(W0, EXIT_THROW as u16);
+        a.b_cond(Cond::Ne, real_epilogue);
+        a.str_w(X21.w(), X20, offset_of!(JitCtx, fuel) as u32);
+        a.str_x(X28, X20, offset_of!(JitCtx, remaining) as u32);
+        a.mov_x(X0, X20);
+        a.ldr_x(X16, X26, offset_of!(JitHelpers, catch_throw) as u32);
+        a.blr(X16);
+        a.ldr_w(X21.w(), X20, offset_of!(JitCtx, fuel) as u32);
+        a.ldr_x(X28, X20, offset_of!(JitCtx, remaining) as u32);
+        a.cbz_x(X0, uncaught);
+        a.sub_x_imm(X1, X0, 1);
+        a.b(osr_dispatch);
+        a.bind(uncaught);
+        a.mov_imm32(W0, EXIT_THROW);
+        a.bind(real_epilogue);
+    }
     a.str_w(X21.w(), X20, offset_of!(JitCtx, fuel) as u32);
     a.str_x(X28, X20, offset_of!(JitCtx, remaining) as u32);
     a.ldp_off(X27, X28, 80);
@@ -167,7 +194,7 @@ pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<Compile
         entry,
         pc_offsets: pc_offsets.into_boxed_slice(),
         fast_callable: is_fast_callable(func),
-        needs_this_obj: func.flags.this && !func.flags.strict,
+        needs_this_obj: func.flags.this && !func.flags.strict && !func.flags.arrow,
         params: u16::from(func.params),
         frame_size: func.frame_size() as u16,
     })
@@ -200,8 +227,6 @@ fn emit_op(a: &mut Asm, func: &Function, pc: usize, op: Op, pc_labels: &[Label],
             a.bind(ok);
         }
         Op::ReturnDerived { .. }
-        | Op::ForInNext { .. }
-        | Op::IteratorStep { .. }
         | Op::DirectEval { .. }
         | Op::DirectEvalList { .. }
         | Op::Generator { .. }
@@ -326,6 +351,8 @@ pub(super) fn emit_branch_truthy(a: &mut Asm, val: XReg, on_true: Label, on_fals
     let check_int = a.label();
     let check_bool = a.label();
     let check_nullish = a.label();
+    let check_object = a.label();
+    let check_string = a.label();
     let slow_truthy = a.label();
 
     a.cmp_x(val, X23);
@@ -356,7 +383,32 @@ pub(super) fn emit_branch_truthy(a: &mut Asm, val: XReg, on_true: Label, on_fals
     a.cmp_x(X9, X10);
     a.b_cond(Cond::Ls, on_false);
 
+    // Inline Object truthiness: all objects are truthy except Class::HtmlDda (`document.all`).
+    a.bind(check_object);
+    a.eor_x(X9, val, X24);
+    a.tst_x_hi16(X9);
+    a.b_cond(Cond::Ne, check_string);
+    a.ldrb(W10, X9, OFF_CLASS_BYTE);
+    a.lsr_x_imm(X10, X10, 1);
+    a.cmp_w_imm(W10, CLASS_HTML_DDA);
+    a.b_cond(Cond::Eq, on_false);
+    a.b(on_true);
+
+    // Inline String & Symbol truthiness: non-empty string is truthy, every symbol is truthy.
+    a.bind(check_string);
+    a.movz_x(X10, T_STRING_HI16, 48);
+    a.eor_x(X9, val, X10);
+    a.tst_x_hi16(X9);
+    a.b_cond(Cond::Ne, slow_truthy);
+    a.ldr_w(W10, X9, OFF_STRING_LEN);
+    a.cbz_w(W10, on_false);
+    a.b(on_true);
+
     a.bind(slow_truthy);
+    a.lsr_x_imm(X9, val, 48);
+    a.movz_w(W10, T_SYMBOL_HI16, 0);
+    a.cmp_x(X9, X10);
+    a.b_cond(Cond::Eq, on_true);
     a.mov_x(X1, val);
     a.mov_x(X0, X20);
     a.ldr_x(X16, X26, offset_of!(JitHelpers, truthy) as u32);

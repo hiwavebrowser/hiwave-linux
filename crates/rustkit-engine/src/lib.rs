@@ -118,6 +118,7 @@ pub mod console_file;
 mod relayout_cause;
 mod selection;
 mod focus_pseudo;
+mod type_counts;
 mod text_input;
 pub use text_input::{TextInputCaret, TextInputState};
 #[cfg(test)]
@@ -1374,6 +1375,7 @@ mod computed_snapshot;
 use computed_snapshot::*;
 mod export_json;
 use export_json::*;
+mod query_match;
 mod selector_match;
 pub(crate) use selector_match::SelectorMatcher;
 mod selector_index;

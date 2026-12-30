@@ -14,7 +14,7 @@ use crate::jobs::{Promises, Resume};
 use crate::numeric::Operator;
 pub(crate) use crate::registers::intrinsic;
 use crate::scope::{Args, Local, Scope};
-use crate::store::{names, Attrs, CallIc, Callable, Class, ErrorKind, Key, Kind, OutOfMemory, PropIcSlot, Store, Word};
+use crate::store::{names, Attrs, CallIcSlot, Callable, Class, ErrorKind, Key, Kind, OutOfMemory, PropIcSlot, Store, Word};
 use sg_bytecode::{verify, Const, Function, Imm, Op, VerifyError, NEAR};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
@@ -84,9 +84,9 @@ pub(crate) struct Loaded {
     /// 4-way polymorphic inline-cache buckets indexed by feedback slot (`0..f.feedback`),
     /// allocated lazily on first property/element IC write or JIT compilation.
     pub(crate) ic: OnceCell<Box<[Cell<PropIcSlot>]>>,
-    /// Monomorphic direct-call inline-cache entries indexed by feedback slot (`0..f.feedback`),
+    /// 4-way polymorphic direct-call inline-cache buckets indexed by feedback slot (`0..f.feedback`),
     /// allocated lazily on first direct-call IC write or JIT compilation.
-    pub(crate) call_ic: OnceCell<Box<[Cell<CallIc>]>>,
+    pub(crate) call_ic: OnceCell<Box<[Cell<CallIcSlot>]>>,
     /// Compiled ARM64 machine code (lazily populated once `hotness >= JIT_TIER_THRESHOLD`).
     pub(crate) compiled: OnceCell<Option<sg_jit::CompiledFn>>,
     /// Whether this function is currently tracked in `Vm::populated_ics`.
@@ -268,6 +268,11 @@ pub struct Vm<S: Store> {
     pub(crate) native_stack: usize,
     /// The native number of `Function.prototype[@@hasInstance]`, which `instanceof` need not call to know its answer.
     pub(crate) has_instance: Cell<u32>,
+    /// The native number of `Function.prototype.call`, dispatched in-place from `dispatch_window` without native frame overhead.
+    pub(crate) fn_call: Cell<u32>,
+    /// Native numbers of `Function.prototype.bind` bound functions (constructor and non-constructor) for zero-copy dispatch.
+    pub(crate) fn_bound_ctor: Cell<u32>,
+    pub(crate) fn_bound_plain: Cell<u32>,
     pub(crate) proxy_apply: OnceCell<u32>,
     pub(crate) proxy_construct: OnceCell<u32>,
     pub(crate) around: Around,
@@ -321,6 +326,9 @@ impl<S: Store> Vm<S> {
             stack: Cell::new(0),
             native_stack: NATIVE_STACK,
             has_instance: Cell::new(u32::MAX),
+            fn_call: Cell::new(u32::MAX),
+            fn_bound_ctor: Cell::new(u32::MAX),
+            fn_bound_plain: Cell::new(u32::MAX),
             proxy_apply: OnceCell::new(),
             proxy_construct: OnceCell::new(),
             around: Around::default(),
@@ -523,20 +531,53 @@ impl<S: Store> Vm<S> {
     }
 
     pub(crate) fn call_window_from(&self, base: usize, argc: usize, construct: bool, bridge: Bridge<'_>) -> Result<S::V, Halt> {
-        if self.too_deep() {
-            return Err(self.error(ErrorKind::Range, "Maximum call stack size exceeded"));
-        }
-        // A call no instruction made: by native code, a conversion or an accessor. The loop it starts has a budget
-        // of its own, so work made only of such calls would never come to the interrupt word.
-        self.charge(1)?;
-        let callee = self.store.registers()[base].get();
-        match self.store.callable(callee) {
-            Some(Callable::Script { code, this, realm }) => {
-                let _guard = RealmGuard::enter(&self.store, u32::from(realm));
-                self.execute_from(self.loaded(code), this, base, argc, construct, bridge)
+        self.dispatch_window(base, argc, construct, bridge, None)
+    }
+
+    fn dispatch_window(&self, mut base: usize, mut argc: usize, construct: bool, bridge: Bridge<'_>, mut site: Option<(&Loaded, u16)>) -> Result<S::V, Halt> {
+        loop {
+            if self.too_deep() {
+                return Err(self.error(ErrorKind::Range, "Maximum call stack size exceeded"));
             }
-            Some(Callable::Native(n)) => self.call_native(n, base, argc, construct),
-            None => Err(self.unworded(ErrorKind::Type, "not a function")),
+            // A call no instruction made: by native code, a conversion or an accessor. The loop it starts has a budget
+            // of its own, so work made only of such calls would never come to the interrupt word.
+            self.charge(1)?;
+            let callee = self.store.registers()[base].get();
+            match self.store.callable(callee) {
+                Some(Callable::Script { code, this, realm }) => {
+                    if let Some((at, fb)) = site {
+                        self.try_populate_call_ic(at, fb, code, realm, this.is_some());
+                    }
+                    let _guard = RealmGuard::enter(&self.store, u32::from(realm));
+                    return self.call_script_window(self.loaded(code), this, base, argc, construct, bridge);
+                }
+                Some(Callable::Native(n)) => {
+                    if !construct {
+                        if n == self.fn_call.get() && argc >= 1 {
+                            let target = self.store.registers()[base + 1].get();
+                            if self.store.callable(target).is_some() {
+                                base += 1;
+                                argc -= 1;
+                                site = None;
+                                continue;
+                            }
+                        } else if n == self.fn_bound_ctor.get() || n == self.fn_bound_plain.get() {
+                            let first_args = self.store.slot(callee, 2);
+                            if first_args.is_undefined() {
+                                let target = self.store.slot(callee, 0);
+                                let bound_this = self.store.slot(callee, 1);
+                                let registers = self.store.registers();
+                                registers[base].set(target);
+                                registers[base + 1].set(bound_this);
+                                site = None;
+                                continue;
+                            }
+                        }
+                    }
+                    return self.call_native(n, base, argc, construct);
+                }
+                None => return Err(self.unworded(ErrorKind::Type, "not a function")),
+            }
         }
     }
 
@@ -610,6 +651,13 @@ impl<S: Store> Vm<S> {
             natives.push(Native { function, name: name.into(), constructor, stands_for });
             natives.len() - 1
         });
+        if stands_for {
+            if constructor {
+                self.fn_bound_ctor.set(at as u32);
+            } else {
+                self.fn_bound_plain.set(at as u32);
+            }
+        }
         at as u32
     }
 
@@ -772,6 +820,20 @@ impl<S: Store> Vm<S> {
     #[inline(never)]
     fn arguments(&self, f: &Function, from: usize, argc: usize) -> Result<S::V, Halt> {
         let registers = self.store.registers();
+        let callee_or_thrower = if f.flags.mapped { &registers[from] } else { &registers[intrinsic::THROW_TYPE_ERROR] };
+        if let Some(obj) = self
+            .store
+            .new_arguments(
+                &registers[intrinsic::OBJECT_PROTO],
+                callee_or_thrower,
+                &registers[intrinsic::ARRAY_VALUES],
+                f.flags.mapped,
+                &registers[from + 2..from + 2 + argc],
+            )
+            .map_err(OutOfMemory::halt)?
+        {
+            return Ok(obj);
+        }
         let cx = Scope::open(self);
         let object = cx.object_with(cx.at(intrinsic::OBJECT_PROTO), Class::Arguments, 2)?;
         let cell = cx.cell(object)?;
@@ -1435,12 +1497,12 @@ impl<S: Store> Vm<S> {
                     }
 
                     Op::LoadGlobal { .. } | Op::LoadGlobalOrUndefined { .. } | Op::StoreGlobal { .. } | Op::StoreGlobalStrict { .. }
-                    | Op::GetProp { .. } | Op::SetProp { .. } | Op::SetPropStrict { .. } | Op::GetElem { .. } | Op::SetElem { .. } | Op::SetElemStrict { .. } => ok!(self.ic_op(op, r, at)),
+                    | Op::GetProp { .. } | Op::SetProp { .. } | Op::SetPropStrict { .. } | Op::DefineProp { .. } | Op::GetElem { .. } | Op::SetElem { .. } | Op::SetElemStrict { .. } => ok!(self.ic_op(op, r, at)),
                     // Everything about objects is out of the loop: see `object_op`.
                     Op::TypeOf { .. } | Op::Closure { .. } | Op::DeclareVar { .. } | Op::StoreGlobalVar { .. } | Op::DeclareFunction { .. }
                     | Op::CheckGlobalLex { .. } | Op::CheckGlobalVar { .. } | Op::DeclareGlobalLex { .. } | Op::InitGlobalLex { .. } | Op::DeleteGlobal { .. }
                     | Op::NewObject { .. }
-                    | Op::NewArray { .. } | Op::RegExp { .. } | Op::LoadTemplate { .. } | Op::DefineProp { .. }
+                    | Op::NewArray { .. } | Op::RegExp { .. } | Op::LoadTemplate { .. }
                     | Op::DefineElem { .. } | Op::DefineGetter { .. } | Op::DefineSetter { .. } | Op::NameFunction { .. } | Op::Class { .. } | Op::DefineMember { .. } | Op::Inherit { .. } | Op::ProtoOf { .. } | Op::GetWith { .. }
                     | Op::SetWith { .. } | Op::SetWithStrict { .. } | Op::ConstructList { .. } | Op::CheckUnbound { .. } | Op::NewPrivate { .. } | Op::GetPrivate { .. } | Op::SetPrivate { .. }
                     | Op::DefinePrivate { .. } | Op::DefinePrivateAccessor { .. } | Op::HasPrivate { .. } | Op::SetProto { .. } | Op::Push { .. }
@@ -1612,24 +1674,24 @@ impl<S: Store> Vm<S> {
     /// A new function's own properties: `length`, `name` and, if it can construct, `prototype`.
     #[inline(never)]
     fn furnish(&self, function: &Cell<S::V>, loaded: &Loaded) -> Result<(), Halt> {
+        let f = &loaded.f.flags;
+        let has_proto = !f.arrow && !f.method && !f.class;
+        if !f.generator && !f.async_fn && self.store.furnish_function(function, loaded.f.length, loaded.name, has_proto.then(|| &self.store.registers()[intrinsic::OBJECT_PROTO])).map_err(OutOfMemory::halt)? {
+            return Ok(());
+        }
         let cx = Scope::open(self);
-        let f = cx.root(function.get())?;
-        cx.define(f, names::LENGTH, cx.int(loaded.f.length.into()), Attrs::CONFIGURABLE)?;
-        cx.define(f, names::NAME, cx.key_value(Key::Name(loaded.name))?, Attrs::CONFIGURABLE)?;
-        if loaded.f.flags.generator {
-            if loaded.f.flags.async_fn {
-                return self.furnish_async_generator(&cx, f);
-            }
-            return self.furnish_generator(&cx, f);
+        let val = cx.cell(cx.int(loaded.f.length.into()))?;
+        self.store.define_data(function, names::LENGTH, Attrs::CONFIGURABLE, val).map_err(OutOfMemory::halt)?;
+        val.set(self.store.atom(loaded.name));
+        self.store.define_data(function, names::NAME, Attrs::CONFIGURABLE, val).map_err(OutOfMemory::halt)?;
+        if f.generator || f.async_fn {
+            let f_loc = cx.root(function.get())?;
+            return if f.generator && f.async_fn { self.furnish_async_generator(&cx, f_loc) } else if f.generator { self.furnish_generator(&cx, f_loc) } else { self.furnish_async(&cx, f_loc) };
         }
-        if loaded.f.flags.async_fn {
-            return self.furnish_async(&cx, f);
-        }
-        // A class's constructor gets the class's prototype object ([`Op::Class`]).
-        if !loaded.f.flags.arrow && !loaded.f.flags.method && !loaded.f.flags.class {
-            let proto = cx.object()?;
-            cx.define(proto, names::CONSTRUCTOR, f, Attrs::HIDDEN)?;
-            cx.define(f, names::PROTOTYPE, proto, Attrs::WRITABLE)?;
+        if has_proto {
+            let proto = cx.cell(cx.object()?)?;
+            self.store.define_data(proto, names::CONSTRUCTOR, Attrs::HIDDEN, function).map_err(OutOfMemory::halt)?;
+            self.store.define_data(function, names::PROTOTYPE, Attrs::WRITABLE, proto).map_err(OutOfMemory::halt)?;
         }
         Ok(())
     }

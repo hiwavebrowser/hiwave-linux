@@ -448,6 +448,17 @@ names! {
     FLAGS = "flags",
     GROUPS = "groups",
     INDICES = "indices",
+    HAS = "has",
+    OWN_KEYS = "ownKeys",
+    APPLY = "apply",
+    CONSTRUCT = "construct",
+    GET_PROTOTYPE_OF = "getPrototypeOf",
+    SET_PROTOTYPE_OF = "setPrototypeOf",
+    IS_EXTENSIBLE = "isExtensible",
+    PREVENT_EXTENSIONS = "preventExtensions",
+    GET_OWN_PROPERTY_DESCRIPTOR = "getOwnPropertyDescriptor",
+    DEFINE_PROPERTY = "defineProperty",
+    DELETE_PROPERTY = "deleteProperty",
 }
 
 /// Where a walk through a table goes on: at the first entry whose number is not below `number`. An entry's number says
@@ -522,8 +533,10 @@ impl Room {
 }
 
 pub use sg_jit::{
-    CallIc, PropIc, PropIcSlot, IC_ARRAY_LENGTH, IC_ELEM_DENSE, IC_EMPTY, IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE,
-    IC_OWN_INLINE, IC_OWN_OVERFLOW, IC_PROTO_DATA, IC_TRANSITION_INLINE,
+    CallIc, CallIcSlot, PropIc, PropIcSlot, CALL_IC_LEXICAL, CALL_IC_NEEDS_THIS_OBJ, IC_ARRAY_LENGTH, IC_ELEM_DENSE,
+    IC_EMPTY, IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW, IC_OWN_INLINE,
+    IC_OWN_OVERFLOW, IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER, IC_TRANSITION_INLINE,
+    IC_TRANSITION_OVERFLOW,
 };
 
 /// The most bytes a store lets one buffer have. A program can see where that ends, so it is the same in every store.
@@ -870,14 +883,24 @@ pub trait Store {
         false
     }
 
+    /// Fast inline-cached `DefineProp` (`Attrs::DATA`) using `ic`. Returns `false` on IC miss.
+    fn ic_define(&self, _object: Self::V, _ic: PropIc, _value: Self::V) -> bool {
+        false
+    }
+
     /// Computes a cacheable [`PropIc`] for reading `key` from `object`, if eligible.
     fn ic_plan_get(&self, _object: Self::V, _key: Key) -> Option<PropIc> {
         None
     }
 
-    /// Computes a cacheable [`PropIc`] for writing `key` to `object` (either existing writable own property
-    /// or inline shape transition from `from_shape`), if eligible.
+    /// Computes a cacheable [`PropIc`] for writing `key` to `object` (either existing writable own property,
+    /// inline/overflow shape transition from `from_shape`, or own/prototype setter), if eligible.
     fn ic_plan_set(&self, _object: Self::V, _from_shape: u32, _key: Key) -> Option<PropIc> {
+        None
+    }
+
+    /// Computes a cacheable [`PropIc`] for `Op::DefineProp` (`Attrs::DATA`) on `object` from `from_shape`.
+    fn ic_plan_define(&self, _object: Self::V, _from_shape: u32, _key: Key) -> Option<PropIc> {
         None
     }
 
@@ -894,6 +917,73 @@ pub trait Store {
     /// Computes a dense-element [`PropIc`] for `object` (`Class::Array` or `Class::Ordinary`) for JIT fast paths.
     fn ic_plan_elem(&self, _object: Self::V) -> Option<PropIc> {
         None
+    }
+
+    /// Fast string-keyed own property read using `ic` (`IC_KEYED_OWN_INLINE` / `IC_KEYED_OWN_OVERFLOW`).
+    fn ic_get_keyed(&self, _object: Self::V, _key: Self::V, _ic: PropIc) -> Option<Self::V> {
+        None
+    }
+
+    /// Fast string-keyed own property write using `ic` (`IC_KEYED_OWN_INLINE` / `IC_KEYED_OWN_OVERFLOW`).
+    fn ic_set_keyed(&self, _object: Self::V, _key: Self::V, _ic: PropIc, _value: Self::V) -> bool {
+        false
+    }
+
+    /// Computes a string-keyed [`PropIc`] for reading `object[key]` when `key` is a cached string atom.
+    fn ic_plan_keyed_get(&self, _object: Self::V, _key: Self::V) -> Option<PropIc> {
+        None
+    }
+
+    /// Computes a string-keyed [`PropIc`] for overwriting `object[key]` when `key` is a cached string atom.
+    fn ic_plan_keyed_set(&self, _object: Self::V, _key: Self::V) -> Option<PropIc> {
+        None
+    }
+
+    /// Appends non-symbol, non-private `(key, enumerable)` pairs of an ordinary-key object in `for-in` order.
+    /// Returns `true` if handled directly, or `false` to fall back to `own_keys` + `own_property`.
+    fn own_for_in_keys(&self, _object: Self::V, _out: &mut Vec<(Key, bool)>) -> bool {
+        false
+    }
+
+    /// Fast-path furnishing of a newly allocated `Class::Function` (`length`, `name`, and optional `prototype`
+    /// with `constructor`) using pre-cached shapes. Returns `Ok(false)` to fall back to `define_data`.
+    fn furnish_function(
+        &self,
+        _function: &Cell<Self::V>,
+        _length: u16,
+        _name: u32,
+        _obj_proto: Option<&Cell<Self::V>>,
+    ) -> Result<bool, OutOfMemory> {
+        Ok(false)
+    }
+
+    /// Fast-path allocation of a `Class::Arguments` object with pre-cached shape (`length`, `callee`,
+    /// `[Symbol.iterator]`) and dense elements copied from `args`. Returns `Ok(None)` to fall back.
+    fn new_arguments(
+        &self,
+        _proto: &Cell<Self::V>,
+        _callee_or_thrower: &Cell<Self::V>,
+        _array_values: &Cell<Self::V>,
+        _mapped: bool,
+        _args: &[Cell<Self::V>],
+    ) -> Result<Option<Self::V>, OutOfMemory> {
+        Ok(None)
+    }
+
+    /// Borrows the dense elements slice of an unmapped `Class::Arguments` object (`slot(1)` undefined),
+    /// returning `None` if it is mapped, sparse/dictionary, or not `Class::Arguments`.
+    fn with_dense_arguments<R>(&self, _object: Self::V, _f: impl FnOnce(&[Self::V]) -> R) -> Option<R> {
+        None
+    }
+
+    /// Converts a string value to a property [`Key`] (`Key::Index` or interned `Key::Name`), allowing
+    /// stores to cache the resolved key directly on the string object without copying or hashing.
+    fn string_key(&self, string: &Cell<Self::V>) -> Result<Key, OutOfMemory> {
+        let units = self.with_string(string.get(), <[u16]>::to_vec);
+        match index_of(&units) {
+            Some(i) => Ok(Key::Index(i)),
+            None => self.intern(&units).map(Key::Name),
+        }
     }
 
     /// Packed `TAG` int32 for a non-arrow script function belonging to `realm`, used by JIT direct call ICs.

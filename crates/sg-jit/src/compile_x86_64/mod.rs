@@ -18,9 +18,12 @@ mod call;
 mod control;
 mod prop;
 
-use crate::compile::{is_fast_callable, T_BOOL_FALSE, T_BOOL_TRUE, T_HOLE, T_INT32_TAG, T_OBJECT_TAG};
+use crate::compile::{
+    is_fast_callable, CLASS_HTML_DDA, OFF_CLASS_BYTE, OFF_STRING_LEN, T_BOOL_FALSE, T_BOOL_TRUE,
+    T_HOLE, T_INT32_TAG, T_OBJECT_TAG, T_STRING_HI16, T_SYMBOL_HI16,
+};
 use crate::x86_64::*;
-use crate::{CompiledFn, JitArena, JitCtx, JitHelpers, EXIT_BAILOUT};
+use crate::{CompiledFn, JitArena, JitCtx, JitHelpers, EXIT_BAILOUT, EXIT_THROW};
 use sg_bytecode::{Function, Op};
 use std::mem::offset_of;
 
@@ -90,6 +93,8 @@ pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<Compile
     a.load32(R15, RBX, OFF_FUEL);
 
     // OSR dispatch: RSI is byte offset relative to `pc_labels[0]`.
+    let osr_dispatch = a.label();
+    a.bind(osr_dispatch);
     a.test64(RSI, RSI);
     a.jcc(Cond::E, pc_labels[0]);
     a.lea_label(RAX, pc_labels[0]);
@@ -107,6 +112,25 @@ pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<Compile
 
     // ---- Shared Epilogue (EAX = exit_kind) ----
     a.bind(epilogue);
+    if !func.handlers.is_empty() {
+        let real_epilogue = a.label();
+        let uncaught = a.label();
+        a.load32(RAX, RBX, OFF_EXIT_KIND);
+        a.cmp32_imm(RAX, EXIT_THROW as i32);
+        a.jcc(Cond::Ne, real_epilogue);
+        a.store32(RBX, OFF_FUEL, R15);
+        a.mov64(RDI, RBX);
+        a.load64(RAX, RBX, OFF_HELPERS);
+        a.call_mem(RAX, offset_of!(JitHelpers, catch_throw) as i32);
+        a.load32(R15, RBX, OFF_FUEL);
+        a.test64(RAX, RAX);
+        a.jcc(Cond::E, uncaught);
+        a.lea_mem(RSI, RAX, -1);
+        a.jmp(osr_dispatch);
+        a.bind(uncaught);
+        a.mov_imm32(RAX, EXIT_THROW);
+        a.bind(real_epilogue);
+    }
     a.store32(RBX, OFF_FUEL, R15);
     a.add64_imm(RSP, 24);
     a.pop(R15);
@@ -123,7 +147,7 @@ pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<Compile
         entry,
         pc_offsets: pc_offsets.into_boxed_slice(),
         fast_callable: is_fast_callable(func),
-        needs_this_obj: func.flags.this && !func.flags.strict,
+        needs_this_obj: func.flags.this && !func.flags.strict && !func.flags.arrow,
         params: u16::from(func.params),
         frame_size: func.frame_size() as u16,
     })
@@ -156,8 +180,6 @@ fn emit_op(a: &mut Asm, func: &Function, pc: usize, op: Op, pc_labels: &[Label],
             a.bind(ok);
         }
         Op::ReturnDerived { .. }
-        | Op::ForInNext { .. }
-        | Op::IteratorStep { .. }
         | Op::DirectEval { .. }
         | Op::DirectEvalList { .. }
         | Op::Generator { .. }
@@ -224,6 +246,18 @@ pub(super) fn emit_unbox_object(a: &mut Asm, src: Reg, ptr_dst: Reg, not_obj: La
     a.mov64(R10, ptr_dst);
     a.shr64_imm(R10, 48);
     a.jcc(Cond::Ne, not_obj);
+}
+
+/// Checks that `src` is a NaN-boxed String (`T_STRING_HI16 << 48`), writing its 48-bit pointer into `ptr_dst`.
+/// Clobbers `R10` (must not alias `ptr_dst`).
+pub(super) fn emit_unbox_string(a: &mut Asm, src: Reg, ptr_dst: Reg, not_str: Label) {
+    debug_assert!(ptr_dst != R10);
+    a.mov_imm64(R10, u64::from(T_STRING_HI16) << 48);
+    a.mov64(ptr_dst, src);
+    a.xor64(ptr_dst, R10);
+    a.mov64(R10, ptr_dst);
+    a.shr64_imm(R10, 48);
+    a.jcc(Cond::Ne, not_str);
 }
 
 /// Converts NaN-boxed number `src` (double or int32) into `f64` in `dst`, or jumps to `not_num`.
@@ -334,7 +368,34 @@ pub(super) fn emit_branch_truthy(a: &mut Asm, on_true: Label, on_false: Label) {
     a.cmp32_imm(RCX, 0xFFF5);
     a.jcc(Cond::Be, on_false);
 
+    // Inline Object truthiness: all objects are truthy except Class::HtmlDda (`document.all`).
+    let check_string = a.label();
+    a.mov64(RDX, RAX);
+    a.xor64(RDX, R13);
+    a.mov64(R10, RDX);
+    a.shr64_imm(R10, 48);
+    a.jcc(Cond::Ne, check_string);
+    a.load8(R10, RDX, OFF_CLASS_BYTE as i32);
+    a.shr64_imm(R10, 1);
+    a.cmp32_imm(R10, i32::from(CLASS_HTML_DDA));
+    a.jcc(Cond::E, on_false);
+    a.jmp(on_true);
+
+    // Inline String & Symbol truthiness: non-empty string is truthy, every symbol is truthy.
+    a.bind(check_string);
+    a.cmp32_imm(RCX, i32::from(T_STRING_HI16));
+    a.jcc(Cond::Ne, slow_truthy);
+    a.mov64(RDX, RAX);
+    a.shl64_imm(RDX, 16);
+    a.shr64_imm(RDX, 16);
+    a.load32(R10, RDX, OFF_STRING_LEN as i32);
+    a.test32(R10, R10);
+    a.jcc(Cond::E, on_false);
+    a.jmp(on_true);
+
     a.bind(slow_truthy);
+    a.cmp32_imm(RCX, i32::from(T_SYMBOL_HI16));
+    a.jcc(Cond::E, on_true);
     a.mov64(RSI, RAX);
     a.mov64(RDI, RBX);
     a.load64(RAX, RBX, OFF_HELPERS);

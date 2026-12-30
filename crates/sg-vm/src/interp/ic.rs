@@ -1,7 +1,7 @@
 //! Inline-cache epoch synchronization, IC fast/slow ops, and ARM64 JIT tier-up entry for [`Vm`].
 
-use super::{realm::sync_realm, Frame, Halt, Loaded, Vm, JIT_TIER_THRESHOLD};
-use crate::store::{PropIcSlot, Store, Word};
+use super::{realm::sync_realm, Bridge, Failure, Frame, Halt, Loaded, Vm, FUEL, JIT_TIER_THRESHOLD, RESERVE};
+use crate::store::{Attrs, PropIcSlot, Store, Word, IC_PROTO_GETTER, IC_PROTO_SETTER};
 use sg_bytecode::NEAR;
 use std::cell::Cell;
 
@@ -18,8 +18,8 @@ impl Loaded {
     }
 
     #[inline]
-    pub(super) fn ensure_call_ic(&self) -> &[Cell<sg_jit::CallIc>] {
-        self.call_ic.get_or_init(|| (0..self.f.feedback).map(|_| Cell::new(sg_jit::CallIc::empty())).collect())
+    pub(super) fn ensure_call_ic(&self) -> &[Cell<sg_jit::CallIcSlot>] {
+        self.call_ic.get_or_init(|| (0..self.f.feedback).map(|_| Cell::new(sg_jit::CallIcSlot::empty())).collect())
     }
 
     #[cold]
@@ -103,6 +103,13 @@ impl<S: Store> Vm<S> {
                     break;
                 }
                 if let Some(v) = self.store.ic_get(obj, entry) {
+                    if entry.kind == IC_PROTO_GETTER {
+                        return if v.is_undefined() {
+                            Ok(v)
+                        } else {
+                            self.call(v, &r[usize::from(o)], &[])
+                        };
+                    }
                     return Ok(v);
                 }
             }
@@ -130,6 +137,19 @@ impl<S: Store> Vm<S> {
                 if entry.kind == 0 {
                     break;
                 }
+                if entry.kind == IC_PROTO_SETTER {
+                    if let Some(setter) = self.store.ic_get(obj, entry) {
+                        if setter.is_undefined() {
+                            if !strict {
+                                return Ok(());
+                            }
+                            break;
+                        }
+                        self.call(setter, &r[usize::from(o)], &[&r[usize::from(a)]])?;
+                        return Ok(());
+                    }
+                    continue;
+                }
                 if self.store.ic_set(obj, entry, val) {
                     return Ok(());
                 }
@@ -139,9 +159,36 @@ impl<S: Store> Vm<S> {
     }
 
     #[inline(always)]
+    pub(super) fn op_define_prop(
+        &self,
+        r: &[Cell<S::V>; NEAR],
+        at: &Loaded,
+        o: u8,
+        name: u16,
+        a: u8,
+        fb: u16,
+    ) -> Result<(), Halt> {
+        self.sync_all_ics();
+        if let Some(slots) = at.ic.get() {
+            let bucket = slots[usize::from(fb)].get();
+            let (obj, val) = (r[usize::from(o)].get(), r[usize::from(a)].get());
+            for entry in bucket.entries {
+                if entry.kind == 0 {
+                    break;
+                }
+                if self.store.ic_define(obj, entry, val) {
+                    return Ok(());
+                }
+            }
+        }
+        self.define_prop_slow(r, at, o, name, a, fb)
+    }
+
+    #[inline(always)]
     pub(super) fn op_get_elem(&self, r: &[Cell<S::V>; NEAR], at: &Loaded, o: u8, k: u8, fb: u16) -> Result<S::V, Halt> {
         self.sync_all_ics();
-        if let Some(i) = r[usize::from(k)].get().as_int32().filter(|&i| i >= 0) {
+        let key_val = r[usize::from(k)].get();
+        if let Some(i) = key_val.as_int32().filter(|&i| i >= 0) {
             if let Some(v) = self.store.ic_get_elem(r[usize::from(o)].get(), i as u32) {
                 return Ok(v);
             }
@@ -150,7 +197,32 @@ impl<S: Store> Vm<S> {
             if let Some(plan) = self.store.ic_plan_elem(r[usize::from(o)].get()) {
                 if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
                     let mut bucket = cell.get();
-                    bucket.entries[0] = plan;
+                    bucket.insert(plan);
+                    cell.set(bucket);
+                    self.note_ic_populated(at);
+                }
+            }
+            return Ok(v);
+        }
+        if key_val.kind() == crate::store::Kind::String {
+            if let Some(slots) = at.ic.get() {
+                let bucket = slots[usize::from(fb)].get();
+                let obj = r[usize::from(o)].get();
+                for entry in bucket.entries {
+                    if entry.kind == 0 {
+                        break;
+                    }
+                    if let Some(v) = self.store.ic_get_keyed(obj, key_val, entry) {
+                        return Ok(v);
+                    }
+                }
+            }
+            let v = self.get_elem_slow(r, o, k)?;
+            self.sync_all_ics();
+            if let Some(plan) = self.store.ic_plan_keyed_get(r[usize::from(o)].get(), r[usize::from(k)].get()) {
+                if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
+                    let mut bucket = cell.get();
+                    bucket.insert(plan);
                     cell.set(bucket);
                     self.note_ic_populated(at);
                 }
@@ -173,22 +245,49 @@ impl<S: Store> Vm<S> {
         strict: bool,
     ) -> Result<(), Halt> {
         self.sync_all_ics();
-        if let Some(i) = r[usize::from(k)].get().as_int32().filter(|&i| i >= 0) {
+        let key_val = r[usize::from(k)].get();
+        if let Some(i) = key_val.as_int32().filter(|&i| i >= 0) {
             if self.store.ic_set_elem(r[usize::from(o)].get(), i as u32, r[usize::from(a)].get()) {
                 return Ok(());
             }
-        }
-        self.set_elem_slow(r, o, k, a, strict)?;
-        self.sync_all_ics();
-        if let Some(plan) = self.store.ic_plan_elem(r[usize::from(o)].get()) {
-            if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
-                let mut bucket = cell.get();
-                bucket.entries[0] = plan;
-                cell.set(bucket);
-                self.note_ic_populated(at);
+            self.set_elem_slow(r, o, k, a, strict)?;
+            self.sync_all_ics();
+            if let Some(plan) = self.store.ic_plan_elem(r[usize::from(o)].get()) {
+                if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
+                    let mut bucket = cell.get();
+                    bucket.insert(plan);
+                    cell.set(bucket);
+                    self.note_ic_populated(at);
+                }
             }
+            return Ok(());
         }
-        Ok(())
+        if key_val.kind() == crate::store::Kind::String {
+            if let Some(slots) = at.ic.get() {
+                let bucket = slots[usize::from(fb)].get();
+                let (obj, val) = (r[usize::from(o)].get(), r[usize::from(a)].get());
+                for entry in bucket.entries {
+                    if entry.kind == 0 {
+                        break;
+                    }
+                    if self.store.ic_set_keyed(obj, key_val, entry, val) {
+                        return Ok(());
+                    }
+                }
+            }
+            self.set_elem_slow(r, o, k, a, strict)?;
+            self.sync_all_ics();
+            if let Some(plan) = self.store.ic_plan_keyed_set(r[usize::from(o)].get(), r[usize::from(k)].get()) {
+                if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
+                    let mut bucket = cell.get();
+                    bucket.insert(plan);
+                    cell.set(bucket);
+                    self.note_ic_populated(at);
+                }
+            }
+            return Ok(());
+        }
+        self.set_elem_slow(r, o, k, a, strict)
     }
 
     #[inline(never)]
@@ -228,6 +327,37 @@ impl<S: Store> Vm<S> {
         self.sync_all_ics();
         if from_shape != 0 && self.store.shape_epoch() == epoch_before {
             if let Some(plan) = self.store.ic_plan_set(obj.get(), from_shape, key) {
+                if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
+                    let mut bucket = cell.get();
+                    bucket.insert(plan);
+                    cell.set(bucket);
+                    self.note_ic_populated(at);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(super) fn define_prop_slow(
+        &self,
+        r: &[Cell<S::V>; NEAR],
+        at: &Loaded,
+        o: u8,
+        name: u16,
+        a: u8,
+        fb: u16,
+    ) -> Result<(), Halt> {
+        let key = at.consts[usize::from(name)].key;
+        let obj = &r[usize::from(o)];
+        let epoch_before = self.store.shape_epoch();
+        let from_shape = self.store.object_shape(obj.get());
+        self.store
+            .define_data(obj, key, Attrs::DATA, &r[usize::from(a)])
+            .map_err(Failure::halt)?;
+        self.sync_all_ics();
+        if from_shape != 0 && self.store.shape_epoch() == epoch_before {
+            if let Some(plan) = self.store.ic_plan_define(obj.get(), from_shape, key) {
                 if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
                     let mut bucket = cell.get();
                     bucket.insert(plan);
@@ -314,6 +444,129 @@ impl<S: Store> Vm<S> {
         Some(exit)
     }
 
+    /// Direct JIT execution fast path from `dispatch_window` for hot `fast_callable` script functions,
+    /// bypassing `execute_from` / `interpret` / `Vec<Frame>` setup.
+    #[inline]
+    pub(super) fn call_script_window(
+        &self,
+        at: &Loaded,
+        this: Option<S::V>,
+        base: usize,
+        argc: usize,
+        construct: bool,
+        bridge: Bridge<'_>,
+    ) -> Result<S::V, Halt> {
+        if !construct
+            && !self.counting.get()
+            && self.loop_limit == u64::MAX
+            && self.jit_enabled.get()
+            && self.resuming.get().is_none()
+        {
+            if let Some(val_regs) = self.store.value_registers() {
+                let hot = at.hotness.get().saturating_add(1);
+                at.hotness.set(hot);
+                if hot >= JIT_TIER_THRESHOLD {
+                    if let Some(compiled) = self.ensure_compiled(at) {
+                        if compiled.fast_callable && this.is_some() == at.f.flags.arrow {
+                            let registers = self.store.registers();
+                            let this_ok = !compiled.needs_this_obj || registers[base + 1].get().is_object();
+                            let end = base + usize::from(compiled.frame_size);
+                            if this_ok && end.max(base + NEAR) + RESERVE <= registers.len() {
+                                return self.run_compiled_window(at, compiled, val_regs, this, base, argc, end, bridge);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.execute_from(at, this, base, argc, construct, bridge)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_compiled_window(
+        &self,
+        at: &Loaded,
+        compiled: &sg_jit::CompiledFn,
+        val_regs: &[Cell<sg_value::Value>],
+        this: Option<S::V>,
+        base: usize,
+        argc: usize,
+        end: usize,
+        bridge: Bridge<'_>,
+    ) -> Result<S::V, Halt> {
+        let registers = self.store.registers();
+        if let Some(t) = this {
+            registers[base + 1].set(t);
+        }
+        let given = argc.min(usize::from(compiled.params));
+        for cell in &registers[base + given + 2..end] {
+            cell.set(S::V::undefined());
+        }
+        let prev_top = self.store.top();
+        let top = prev_top.max(end);
+        self.store.set_top(top);
+        self.sync_all_ics();
+        let _call_guard = self.origin.enter_calls(base as u32, at.id, argc as u32, bridge.is_some());
+        let mut fuel = FUEL;
+        let mut refuels = 0u64;
+        let mut calls = 0u64;
+        let mut remaining = u64::MAX;
+        let exit = sg_jit::execute(
+            compiled,
+            self,
+            val_regs,
+            at.ensure_ic(),
+            at.ensure_call_ic(),
+            at.id,
+            0,
+            base as u32,
+            top as u32,
+            false,
+            &mut fuel,
+            &mut refuels,
+            &mut calls,
+            false,
+            &mut remaining,
+            self.store.nursery_range(),
+            0,
+            self.store.script_function_tag(self.store.active_realm()),
+        );
+        self.units.set(self.units.get() + refuels * u64::from(FUEL) + u64::from(FUEL - fuel));
+        self.calls.set(self.calls.get() + calls);
+        self.sync_all_ics();
+        match exit {
+            sg_jit::JitExit::Return(bits) => {
+                self.store.set_top(prev_top);
+                Ok(S::V::from_value_bits(bits).expect("Value bits"))
+            }
+            sg_jit::JitExit::Throw { pc } => {
+                self.origin.record_throw_in(self, at, pc, &[]);
+                if self.pending_needs_stack() {
+                    self.capture_pending_stack(None);
+                }
+                self.store.set_top(prev_top);
+                Err(Halt::Throw)
+            }
+            sg_jit::JitExit::Interrupted { pc } => {
+                if let Some(h) = at.f.finally_handler(pc as usize) {
+                    registers[base + usize::from(h.value)].set(S::V::hole());
+                    self.resuming.set(Some(h.target));
+                    let res = self.execute_from(at, this, base, argc, false, bridge);
+                    self.store.set_top(prev_top);
+                    return res;
+                }
+                self.store.set_top(prev_top);
+                Err(Halt::Interrupted)
+            }
+            sg_jit::JitExit::Bailout { pc } => {
+                self.resuming.set(Some(pc));
+                let res = self.execute_from(at, this, base, argc, false, bridge);
+                self.store.set_top(prev_top);
+                res
+            }
+        }
+    }
+
     /// Runs one JIT invocation if `at` is hot and compiled, updating interpreter frame state on exit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn step_jit<'a>(
@@ -393,6 +646,7 @@ impl<S: Store> Vm<S> {
             sg_bytecode::Op::GetProp { d, o, name, fb } => r[usize::from(d)].set(self.op_get_prop(r, at, o, name, fb)?),
             sg_bytecode::Op::SetProp { o, name, a, fb } => self.op_set_prop(r, at, o, name, a, fb, at.f.flags.strict)?,
             sg_bytecode::Op::SetPropStrict { o, name, a, fb } => self.op_set_prop(r, at, o, name, a, fb, true)?,
+            sg_bytecode::Op::DefineProp { o, name, a, fb } => self.op_define_prop(r, at, o, name, a, fb)?,
             sg_bytecode::Op::GetElem { d, o, k, fb } => r[usize::from(d)].set(self.op_get_elem(r, at, o, k, fb)?),
             sg_bytecode::Op::SetElem { o, k, a, fb } => self.op_set_elem(r, at, o, k, a, fb, at.f.flags.strict)?,
             sg_bytecode::Op::SetElemStrict { o, k, a, fb } => self.op_set_elem(r, at, o, k, a, fb, true)?,

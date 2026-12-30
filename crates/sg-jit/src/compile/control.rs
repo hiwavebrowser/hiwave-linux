@@ -19,6 +19,22 @@ pub(super) fn try_emit(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], epil
     try_emit_jump_compare(a, pc, op, pc_labels, epilogue)
 }
 
+/// Branches to `target` if `val` has an identity-compared tag (`undefined`, `null`, `bool`,
+/// `hole`, `symbol`, or `object`). Given `X0 != X1`, if either operand is identity-tagged then
+/// `X0 === X1` is guaranteed false.
+fn emit_branch_if_identity_tagged(a: &mut Asm, val: XReg, target: Label) {
+    // Tags: Undefined=0xFFF2, Null=0xFFF3, Bool=0xFFF4, Hole=0xFFF5, Symbol=0xFFFB, Object=0xFFFD.
+    a.lsr_x_imm(X9, val, 48);
+    a.movz_w(W10, 0xFFF2, 0);
+    a.sub_x(X9, X9, X10);
+    a.cmp_x_imm(X9, 3);
+    a.b_cond(Cond::Ls, target);
+    a.cmp_x_imm(X9, 9);
+    a.b_cond(Cond::Eq, target);
+    a.cmp_x_imm(X9, 11);
+    a.b_cond(Cond::Eq, target);
+}
+
 fn try_emit_compare(a: &mut Asm, pc: usize, op: Op, epilogue: Label) -> bool {
     let (d, ra, rb, int_cond, fp_cond, is_strict, is_ne) = match op {
         Op::Lt { d, a, b, .. } => (d, a, b, Cond::Lt, Cond::Mi, false, false),
@@ -46,6 +62,8 @@ fn try_emit_compare(a: &mut Asm, pc: usize, op: Op, epilogue: Label) -> bool {
     a.bind(try_f64);
     if is_strict {
         let not_same = a.label();
+        let is_distinct = a.label();
+        let try_num = a.label();
         a.cmp_x(X0, X1);
         a.b_cond(Cond::Ne, not_same);
         a.cmp_x(X0, X23);
@@ -58,6 +76,18 @@ fn try_emit_compare(a: &mut Asm, pc: usize, op: Op, epilogue: Label) -> bool {
         }
         a.b(done);
         a.bind(not_same);
+        emit_branch_if_identity_tagged(a, X0, is_distinct);
+        emit_branch_if_identity_tagged(a, X1, is_distinct);
+        a.b(try_num);
+        a.bind(is_distinct);
+        if is_ne {
+            a.add_x_imm(X2, X25, 1);
+            a.str_x(X2, X19, u32::from(d) * 8);
+        } else {
+            a.str_x(X25, X19, u32::from(d) * 8);
+        }
+        a.b(done);
+        a.bind(try_num);
     }
     emit_as_f64(a, X0, D0, slow);
     emit_as_f64(a, X1, D1, slow);
@@ -140,6 +170,23 @@ fn try_emit_jump(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], epilogue: 
             a.cmp_x(X0, X9);
             a.b_cond(Cond::Ne, pc_labels[to as usize]);
         }
+        Op::ForInNext { d, a: ra, to } => {
+            a.mov_x(X0, X20);
+            a.mov_imm32(W1, pc as u32);
+            a.mov_imm32(W2, u32::from(d));
+            a.mov_imm32(W3, u32::from(ra));
+            emit_sync_fuel_and_call(a, offset_of!(JitHelpers, for_in_next), false, epilogue);
+            emit_private_helper_status(a, pc_labels[to as usize], epilogue);
+        }
+        Op::IteratorStep { d, i, n, to } => {
+            a.mov_x(X0, X20);
+            a.mov_imm32(W1, pc as u32);
+            a.mov_imm32(W2, u32::from(d));
+            a.mov_imm32(W3, u32::from(i));
+            a.mov_imm32(W4, u32::from(n));
+            emit_sync_fuel_and_call(a, offset_of!(JitHelpers, iterator_step), false, epilogue);
+            emit_private_helper_status(a, pc_labels[to as usize], epilogue);
+        }
         _ => return false,
     }
     true
@@ -184,18 +231,8 @@ fn try_emit_jump_compare(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], ep
         a.bind(not_same);
         if matches!(op, Op::JumpStrictEq { .. } | Op::JumpStrictNe { .. }) {
             let distinct_target = if matches!(op, Op::JumpStrictNe { .. }) { target } else { done };
-            let check_second = a.label();
-            a.eor_x(X9, X0, X24);
-            a.tst_x_hi16(X9);
-            a.b_cond(Cond::Ne, check_second);
-            a.b(distinct_target);
-            a.bind(check_second);
-            a.eor_x(X9, X1, X24);
-            a.tst_x_hi16(X9);
-            let not_obj = a.label();
-            a.b_cond(Cond::Ne, not_obj);
-            a.b(distinct_target);
-            a.bind(not_obj);
+            emit_branch_if_identity_tagged(a, X0, distinct_target);
+            emit_branch_if_identity_tagged(a, X1, distinct_target);
         }
     }
     emit_as_f64(a, X0, D0, slow);
@@ -210,8 +247,28 @@ fn try_emit_jump_compare(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], ep
     emit_sync_fuel_and_call(a, offset_of!(JitHelpers, cmp_slow), false, epilogue);
     a.cmp_w_imm(W0, 1);
     a.b_cond(Cond::Eq, target);
-    a.b_cond(Cond::Hi, epilogue);
+    a.b_cond(Cond::Ls, done);
+    // W0 is 2 (throw) or 3 (interrupt). Those values collide with
+    // EXIT_INTERRUPTED / EXIT_BAILOUT if a handler-less epilogue returns W0.
+    emit_exit_kind(a, epilogue);
 
     a.bind(done);
     true
+}
+
+/// `for_in_next` / `iterator_step` return 0 (continue), 1 (loop done), 2 (throw),
+/// or 3 (interrupt). Reload `exit_kind` on the error path so the epilogue reports
+/// `EXIT_THROW` rather than treating helper status 2 as an interrupt.
+fn emit_private_helper_status(a: &mut Asm, done: Label, epilogue: Label) {
+    let ok = a.label();
+    a.cmp_w_imm(W0, 2);
+    a.b_cond(Cond::Lo, ok);
+    emit_exit_kind(a, epilogue);
+    a.bind(ok);
+    a.cbnz_w(W0, done);
+}
+
+fn emit_exit_kind(a: &mut Asm, epilogue: Label) {
+    a.ldr_w(W0, X20, offset_of!(JitCtx, exit_kind) as u32);
+    a.b(epilogue);
 }

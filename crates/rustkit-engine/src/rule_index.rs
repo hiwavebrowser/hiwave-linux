@@ -268,7 +268,7 @@ impl VarUsesPart {
     /// no URL, owner or position.
     pub(crate) fn key(inputs: &[(Option<&str>, &str)]) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = rustkit_layout::hashers::fingerprint_hasher();
         inputs.hash(&mut h);
         h.finish()
     }
@@ -301,7 +301,7 @@ impl VarUsesPart {
 #[derive(Default)]
 pub(crate) struct VarUsesParts {
     /// Each part with the build that last used it.
-    pub(crate) entries: HashMap<u64, Vec<(Rc<VarUsesPart>, u64)>>,
+    pub(crate) entries: rustkit_layout::hashers::FxHashMap<u64, Vec<(Rc<VarUsesPart>, u64)>>,
     pub(crate) inputs: usize,
     pub(crate) build: u64,
     /// The parts the last build merged, in order, and what the merge answered: the same parts
@@ -519,16 +519,17 @@ impl Engine {
     /// element: `KeyedElement::of` looks the element's `id` and `class` up
     /// once, instead of once per key of every candidate rule (11% of
     /// wikipedia's cascade went to those repeated attribute lookups).
+    #[inline]
     pub(crate) fn keys_may_match_keyed(keys: &[SubjectKey], element: &KeyedElement) -> bool {
         keys.iter().any(|k| {
-            k.id.as_deref().is_none_or(|id| element.id == Some(id))
-                && k.tag
-                    .as_deref()
-                    .is_none_or(|t| t.eq_ignore_ascii_case(element.tag_name))
+            k.tag
+                .as_deref()
+                .is_none_or(|t| t.eq_ignore_ascii_case(element.tag_name))
+                && k.id.as_deref().is_none_or(|id| element.id == Some(id))
                 && k.class.as_deref().is_none_or(|c| {
                     element
                         .class
-                        .is_some_and(|cl| cl.split_whitespace().any(|x| x == c))
+                        .is_some_and(|cl| cl.split_ascii_whitespace().any(|x| x == c))
                 })
                 && k.attr
                     .as_deref()
@@ -725,11 +726,11 @@ pub(crate) struct RuleIndex {
 /// Global rule indices filed by subject key. Each list is ascending.
 #[derive(Default)]
 pub(crate) struct RuleBuckets {
-    pub(crate) by_id: HashMap<String, Vec<u32>>,
-    pub(crate) by_class: HashMap<String, Vec<u32>>,
+    pub(crate) by_id: rustkit_layout::hashers::SeededMap<String, Vec<u32>>,
+    pub(crate) by_class: rustkit_layout::hashers::SeededMap<String, Vec<u32>>,
     /// Keyed by the attribute name an attribute-first subject requires.
-    pub(crate) by_attr: HashMap<String, Vec<u32>>,
-    pub(crate) by_tag: HashMap<String, Vec<u32>>,
+    pub(crate) by_attr: rustkit_layout::hashers::SeededMap<String, Vec<u32>>,
+    pub(crate) by_tag: rustkit_layout::hashers::SeededMap<String, Vec<u32>>,
     pub(crate) universal: Vec<u32>,
 }
 
@@ -1135,7 +1136,7 @@ impl RuleIndexPart {
     /// selectors, in order.
     pub(crate) fn key(sheet: &Stylesheet) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = rustkit_layout::hashers::fingerprint_hasher();
         sheet.rules.len().hash(&mut h);
         for rule in &sheet.rules {
             rule.selector.hash(&mut h);
@@ -1154,7 +1155,7 @@ impl RuleIndexPart {
 #[derive(Default)]
 pub(crate) struct RuleIndexParts {
     /// Each part with the build that last used it.
-    pub(crate) entries: HashMap<u64, Vec<(Rc<RuleIndexPart>, u64)>>,
+    pub(crate) entries: rustkit_layout::hashers::FxHashMap<u64, Vec<(Rc<RuleIndexPart>, u64)>>,
     pub(crate) rules: usize,
     pub(crate) build: u64,
 }

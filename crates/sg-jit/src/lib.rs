@@ -33,34 +33,42 @@ pub const IC_PROTO_DATA: u8 = 3;
 pub const IC_TRANSITION_INLINE: u8 = 4;
 pub const IC_ARRAY_LENGTH: u8 = 5;
 pub const IC_ELEM_DENSE: u8 = 6;
+pub const IC_TRANSITION_OVERFLOW: u8 = 7;
+pub const IC_PROTO_GETTER: u8 = 8;
+pub const IC_PROTO_SETTER: u8 = 9;
+pub const IC_PROTO_MISSING: u8 = 10;
+pub const IC_KEYED_OWN_INLINE: u8 = 11;
+pub const IC_KEYED_OWN_OVERFLOW: u8 = 12;
 
 /// Inline-cache flag bits for [`PropIc::flags`].
 pub const IC_FLAG_OVERFLOW: u8 = 1;
 pub const IC_FLAG_WRITABLE: u8 = 2;
 
-/// Fixed-size inline-cache entry stored per feedback slot on a loaded function.
+/// Fixed-size inline-cache entry stored per feedback slot on a loaded function (`#[repr(C)]`, 20 bytes).
 ///
-/// Layout is `#[repr(C)]` so ARM64 JIT code can inspect `shape`, `p1_shape`, `p2_shape`,
-/// `to_shape`, `slot`, `kind`, and `flags` directly. Contains no heap pointers.
+/// Layout is `#[repr(C)]` so ARM64 JIT code can inspect `shape`, `p1_shape`, `to_shape`, `slot`,
+/// `kind`, `flags`, and `hops` directly. Contains no heap pointers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct PropIc {
     pub shape: u32,
+    /// Expected `ShapeId` of `object[OFF_PROTO]` (with verified `ProtoId`) for `IC_PROTO_*` and `IC_TRANSITION_*`.
     pub p1_shape: u32,
-    pub p2_shape: u32,
     pub to_shape: u32,
     pub slot: u32,
     pub kind: u8,
     pub flags: u8,
-    pub _pad: u16,
+    /// Prototype-chain hop count (`0..=15`) for `IC_PROTO_DATA` and `IC_PROTO_GETTER`.
+    pub hops: u8,
+    pub _pad: u8,
 }
 
-const _: () = assert!(std::mem::size_of::<PropIc>() == 24);
+const _: () = assert!(std::mem::size_of::<PropIc>() == 20);
 
 /// Number of polymorphic inline-cache ways per feedback slot.
 pub const IC_WAYS: usize = 4;
 
-/// 4-way polymorphic inline-cache bucket per feedback slot (`#[repr(C)]`, 96 bytes).
+/// 4-way polymorphic inline-cache bucket per feedback slot (`#[repr(C)]`, 80 bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct PropIcSlot {
@@ -68,12 +76,17 @@ pub struct PropIcSlot {
 }
 
 impl PropIcSlot {
-    /// Inserts or updates `entry` in this 4-way bucket (replaces matching shape, fills first empty,
-    /// or rotates slot 0..3 so polymorphic OOP call sites stabilize without thrashing).
+    /// Inserts or updates `entry` in this 4-way bucket (replaces matching key,
+    /// fills first empty, or rotates slot 0..3 so polymorphic OOP & DOM call sites stabilize).
     #[inline]
     pub fn insert(&mut self, entry: PropIc) {
         for e in &mut self.entries {
-            if e.kind == IC_EMPTY || (e.shape == entry.shape && e.kind == entry.kind) {
+            if e.kind == IC_EMPTY
+                || (e.shape == entry.shape
+                    && e.p1_shape == entry.p1_shape
+                    && e.kind == entry.kind
+                    && (entry.kind < IC_KEYED_OWN_INLINE || e.to_shape == entry.to_shape))
+            {
                 *e = entry;
                 return;
             }
@@ -85,13 +98,16 @@ impl PropIcSlot {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<PropIcSlot>() == 96);
+const _: () = assert!(std::mem::size_of::<PropIcSlot>() == 80);
 
-/// JIT execution exit codes (returned in `w0` and stored in `JitCtx::exit_kind`).
+/// JIT execution exit codes (returned in `w0`/`eax` and stored in `JitCtx::exit_kind`).
 pub const EXIT_RETURN: u32 = 0;
 pub const EXIT_THROW: u32 = 1;
 pub const EXIT_INTERRUPTED: u32 = 2;
 pub const EXIT_BAILOUT: u32 = 3;
+/// Internal exit code set when a Rust panic occurred inside a host trampoline; never returned
+/// as a `JitExit` because [`execute`] resumes unwinding immediately after returning from JIT code.
+pub(crate) const EXIT_PANIC: u32 = 4;
 
 /// Returns whether the current OS + CPU target has a native W^X JIT backend.
 pub const fn is_platform_supported() -> bool {
@@ -116,42 +132,83 @@ pub fn jit_enabled_by_env() -> bool {
     })
 }
 
-/// Information for a direct JIT-to-JIT monomorphic call site.
+/// Flag bits for [`CallIc::flags`].
+pub const CALL_IC_LEXICAL: u8 = 1;
+pub const CALL_IC_NEEDS_THIS_OBJ: u8 = 2;
+
+/// Number of polymorphic ways per direct-call inline-cache slot.
+pub const CALL_IC_WAYS: usize = 4;
+
+/// Information for one entry of a direct JIT-to-JIT polymorphic call site (`#[repr(C)]`, 32 bytes).
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct CallIc {
     /// Expected script function code ID (`u32::MAX` = empty / uncached).
     pub code_id: u32,
-    /// Callee `Function::params` count.
-    pub params: u16,
     /// Callee `Function::frame_size()` (number of near registers; always <= 256 for fast calls).
     pub frame_size: u16,
-    /// Expected packed `TAG` int32 value (`(realm << 2) | SCRIPT`).
-    pub expected_tag: u32,
-    /// Non-zero when callee is sloppy and reads `this` (requires `r[w + 1]` to already be `T_OBJECT`).
-    pub needs_this_obj: u8,
-    pub _pad: [u8; 3],
+    /// Callee `Function::params` count (`Function::params` is `u8`).
+    pub params: u8,
+    /// Bit 0 (`CALL_IC_LEXICAL`): read receiver from closure; bit 1 (`CALL_IC_NEEDS_THIS_OBJ`): sloppy `this` must be object.
+    pub flags: u8,
     /// Compiled native entry pointer for `pc = 0`.
     pub entry: *const u8,
     /// Pointer to callee's `PropIcSlot` slice (`Loaded.ic.as_ptr()`).
     pub ic_ptr: *const PropIcSlot,
-    /// Pointer to callee's `CallIc` slice (`Loaded.call_ic.as_ptr()`).
-    pub call_ic_ptr: *const CallIc,
+    /// Pointer to callee's `CallIcSlot` slice (`Loaded.call_ic.as_ptr()`).
+    pub call_ic_ptr: *const CallIcSlot,
 }
+
+const _: () = assert!(std::mem::size_of::<CallIc>() == 32);
 
 impl CallIc {
     pub const fn empty() -> Self {
         Self {
             code_id: u32::MAX,
-            params: 0,
             frame_size: 0,
-            expected_tag: 0,
-            needs_this_obj: 0,
-            _pad: [0; 3],
+            params: 0,
+            flags: 0,
             entry: std::ptr::null(),
             ic_ptr: std::ptr::null(),
             call_ic_ptr: std::ptr::null(),
         }
+    }
+}
+
+/// 4-way polymorphic direct-call inline-cache bucket per feedback slot (`#[repr(C)]`, 128 bytes = 1 cache line).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct CallIcSlot {
+    pub entries: [CallIc; CALL_IC_WAYS],
+}
+
+const _: () = assert!(std::mem::size_of::<CallIcSlot>() == 128);
+
+impl Default for CallIcSlot {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl CallIcSlot {
+    pub const fn empty() -> Self {
+        Self { entries: [CallIc::empty(); CALL_IC_WAYS] }
+    }
+
+    /// Inserts or updates `entry` in this 4-way bucket (updates matching `code_id`, fills first empty,
+    /// or rotates 0..3 so polymorphic call sites stabilize without thrashing).
+    #[inline]
+    pub fn insert(&mut self, entry: CallIc) {
+        for e in &mut self.entries {
+            if e.entry.is_null() || e.code_id == entry.code_id {
+                *e = entry;
+                return;
+            }
+        }
+        self.entries[3] = self.entries[2];
+        self.entries[2] = self.entries[1];
+        self.entries[1] = self.entries[0];
+        self.entries[0] = entry;
     }
 }
 
@@ -182,6 +239,12 @@ impl CompiledFn {
     pub fn has_pc_entry(&self, pc: usize) -> bool {
         self.pc_offsets.get(pc).is_some_and(|&off| off != u32::MAX)
     }
+
+    /// Byte offset from `pc = 0` for bytecode `pc`, if compiled.
+    #[inline]
+    pub fn pc_offset(&self, pc: usize) -> Option<u32> {
+        self.pc_offsets.get(pc).copied().filter(|&off| off != u32::MAX)
+    }
 }
 
 /// Outcome of executing a [`CompiledFn`].
@@ -205,7 +268,7 @@ pub struct JitCtx {
     pub host: *const c_void,
     pub helpers: *const JitHelpers,
     pub ic_ptr: *const PropIcSlot,
-    pub call_ic_ptr: *const CallIc,
+    pub call_ic_ptr: *const CallIcSlot,
     pub loaded_id: u32,
     pub fuel: u32,
     pub bounded: u32,
@@ -225,6 +288,9 @@ pub struct JitCtx {
     /// Packed `SCRIPT` function tag for the active realm (`(active_realm << 2) | SCRIPT`),
     /// checked by direct `CallIc` fast paths so shared `Loaded` functions stay realm-isolated.
     pub expected_fn_tag: u32,
+    /// Pointer to `execute()`'s stack-local `Option<Box<dyn Any + Send>>` used to ferry Rust
+    /// panics across `extern "C"` trampolines and raw JIT frames without aborting.
+    pub panic_slot: *mut c_void,
 }
 
 /// Vtable of `extern "C"` helper trampolines called by generated ARM64 code on slow paths.
@@ -241,10 +307,18 @@ pub struct JitHelpers {
     pub load_env: extern "C" fn(*mut JitCtx, u32, u32, u32, u32),
     pub store_env: extern "C" fn(*mut JitCtx, u32, u32, u32, u32),
     pub call_op: extern "C" fn(*mut JitCtx, u32, u32, u32, u32, u32) -> u32,
+    pub call_getter: extern "C" fn(*mut JitCtx, u32, u32, u32, u64) -> u32,
+    pub call_setter: extern "C" fn(*mut JitCtx, u32, u32, u32, u64) -> u32,
+    pub define_prop_slow: extern "C" fn(*mut JitCtx, u32, u32, u32, u32, u32) -> u32,
+    pub new_object: extern "C" fn(*mut JitCtx, u32, u32) -> u32,
+    pub new_array: extern "C" fn(*mut JitCtx, u32, u32) -> u32,
+    pub catch_throw: extern "C" fn(*mut JitCtx) -> u64,
     pub load_const_atom: extern "C" fn(*mut JitCtx, u32) -> u64,
     pub write_barrier: extern "C" fn(*mut JitCtx, u64, u32, u64),
     pub truthy: extern "C" fn(*mut JitCtx, u64) -> u32,
     pub cmp_slow: extern "C" fn(*mut JitCtx, u32) -> u32,
+    pub for_in_next: extern "C" fn(*mut JitCtx, u32, u32, u32) -> u32,
+    pub iterator_step: extern "C" fn(*mut JitCtx, u32, u32, u32, u32) -> u32,
 }
 
 /// Safe trait implemented by `sg-vm::Vm<S>` to service JIT slow paths with zero `unsafe` in `sg-vm`.
@@ -299,6 +373,22 @@ pub trait JitHost {
     /// Also populates `CallIc[fb]` when the callee is a fast-callable compiled script function.
     #[allow(clippy::too_many_arguments)]
     fn jit_call_op(&self, loaded_id: u32, pc: u32, base: u32, top: u32, d: u8, w: u8, argc: u8, fb: u16, kind: u8) -> u32;
+    /// Fast path for `IC_PROTO_GETTER`: invokes cached accessor `getter_bits` with `this = r[o]`, storing into `r[d]`.
+    #[allow(clippy::too_many_arguments)]
+    fn jit_call_getter(&self, loaded_id: u32, pc: u32, base: u32, top: u32, d: u8, o: u8, getter_bits: u64) -> u32;
+    /// Fast path for `IC_PROTO_SETTER`: invokes cached accessor `setter_bits` with `this = r[o]`, arg `r[a]`.
+    #[allow(clippy::too_many_arguments)]
+    fn jit_call_setter(&self, loaded_id: u32, pc: u32, base: u32, top: u32, o: u8, a: u8, setter_bits: u64) -> u32;
+    /// Slow path for `DefineProp`: defines own data property and populates `Loaded.ic[fb]`.
+    #[allow(clippy::too_many_arguments)]
+    fn jit_define_prop_slow(&self, loaded_id: u32, pc: u32, base: u32, top: u32, o: u8, name: u16, a: u8, fb: u16) -> u32;
+    /// Fast path for `Op::NewObject`: allocates a plain `{}` in the active realm and stores into `r[d]`.
+    fn jit_new_object(&self, base: u32, top: u32, d: u8) -> u32;
+    /// Fast path for `Op::NewArray`: allocates an empty `[]` in the active realm and stores into `r[d]`.
+    fn jit_new_array(&self, base: u32, top: u32, d: u8) -> u32;
+    /// Checks `loaded_id`'s exception handlers for `exit_pc`. If caught, stores the pending thrown value
+    /// into the handler's register and returns `pc_offset(handler.target) + 1`; otherwise returns `0`.
+    fn jit_catch_throw(&self, loaded_id: u32, exit_pc: u32, base: u32, top: u32) -> u64;
     /// Returns raw bits of interned constant `k` (String or BigInt atom) in `loaded_id`.
     fn jit_load_const_atom(&self, loaded_id: u32, k: u16) -> u64;
     /// Runs the generational GC write barrier for an old-to-young store performed by JIT code.
@@ -307,6 +397,10 @@ pub trait JitHost {
     fn jit_truthy(&self, val_bits: u64) -> bool;
     /// Slow path for comparison/equality ops: returns `0` = false, `1` = true, `2` = throw/halt.
     fn jit_cmp_slow(&self, loaded_id: u32, pc: u32, base: u32, top: u32) -> u32;
+    /// Advances a `for-in` iterator; writes next key to `r[d]` and returns `0`, or `1` (done), `2` (throw), `3` (interrupted).
+    fn jit_for_in_next(&self, loaded_id: u32, pc: u32, base: u32, top: u32, d: u8, a: u8) -> u32;
+    /// Advances a `for-of` iterator; writes next value to `r[d]` and returns `0`, or `1` (done), `2` (throw), `3` (interrupted).
+    fn jit_iterator_step(&self, loaded_id: u32, pc: u32, base: u32, top: u32, d: u8, i: u8, n: u8) -> u32;
     /// Returns current active nursery `[start, end)` after any helper that may have triggered GC,
     /// and synchronizes any VM-wide inline-cache epochs if shapes were swept.
     fn jit_nursery_range(&self) -> (u64, u64);
@@ -334,7 +428,7 @@ pub fn execute<H: JitHost>(
     host: &H,
     registers: &[Cell<Value>],
     ic: &[Cell<PropIcSlot>],
-    call_ic: &[Cell<CallIc>],
+    call_ic: &[Cell<CallIcSlot>],
     loaded_id: u32,
     entry_pc: u32,
     base: u32,
@@ -357,16 +451,17 @@ pub fn execute<H: JitHost>(
     }
     const { assert!(std::mem::size_of::<Cell<Value>>() == 8) };
     const { assert!(std::mem::size_of::<Cell<PropIcSlot>>() == std::mem::size_of::<PropIcSlot>()) };
-    const { assert!(std::mem::size_of::<Cell<CallIc>>() == std::mem::size_of::<CallIc>()) };
+    const { assert!(std::mem::size_of::<Cell<CallIcSlot>>() == std::mem::size_of::<CallIcSlot>()) };
 
     let helpers = trampolines::make_helpers::<H>();
+    let mut panic_payload: Option<Box<dyn std::any::Any + Send>> = None;
     let mut ctx = JitCtx {
         regs_base: registers.as_ptr().cast_mut().cast::<u64>(),
         regs_len: registers.len(),
         host: (host as *const H).cast::<c_void>(),
         helpers: &helpers,
         ic_ptr: ic.as_ptr().cast::<PropIcSlot>(),
-        call_ic_ptr: call_ic.as_ptr().cast::<CallIc>(),
+        call_ic_ptr: call_ic.as_ptr().cast::<CallIcSlot>(),
         loaded_id,
         fuel: *fuel,
         bounded: u32::from(bounded),
@@ -383,12 +478,13 @@ pub fn execute<H: JitHost>(
         frame_top: top,
         constructing: u32::from(constructing),
         expected_fn_tag,
+        panic_slot: (&mut panic_payload as *mut Option<Box<dyn std::any::Any + Send>>).cast::<c_void>(),
     };
 
     // Entry signature: extern "C" fn(ctx: *mut JitCtx, entry_off_bytes: u64) -> u32
     // SAFETY: `compiled.entry` was emitted by `compile::compile_function` into an active `JitArena`
-    // following AAPCS64, with prologue saving x19-x28/fp/lr and dispatching to `entry + entry_off_bytes`
-    // (which is a verified instruction boundary within the same function).
+    // following AAPCS64/System V AMD64, with prologue saving callee-saved regs and dispatching to
+    // `entry + entry_off_bytes` (which is a verified instruction boundary within the same function).
     let status = unsafe {
         let f: extern "C" fn(*mut JitCtx, u64) -> u32 = std::mem::transmute(compiled.entry);
         f(&mut ctx, u64::from(byte_off))
@@ -398,6 +494,10 @@ pub fn execute<H: JitHost>(
     *refuels += ctx.refuels;
     *calls += ctx.calls;
     *remaining = ctx.remaining;
+
+    if let Some(payload) = panic_payload {
+        std::panic::resume_unwind(payload);
+    }
 
     match status {
         EXIT_RETURN => JitExit::Return(ctx.return_value),
