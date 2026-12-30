@@ -12,6 +12,22 @@ use crate::intrinsic;
 use crate::store::{Class, ErrorKind, Key, Kind, OutOfMemory, Store, Word};
 use std::cell::Cell;
 
+thread_local! {
+    static TYPED_ELEM_IC_ENABLED: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Enables or disables the guarded TypedArray element IC fast path on the current thread,
+/// returning the previous setting (used by differential tests comparing fast vs generic paths).
+pub fn set_typed_elem_ic_enabled(enabled: bool) -> bool {
+    TYPED_ELEM_IC_ENABLED.with(|c| c.replace(enabled))
+}
+
+/// Returns whether the guarded TypedArray element IC fast path is enabled on the current thread.
+#[inline(always)]
+pub fn typed_elem_ic_enabled() -> bool {
+    TYPED_ELEM_IC_ENABLED.with(Cell::get)
+}
+
 /// A typed array's slots.
 pub mod slots {
     /// What [`crate::Store::new_bytes`] made.
@@ -67,7 +83,7 @@ fn is_number_text(units: &[u16]) -> bool {
 }
 
 /// The value of a half: 1 bit of sign, 5 of exponent, 10 of fraction.
-fn from_half(bits: u16) -> f64 {
+pub fn from_half(bits: u16) -> f64 {
     let fraction = f64::from(bits & 0x3FF);
     let size = match bits >> 10 & 0x1F {
         0 => fraction / 16_777_216.0,
@@ -83,7 +99,7 @@ fn from_half(bits: u16) -> f64 {
 }
 
 /// The nearest half, the even one of two that are as near. In one step: by way of an `f32` it would be rounded twice.
-fn to_half(d: f64) -> u16 {
+pub fn to_half(d: f64) -> u16 {
     if d.is_nan() {
         return 0x7E00;
     }

@@ -1271,6 +1271,10 @@ pub(crate) struct Animations {
     /// The registered values the last overlay set, by element: the build
     /// cascades the element again with them (`take_custom_overlay`).
     custom_overlay: HashMap<usize, HashMap<String, String>>,
+    /// Incremented whenever script runs a CSS animation/transition control
+    /// (`pause`/`play`/`cancel`/`finish`), so a kept box tree built before
+    /// the control is not spliced into.
+    pub(crate) control_generation: u64,
 }
 
 /// TRANS-F: a transition's `prop` at or past this is a registered custom
@@ -1442,6 +1446,34 @@ impl Animations {
 
     pub(crate) fn running(&self) -> bool {
         !self.transitions.is_empty() || self.css.iter().any(CssAnimation::moving)
+    }
+
+    /// The animation keys (including `::before`/`::after` pseudo bits) of every
+    /// running transition and moving CSS `@keyframes` animation.
+    pub(crate) fn moving_keys(&self) -> Vec<usize> {
+        let mut keys: Vec<usize> = self
+            .transitions
+            .iter()
+            .map(|t| t.node)
+            .chain(self.css.iter().filter(|a| a.moving()).map(|a| a.node))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// The originating DOM element raw NodeIds of every running transition and
+    /// moving CSS `@keyframes` animation.
+    pub(crate) fn moving_originating_nodes(&self) -> Vec<usize> {
+        let mut nodes: Vec<usize> = self
+            .transitions
+            .iter()
+            .map(|t| split_key(t.node).0)
+            .chain(self.css.iter().filter(|a| a.moving()).map(|a| split_key(a.node).0))
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
     }
 
     /// A full build of the view starts: what it visits is noted.
@@ -2732,6 +2764,7 @@ impl Animations {
     /// dropped, replaced by a same-name restart) does nothing, and never
     /// reaches the record that took its place.
     pub(crate) fn control(&mut self, c: &CssAnimationControl) {
+        self.control_generation = self.control_generation.wrapping_add(1);
         let now = self.clock_ms;
         if c.kind == "transition" {
             if let Some(at) = self.svg_transitions.iter().position(|t| t.t.id == c.id) {

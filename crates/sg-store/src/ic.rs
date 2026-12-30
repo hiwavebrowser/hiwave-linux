@@ -2,11 +2,12 @@
 #![forbid(unsafe_code)]
 
 use crate::{attrs, handle, oom, pack_tag, property_key, vm_key, HeapStore, A, B, EXTRA, FIXED, INLINE, PROTO, SCRIPT};
-use sg_heap::{PropRead, PropReadResult, PropWrite};
+use sg_heap::{PropRead, PropReadResult, PropWrite, TypedElemAccess};
 use sg_object::{object, Attributes, Root, SlotIndex};
 use sg_value::Value;
 use sg_vm::{
     names, Attrs, Class, Key, OutOfMemory, Own, PlainDescriptor, PropIc, Store, Word, IC_ARRAY_LENGTH, IC_ELEM_DENSE,
+    IC_ELEM_TYPED,
     IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW, IC_OWN_INLINE, IC_OWN_OVERFLOW,
     IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER, IC_TRANSITION_INLINE, IC_TRANSITION_OVERFLOW,
 };
@@ -21,6 +22,103 @@ pub(crate) const PROTO_SLOT: u32 = INLINE as u32 + 2 + PROTO;
 pub(crate) const ARRAY_LENGTH_SLOT: u32 = INLINE as u32 + 2 + A;
 pub(crate) const ARRAY_LENGTH_WRITABLE_SLOT: u32 = INLINE as u32 + 2 + B;
 pub(crate) const FN_ENV_SLOT: u32 = INLINE as u32 + 2 + B;
+const TYPED_BYTES_SLOT: u32 = EXTRA + FIXED + sg_vm::typed::slots::BYTES as u32;
+const TYPED_OFFSET_SLOT: u32 = EXTRA + FIXED + sg_vm::typed::slots::OFFSET as u32;
+const TYPED_LENGTH_SLOT: u32 = EXTRA + FIXED + sg_vm::typed::slots::LENGTH as u32;
+
+const _: () = assert!(
+    TYPED_BYTES_SLOT == 11 && TYPED_OFFSET_SLOT == 13 && TYPED_LENGTH_SLOT == 14
+);
+
+#[inline(always)]
+fn numeric_typed_shift(class: Class) -> Option<u32> {
+    match class {
+        Class::Uint8Array | Class::Int8Array | Class::Uint8ClampedArray => Some(0),
+        Class::Uint16Array | Class::Int16Array | Class::Float16Array => Some(1),
+        Class::Uint32Array | Class::Int32Array | Class::Float32Array => Some(2),
+        Class::Float64Array => Some(3),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn slot_count(v: Value) -> Option<u64> {
+    if let Some(i) = v.as_int32() {
+        u64::try_from(i).ok()
+    } else if let Some(d) = v.as_f64() {
+        (d >= 0.0 && d.is_finite()).then_some(d as u64)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn decode_typed_element(class: Class, raw: [u8; 8]) -> Value {
+    match class {
+        Class::Uint8Array | Class::Uint8ClampedArray => Value::int32(i32::from(raw[0])),
+        Class::Int8Array => Value::int32(i32::from(raw[0] as i8)),
+        Class::Uint16Array => Value::int32(i32::from(u16::from_le_bytes([raw[0], raw[1]]))),
+        Class::Int16Array => Value::int32(i32::from(i16::from_le_bytes([raw[0], raw[1]]))),
+        Class::Uint32Array => Value::number(f64::from(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))),
+        Class::Int32Array => Value::int32(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
+        Class::Float16Array => {
+            let d = sg_vm::typed::from_half(u16::from_le_bytes([raw[0], raw[1]]));
+            Value::number(if d.is_nan() { f64::NAN } else { d })
+        }
+        Class::Float32Array => {
+            let d = f64::from(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
+            Value::number(if d.is_nan() { f64::NAN } else { d })
+        }
+        Class::Float64Array => {
+            let d = f64::from_le_bytes(raw);
+            Value::number(if d.is_nan() { f64::NAN } else { d })
+        }
+        _ => Value::hole(),
+    }
+}
+
+#[inline(always)]
+fn encode_typed_element(class: Class, value: Value) -> Option<(u32, [u8; 8])> {
+    let shift = numeric_typed_shift(class)?;
+    let mut raw = [0u8; 8];
+    if let Some(i) = value.as_int32() {
+        match class {
+            Class::Uint8Array | Class::Int8Array => raw[0] = i as u8,
+            Class::Uint8ClampedArray => raw[0] = i.clamp(0, 255) as u8,
+            Class::Uint16Array | Class::Int16Array => raw[..2].copy_from_slice(&(i as u16).to_le_bytes()),
+            Class::Uint32Array | Class::Int32Array => raw[..4].copy_from_slice(&i.to_le_bytes()),
+            Class::Float16Array => raw[..2].copy_from_slice(&sg_vm::typed::to_half(f64::from(i)).to_le_bytes()),
+            Class::Float32Array => raw[..4].copy_from_slice(&(i as f32).to_le_bytes()),
+            Class::Float64Array => raw.copy_from_slice(&f64::from(i).to_le_bytes()),
+            _ => return None,
+        }
+        return Some((shift, raw));
+    }
+    let d = match value.kind() {
+        sg_value::Kind::Double => value.as_f64()?,
+        sg_value::Kind::Bool => {
+            if value.as_bool() == Some(true) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        sg_value::Kind::Null => 0.0,
+        sg_value::Kind::Undefined => f64::NAN,
+        _ => return None,
+    };
+    match class {
+        Class::Uint8Array | Class::Int8Array => raw[0] = sg_vm::to_int32(d) as u8,
+        Class::Uint8ClampedArray => raw[0] = d.round_ties_even() as u8,
+        Class::Uint16Array | Class::Int16Array => raw[..2].copy_from_slice(&(sg_vm::to_int32(d) as u16).to_le_bytes()),
+        Class::Uint32Array | Class::Int32Array => raw[..4].copy_from_slice(&sg_vm::to_int32(d).to_le_bytes()),
+        Class::Float16Array => raw[..2].copy_from_slice(&sg_vm::typed::to_half(d).to_le_bytes()),
+        Class::Float32Array => raw[..4].copy_from_slice(&(if d.is_nan() { f32::NAN } else { d as f32 }).to_le_bytes()),
+        Class::Float64Array => raw.copy_from_slice(&(if d.is_nan() { f64::NAN } else { d }).to_le_bytes()),
+        _ => return None,
+    }
+    Some((shift, raw))
+}
 
 #[inline(always)]
 fn class_of_word(word: u64) -> Option<Class> {
@@ -761,8 +859,49 @@ impl HeapStore {
     }
 
     #[inline]
+    pub(crate) fn ic_get_typed_elem_impl(&self, object: Value, index: u32) -> Option<Value> {
+        match self.heap.read_typed_element_raw(
+            object,
+            object::OBJECT_KIND,
+            TYPED_BYTES_SLOT,
+            TYPED_OFFSET_SLOT,
+            TYPED_LENGTH_SLOT,
+            index,
+            |raw| class_of_word(raw).and_then(numeric_typed_shift),
+            slot_count,
+            |v| v.kind() == sg_value::Kind::Undefined,
+        ) {
+            TypedElemAccess::Hit((shape_word, raw)) => {
+                let class = class_of_word(shape_word)?;
+                let v = decode_typed_element(class, raw);
+                (v.kind() != sg_value::Kind::Hole).then_some(v)
+            }
+            TypedElemAccess::OutOfBounds => Some(Value::undefined()),
+            TypedElemAccess::Fallback => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ic_set_typed_elem_impl(&self, object: Value, index: u32, value: Value) -> bool {
+        match self.heap.write_typed_element_raw(
+            object,
+            object::OBJECT_KIND,
+            TYPED_BYTES_SLOT,
+            TYPED_OFFSET_SLOT,
+            TYPED_LENGTH_SLOT,
+            index,
+            |raw| class_of_word(raw).and_then(|class| encode_typed_element(class, value)),
+            slot_count,
+            |v| v.kind() == sg_value::Kind::Undefined,
+        ) {
+            TypedElemAccess::Hit(()) | TypedElemAccess::OutOfBounds => true,
+            TypedElemAccess::Fallback => false,
+        }
+    }
+
+    #[inline]
     pub(crate) fn ic_get_elem_impl(&self, object: Value, index: u32) -> Option<Value> {
-        self.heap.read_dense_element(
+        if let Some(v) = self.heap.read_dense_element(
             object,
             object::OBJECT_KIND,
             ELEMENTS_SLOT,
@@ -770,12 +909,18 @@ impl HeapStore {
             Value::hole(),
             elem_len_of,
             |raw| matches!(class_of_word(raw), Some(Class::Array | Class::Ordinary)),
-        )
+        ) {
+            return Some(v);
+        }
+        if sg_vm::typed_elem_ic_enabled() {
+            return self.ic_get_typed_elem_impl(object, index);
+        }
+        None
     }
 
     #[inline]
     pub(crate) fn ic_set_elem_impl(&self, object: Value, index: u32, value: Value) -> bool {
-        self.heap.write_dense_element(
+        if self.heap.write_dense_element(
             object,
             object::OBJECT_KIND,
             ELEMENTS_SLOT,
@@ -784,7 +929,13 @@ impl HeapStore {
             Value::hole(),
             elem_len_of,
             |raw| matches!(class_of_word(raw), Some(Class::Array | Class::Ordinary)),
-        )
+        ) {
+            return true;
+        }
+        if sg_vm::typed_elem_ic_enabled() {
+            return self.ic_set_typed_elem_impl(object, index, value);
+        }
+        false
     }
 
     pub(crate) fn ic_plan_elem_impl(&self, object: Value) -> Option<PropIc> {
@@ -793,19 +944,31 @@ impl HeapStore {
         }
         let shape_word = self.heap.shape_of(object)?;
         let class = class_of_word(shape_word)?;
-        if !matches!(class, Class::Array | Class::Ordinary) {
-            return None;
+        if matches!(class, Class::Array | Class::Ordinary) {
+            return Some(PropIc {
+                shape: shape_word as u32,
+                p1_shape: 0,
+                to_shape: 0,
+                slot: 0,
+                kind: IC_ELEM_DENSE,
+                flags: 0,
+                hops: 0,
+                _pad: 0,
+            });
         }
-        Some(PropIc {
-            shape: shape_word as u32,
-            p1_shape: 0,
-            to_shape: 0,
-            slot: 0,
-            kind: IC_ELEM_DENSE,
-            flags: 0,
-            hops: 0,
-            _pad: 0,
-        })
+        if sg_vm::typed_elem_ic_enabled() && numeric_typed_shift(class).is_some() {
+            return Some(PropIc {
+                shape: shape_word as u32,
+                p1_shape: 0,
+                to_shape: 0,
+                slot: 0,
+                kind: IC_ELEM_TYPED,
+                flags: class as u8,
+                hops: 0,
+                _pad: 0,
+            });
+        }
+        None
     }
 
     #[inline(always)]

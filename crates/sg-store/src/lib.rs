@@ -1143,6 +1143,10 @@ impl Store for HeapStore {
     fn ic_get_elem(&self, object: Value, index: u32) -> Option<Value> { self.ic_get_elem_impl(object, index) }
     #[inline]
     fn ic_set_elem(&self, object: Value, index: u32, value: Value) -> bool { self.ic_set_elem_impl(object, index, value) }
+    #[inline]
+    fn ic_get_typed_elem(&self, object: Value, index: u32) -> Option<Value> { self.ic_get_typed_elem_impl(object, index) }
+    #[inline]
+    fn ic_set_typed_elem(&self, object: Value, index: u32, value: Value) -> bool { self.ic_set_typed_elem_impl(object, index, value) }
     fn ic_plan_elem(&self, object: Value) -> Option<PropIc> { self.ic_plan_elem_impl(object) }
     #[inline]
     fn ic_get_keyed(&self, object: Value, key: Value, ic: PropIc) -> Option<Value> { self.ic_get_keyed_impl(object, key, ic) }

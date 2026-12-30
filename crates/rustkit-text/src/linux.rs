@@ -33,8 +33,9 @@ pub struct LinuxTextBackend {
     ft_library: Library,
     /// Fontconfig handle
     fontconfig: Fontconfig,
-    /// Cache of loaded faces
-    face_cache: HashMap<String, freetype::Face>,
+    /// Cache of loaded faces, keyed by family name (`&str` lookup with zero heap allocation)
+    /// and a small per-family list of `(weight, style)` entries.
+    face_cache: HashMap<String, Vec<CachedFace>>,
     /// Default font size
     default_size: f32,
     /// Candidate name -> installed family (None = not installed).
@@ -45,10 +46,30 @@ pub struct LinuxTextBackend {
     /// (char, emoji presentation) -> installed family that covers it, for chars the requested
     /// face lacks (None = nothing installed covers it).
     fallback_cache: HashMap<(char, bool), Option<String>>,
-    /// Face key -> its variable-axis pin (None = no weight or optical-size axis).
-    face_axes: HashMap<String, Option<AxisPin>>,
-    /// Face key -> HarfBuzz face over the same bytes (None = unparsable).
-    hb_cache: HashMap<String, Option<Rc<HbFace>>>,
+    /// Reusable char scratch buffer for `advance_widths_with_fallbacks`.
+    chars_scratch: Vec<char>,
+}
+
+/// Cached FreeType face, variable-axis pin, last applied size, and lazy HarfBuzz face.
+struct CachedFace {
+    weight: u32,
+    style: u8,
+    face: freetype::Face,
+    pin: Option<AxisPin>,
+    /// Last `size.to_bits()` applied via `FT_Set_Char_Size` / `FT_Select_Size` / `opsz`,
+    /// or `None` before first sizing.
+    sized_bits: Option<u32>,
+    /// Lazily constructed HarfBuzz face (`None` = not yet attempted, `Some(None)` = unparsable).
+    hb: Option<Option<Rc<HbFace>>>,
+}
+
+#[inline(always)]
+fn style_tag(style: FontStyle) -> u8 {
+    match style {
+        FontStyle::Normal => 0,
+        FontStyle::Italic => 1,
+        FontStyle::Oblique => 2,
+    }
 }
 
 /// A variable face's pinned axes: the full FreeType design-coordinate vector
@@ -68,10 +89,32 @@ impl AxisPin {
     }
 }
 
+/// Reusable shaping scratch buffers and cached OpenType shape plans for one [`HbFace`].
+struct HbScratch {
+    starts: Vec<u32>,
+    text: String,
+    buffer: Option<rustybuzz::UnicodeBuffer>,
+    plans: HashMap<(rustybuzz::Direction, Option<rustybuzz::Script>), rustybuzz::ShapePlan>,
+    posed_opsz_bits: Option<u32>,
+}
+
+impl Default for HbScratch {
+    fn default() -> Self {
+        Self {
+            starts: Vec::new(),
+            text: String::new(),
+            buffer: None,
+            plans: HashMap::new(),
+            posed_opsz_bits: None,
+        }
+    }
+}
+
 /// A HarfBuzz face together with the font bytes it borrows.
 struct HbFace {
     // Declared first so it drops before the bytes it points into.
     face: RefCell<rustybuzz::Face<'static>>,
+    scratch: RefCell<HbScratch>,
     pin: Option<AxisPin>,
     _data: Arc<Vec<u8>>,
 }
@@ -81,20 +124,41 @@ impl HbFace {
         // SAFETY: `data` is a heap allocation owned by this struct and never
         // mutated, so the slice outlives `face`.
         let slice: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(data.as_slice()) };
-        let face = rustybuzz::Face::from_slice(slice, 0)?;
-        Some(Self { face: RefCell::new(face), pin, _data: data })
+        let mut face = rustybuzz::Face::from_slice(slice, 0)?;
+        if let Some(pin) = &pin {
+            if pin.opsz.is_none() {
+                if let Some(w) = pin.wght {
+                    let vars = [rustybuzz::Variation {
+                        tag: rustybuzz::ttf_parser::Tag::from_bytes(b"wght"),
+                        value: w,
+                    }];
+                    face.set_variations(&vars);
+                }
+            }
+        }
+        Some(Self {
+            face: RefCell::new(face),
+            scratch: RefCell::new(HbScratch::default()),
+            pin,
+            _data: data,
+        })
     }
 
-    fn pose(&self, size: f32) {
+    fn pose(&self, size: f32, scratch: &mut HbScratch) {
         let Some(pin) = &self.pin else { return };
-        let mut vars = Vec::new();
+        let Some(o) = pin.opsz_value(size) else { return };
+        let bits = o.to_bits();
+        if scratch.posed_opsz_bits == Some(bits) {
+            return;
+        }
+        let mut vars = Vec::with_capacity(2);
         if let Some(w) = pin.wght {
             vars.push(rustybuzz::Variation { tag: rustybuzz::ttf_parser::Tag::from_bytes(b"wght"), value: w });
         }
-        if let Some(o) = pin.opsz_value(size) {
-            vars.push(rustybuzz::Variation { tag: rustybuzz::ttf_parser::Tag::from_bytes(b"opsz"), value: o });
-        }
+        vars.push(rustybuzz::Variation { tag: rustybuzz::ttf_parser::Tag::from_bytes(b"opsz"), value: o });
         self.face.borrow_mut().set_variations(&vars);
+        scratch.posed_opsz_bits = Some(bits);
+        scratch.plans.clear();
     }
 }
 
@@ -106,19 +170,6 @@ fn sfnt_bytes(data: &[u8]) -> Vec<u8> {
         _ => None,
     };
     decoded.unwrap_or_else(|| data.to_vec())
-}
-
-fn face_key(descriptor: &FontDescriptor) -> String {
-    format!(
-        "{}:{}:{}",
-        descriptor.family,
-        descriptor.weight.0,
-        match descriptor.style {
-            FontStyle::Normal => "n",
-            FontStyle::Italic => "i",
-            FontStyle::Oblique => "o",
-        }
-    )
 }
 
 impl LinuxTextBackend {
@@ -142,8 +193,7 @@ impl LinuxTextBackend {
             family_cache: HashMap::new(),
             webfont_generation: crate::webfonts::generation(),
             fallback_cache: HashMap::new(),
-            face_axes: HashMap::new(),
-            hb_cache: HashMap::new(),
+            chars_scratch: Vec::new(),
         })
     }
 
@@ -153,8 +203,6 @@ impl LinuxTextBackend {
             self.face_cache.clear();
             self.family_cache.clear();
             self.fallback_cache.clear();
-            self.face_axes.clear();
-            self.hb_cache.clear();
             self.webfont_generation = generation;
         }
     }
@@ -180,60 +228,85 @@ impl LinuxTextBackend {
             })
     }
 
-    /// Get or load a FreeType face.
-    fn get_face(&mut self, descriptor: &FontDescriptor) -> Result<&freetype::Face, TextError> {
-        let key = face_key(descriptor);
-
+    /// Ensure a FreeType face is loaded in `face_cache` without applying char size.
+    /// Zero heap allocation on cache hit (`&str` family lookup).
+    fn ensure_face(&mut self, descriptor: &FontDescriptor) -> Result<&mut CachedFace, TextError> {
         self.sync_webfonts();
-        if !self.face_cache.contains_key(&key) {
-            let italic = !matches!(descriptor.style, FontStyle::Normal);
-            let web = crate::webfonts::lookup_data(&descriptor.family, descriptor.weight.0 as u16, italic);
-            let is_web = web.is_some();
-            let face = match web {
-                Some(data) => self
-                    .ft_library
-                    .new_memory_face((*data).clone(), 0)
-                    .map_err(|e| TextError::FontNotFound(format!("Failed to load web font: {:?}", e)))?,
-                None => {
-                    let path = self.find_font(descriptor)?;
-                    self.ft_library
-                        .new_face(&path, 0)
-                        .map_err(|e| TextError::FontNotFound(format!("Failed to load font: {:?}", e)))?
-                }
-            };
-            let pinned = apply_weight_axis(&face, descriptor.weight.0 as f32, descriptor.size, !is_web);
-            self.face_axes.insert(key.clone(), pinned);
-            self.face_cache.insert(key.clone(), face);
-        }
-
-        // The cache key omits the size (one face per family/weight/style), so
-        // the size must be applied on every fetch: applying it only at load
-        // pinned every later request to whichever size asked first.
-        let face = self.face_cache.get(&key).unwrap();
-        if let Some(Some(pin)) = self.face_axes.get(&key) {
-            if let Some((idx, lo, hi)) = pin.opsz {
-                let mut coords = pin.coords.clone();
-                coords[idx] = ((descriptor.size * 65536.0) as freetype::ffi::FT_Fixed).clamp(lo, hi);
-                let raw = face.raw() as *const freetype::ffi::FT_FaceRec as freetype::ffi::FT_Face;
-                unsafe { freetype::ffi::FT_Set_Var_Design_Coordinates(raw, coords.len() as u32, coords.as_ptr()) };
+        let weight = descriptor.weight.0;
+        let stag = style_tag(descriptor.style);
+        let found_idx = self
+            .face_cache
+            .get(descriptor.family.as_str())
+            .and_then(|list| list.iter().position(|e| e.weight == weight && e.style == stag));
+        let idx = match found_idx {
+            Some(idx) => idx,
+            None => {
+                let italic = !matches!(descriptor.style, FontStyle::Normal);
+                let web = crate::webfonts::lookup_data(&descriptor.family, weight as u16, italic);
+                let is_web = web.is_some();
+                let face = match web {
+                    Some(data) => self
+                        .ft_library
+                        .new_memory_face((*data).clone(), 0)
+                        .map_err(|e| TextError::FontNotFound(format!("Failed to load web font: {:?}", e)))?,
+                    None => {
+                        let path = self.find_font(descriptor)?;
+                        self.ft_library
+                            .new_face(&path, 0)
+                            .map_err(|e| TextError::FontNotFound(format!("Failed to load font: {:?}", e)))?
+                    }
+                };
+                let pin = apply_weight_axis(&face, weight as f32, descriptor.size, !is_web);
+                let list = self.face_cache.entry(descriptor.family.clone()).or_default();
+                let idx = list.len();
+                list.push(CachedFace {
+                    weight,
+                    style: stag,
+                    face,
+                    pin,
+                    sized_bits: None,
+                    hb: None,
+                });
+                idx
             }
-        }
-        if face.has_fixed_sizes() && !face.is_scalable() {
-            // Bitmap-strike fonts (Noto Color Emoji) cannot be sized: pick the
-            // strike and let callers scale by `fixed_strike_scale`.
-            let raw = face.raw() as *const freetype::ffi::FT_FaceRec as freetype::ffi::FT_Face;
-            unsafe { freetype::ffi::FT_Select_Size(raw, 0) };
-        } else {
-            face.set_char_size(
-                (descriptor.size * 64.0) as isize, // width in 1/64 points
-                (descriptor.size * 64.0) as isize, // height in 1/64 points
-                72,                                 // horizontal DPI
-                72,                                 // vertical DPI
-            )
-            .map_err(|e| TextError::ShapingFailed(format!("Failed to set char size: {:?}", e)))?;
-        }
+        };
+        Ok(&mut self.face_cache.get_mut(descriptor.family.as_str()).unwrap()[idx])
+    }
 
-        Ok(face)
+    /// Get or load a FreeType face sized to `descriptor.size`, skipping redundant
+    /// `FT_Set_Char_Size` / `FT_Select_Size` / `opsz` calls when the cached size already matches.
+    fn get_face(&mut self, descriptor: &FontDescriptor) -> Result<&freetype::Face, TextError> {
+        let size = descriptor.size;
+        let size_bits = size.to_bits();
+        let entry = self.ensure_face(descriptor)?;
+        if entry.sized_bits != Some(size_bits) {
+            if let Some(pin) = &entry.pin {
+                if let Some((idx, lo, hi)) = pin.opsz {
+                    let mut coords = pin.coords.clone();
+                    coords[idx] = ((size * 65536.0) as freetype::ffi::FT_Fixed).clamp(lo, hi);
+                    let raw = entry.face.raw() as *const freetype::ffi::FT_FaceRec as freetype::ffi::FT_Face;
+                    unsafe { freetype::ffi::FT_Set_Var_Design_Coordinates(raw, coords.len() as u32, coords.as_ptr()) };
+                }
+            }
+            if entry.face.has_fixed_sizes() && !entry.face.is_scalable() {
+                // Bitmap-strike fonts (Noto Color Emoji) cannot be sized: pick the
+                // strike and let callers scale by `fixed_strike_scale`.
+                let raw = entry.face.raw() as *const freetype::ffi::FT_FaceRec as freetype::ffi::FT_Face;
+                unsafe { freetype::ffi::FT_Select_Size(raw, 0) };
+            } else {
+                entry
+                    .face
+                    .set_char_size(
+                        (size * 64.0) as isize, // width in 1/64 points
+                        (size * 64.0) as isize, // height in 1/64 points
+                        72,                     // horizontal DPI
+                        72,                     // vertical DPI
+                    )
+                    .map_err(|e| TextError::ShapingFailed(format!("Failed to set char size: {:?}", e)))?;
+            }
+            entry.sized_bits = Some(size_bits);
+        }
+        Ok(&entry.face)
     }
 }
 
@@ -292,30 +365,43 @@ fn hhea_metrics(face: &freetype::Face) -> Option<(f32, f32, f32, f32)> {
 
 /// Shape `run` and write each cluster's advance onto its first char.
 /// Ligatures are off so the one-glyph-per-char painting stays consistent.
+/// Reuses `HbFace`'s cached `ShapePlan` and `UnicodeBuffer` across calls.
 fn shape_run(hb: &HbFace, run: &[char], size: f32, out: &mut [f32]) {
     use rustybuzz::ttf_parser::Tag;
-    let mut starts = Vec::with_capacity(run.len());
-    let mut text = String::with_capacity(run.len());
+    let mut scratch_guard = hb.scratch.borrow_mut();
+    let scratch = &mut *scratch_guard;
+    scratch.starts.clear();
+    scratch.text.clear();
+    scratch.starts.reserve(run.len());
+    scratch.text.reserve(run.len());
     for &c in run {
-        starts.push(text.len() as u32);
-        text.push(c);
+        scratch.starts.push(scratch.text.len() as u32);
+        scratch.text.push(c);
     }
-    let mut buf = rustybuzz::UnicodeBuffer::new();
-    buf.push_str(&text);
+    let mut buf = scratch.buffer.take().unwrap_or_else(rustybuzz::UnicodeBuffer::new);
+    buf.push_str(&scratch.text);
     buf.guess_segment_properties();
-    let features = [
-        rustybuzz::Feature::new(Tag::from_bytes(b"liga"), 0, ..),
-        rustybuzz::Feature::new(Tag::from_bytes(b"clig"), 0, ..),
-    ];
-    hb.pose(size);
+    hb.pose(size, scratch);
+    let direction = buf.direction();
+    let raw_script = buf.script();
+    let script_opt = (raw_script != rustybuzz::script::UNKNOWN).then_some(raw_script);
     let face = hb.face.borrow();
-    let shaped = rustybuzz::shape(&face, &features, buf);
+    let plan = scratch.plans.entry((direction, script_opt)).or_insert_with(|| {
+        let features = [
+            rustybuzz::Feature::new(Tag::from_bytes(b"liga"), 0, ..),
+            rustybuzz::Feature::new(Tag::from_bytes(b"clig"), 0, ..),
+        ];
+        rustybuzz::ShapePlan::new(&face, direction, script_opt, None, &features)
+    });
+    let shaped = rustybuzz::shape_with_plan(&face, plan, buf);
     let scale = size / face.units_per_em() as f32;
+    let starts = &scratch.starts;
     for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
         if let Ok(k) = starts.binary_search(&info.cluster) {
             out[k] += pos.x_advance as f32 * scale;
         }
     }
+    scratch.buffer = Some(shaped.clear());
 }
 
 /// Zero-width format characters that must not take a glyph or an advance.
@@ -680,11 +766,13 @@ impl LinuxTextBackend {
 
     /// HarfBuzz face for a descriptor, built from the same bytes FreeType loads.
     fn hb_face(&mut self, descriptor: &FontDescriptor) -> Option<Rc<HbFace>> {
-        self.get_face(descriptor).ok()?;
-        let key = face_key(descriptor);
-        if let Some(hit) = self.hb_cache.get(&key) {
-            return hit.clone();
-        }
+        let pin = {
+            let entry = self.ensure_face(descriptor).ok()?;
+            if let Some(cached) = &entry.hb {
+                return cached.clone();
+            }
+            entry.pin.clone()
+        };
         let italic = !matches!(descriptor.style, FontStyle::Normal);
         let data = match crate::webfonts::lookup_data(&descriptor.family, descriptor.weight.0 as u16, italic) {
             Some(d) => Some(Arc::new(sfnt_bytes(&d))),
@@ -694,9 +782,10 @@ impl LinuxTextBackend {
                 .and_then(|p| std::fs::read(p).ok())
                 .map(Arc::new),
         };
-        let pin = self.face_axes.get(&key).cloned().flatten();
         let built = data.and_then(|d| HbFace::new(d, pin)).map(Rc::new);
-        self.hb_cache.insert(key, built.clone());
+        if let Ok(entry) = self.ensure_face(descriptor) {
+            entry.hb = Some(built.clone());
+        }
         built
     }
 
@@ -710,8 +799,36 @@ impl LinuxTextBackend {
         text: &str,
         descriptor: &FontDescriptor,
     ) -> Result<Vec<f32>, TextError> {
-        let chars: Vec<char> = text.chars().collect();
+        self.advance_widths_with_fallbacks(text, descriptor).map(|(adv, _)| adv)
+    }
+
+    /// Like [`Self::advance_widths`], and also returns the distinct fallback family names
+    /// (different from `descriptor.family`) actually used by non-whitespace, non-zero-width
+    /// characters so layout can compute fallback line metrics in a single pass.
+    pub fn advance_widths_with_fallbacks(
+        &mut self,
+        text: &str,
+        descriptor: &FontDescriptor,
+    ) -> Result<(Vec<f32>, Vec<String>), TextError> {
+        if text.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut chars = std::mem::take(&mut self.chars_scratch);
+        chars.clear();
+        chars.extend(text.chars());
+        let res = self.advance_widths_chars(&chars, descriptor);
+        self.chars_scratch = chars;
+        res
+    }
+
+    fn advance_widths_chars(
+        &mut self,
+        chars: &[char],
+        descriptor: &FontDescriptor,
+    ) -> Result<(Vec<f32>, Vec<String>), TextError> {
         let mut out = vec![0.0f32; chars.len()];
+        let mut used_fallbacks: Vec<String> = Vec::new();
+        let mut primary_ready: Option<(bool, Option<Rc<HbFace>>)> = None;
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
@@ -719,12 +836,78 @@ impl LinuxTextBackend {
                 i += 1;
                 continue;
             }
+            let (primary_fixed, primary_hb) = match &primary_ready {
+                Some(pair) => (pair.0, pair.1.clone()),
+                None => {
+                    let fixed = {
+                        let entry = self.ensure_face(descriptor)?;
+                        entry.face.has_fixed_sizes() && !entry.face.is_scalable()
+                    };
+                    let hb = if fixed { None } else { self.hb_face(descriptor) };
+                    primary_ready = Some((fixed, hb.clone()));
+                    (fixed, hb)
+                }
+            };
+
+            // Fast path: check primary face cmap directly without per-char HashMap/format!/FT_Set_Char_Size.
+            let primary_run_end = {
+                let entry = self.ensure_face(descriptor)?;
+                if entry.face.get_char_index(c as usize).is_ok() {
+                    if primary_fixed {
+                        Some(i + 1)
+                    } else {
+                        let mut j = i + 1;
+                        while j < chars.len()
+                            && !is_zero_width(chars[j])
+                            && entry.face.get_char_index(chars[j] as usize).is_ok()
+                        {
+                            j += 1;
+                        }
+                        Some(j)
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(j) = primary_run_end {
+                if primary_fixed {
+                    let face = self.get_face(descriptor)?;
+                    face.load_char(c as usize, freetype::face::LoadFlag::DEFAULT)
+                        .map_err(|e| TextError::ShapingFailed(format!("load_char {c:?}: {e:?}")))?;
+                    let g = face.glyph();
+                    let adv = g.advance().x as f32 / 64.0;
+                    out[i] = adv * fixed_strike_scale(face, descriptor.size);
+                } else if let Some(hb) = primary_hb {
+                    shape_run(&hb, &chars[i..j], descriptor.size, &mut out[i..j]);
+                } else {
+                    let face = self.get_face(descriptor)?;
+                    for k in i..j {
+                        face.load_char(
+                            chars[k] as usize,
+                            freetype::face::LoadFlag::NO_HINTING | freetype::face::LoadFlag::NO_BITMAP,
+                        )
+                        .map_err(|e| TextError::ShapingFailed(format!("load_char {:?}: {e:?}", chars[k])))?;
+                        out[k] = face.glyph().linear_hori_advance() as f32 / 65536.0;
+                    }
+                }
+                i = j;
+                continue;
+            }
+
+            // Fallback / .notdef path: primary face lacks `c`.
             let src = self.source_descriptor_varied(c, crate::Variation::after(chars.get(i + 1).copied()), descriptor);
             let fixed = {
-                let face = self.get_face(&src)?;
-                face.has_fixed_sizes() && !face.is_scalable()
+                let entry = self.ensure_face(&src)?;
+                entry.face.has_fixed_sizes() && !entry.face.is_scalable()
             };
             if fixed {
+                if !c.is_whitespace()
+                    && src.family != descriptor.family
+                    && !used_fallbacks.iter().any(|f| f == &src.family)
+                {
+                    used_fallbacks.push(src.family.clone());
+                }
                 let face = self.get_face(&src)?;
                 face.load_char(c as usize, freetype::face::LoadFlag::DEFAULT)
                     .map_err(|e| TextError::ShapingFailed(format!("load_char {c:?}: {e:?}")))?;
@@ -737,11 +920,21 @@ impl LinuxTextBackend {
                 continue;
             }
             let mut j = i + 1;
+            let mut saw_non_ws = !c.is_whitespace();
             while j < chars.len()
                 && !is_zero_width(chars[j])
                 && self.source_descriptor_varied(chars[j], crate::Variation::after(chars.get(j + 1).copied()), descriptor).family == src.family
             {
+                if !chars[j].is_whitespace() {
+                    saw_non_ws = true;
+                }
                 j += 1;
+            }
+            if saw_non_ws
+                && src.family != descriptor.family
+                && !used_fallbacks.iter().any(|f| f == &src.family)
+            {
+                used_fallbacks.push(src.family.clone());
             }
             match self.hb_face(&src) {
                 Some(hb) => shape_run(&hb, &chars[i..j], src.size, &mut out[i..j]),
@@ -759,12 +952,12 @@ impl LinuxTextBackend {
             }
             i = j;
         }
-        Ok(out)
+        Ok((out, used_fallbacks))
     }
 
     fn has_glyph(&mut self, descriptor: &FontDescriptor, ch: char) -> bool {
-        self.get_face(descriptor)
-            .map(|f| f.get_char_index(ch as usize).is_ok())
+        self.ensure_face(descriptor)
+            .map(|e| e.face.get_char_index(ch as usize).is_ok())
             .unwrap_or(false)
     }
 
@@ -1368,5 +1561,71 @@ mod weight_tests {
         let (rgba, w, h, ..) = b.rasterize_color_glyph('\u{1F600}', &d).expect("color glyph");
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         assert!(rgba.chunks(4).any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn cached_plan_and_single_pass_fallbacks_match_uncached_shaping() {
+        let mut b = LinuxTextBackend::new().unwrap();
+        let primary = b.resolve_family(["Liberation Sans", "sans-serif"]);
+        let d16 = desc(&primary, 16.0, 400);
+        let d24 = desc(&primary, 24.0, 400);
+        let d16_bold = desc(&primary, 16.0, 700);
+
+        // 1. Pure Latin prose (zero fallbacks) across multiple sizes, scripts, and punctuation-only runs
+        //    must produce identical widths on repeated cached-plan / reused-buffer calls.
+        let samples = [
+            "AVATAR WA To Tr Ly ffl quick brown fox jumps over the lazy dog 0123456789.",
+            "1234567890 !@#$%^&*()",
+            "Привет мир — кириллица",
+            "Hello\u{200B}World",
+            "",
+        ];
+        for text in samples {
+            let (first, fb1) = b.advance_widths_with_fallbacks(text, &d16).unwrap();
+            let (second, fb2) = b.advance_widths_with_fallbacks(text, &d16).unwrap();
+            assert_eq!(first, second, "cached ShapePlan/buffer diverged on {text:?}");
+            assert_eq!(fb1, fb2, "fallback list diverged on {text:?}");
+            if text.is_ascii() {
+                assert!(fb1.is_empty(), "ASCII prose should have no fallbacks: {fb1:?}");
+            }
+            // Cross-check against fresh backend instance.
+            let mut fresh = LinuxTextBackend::new().unwrap();
+            let (fresh_adv, fresh_fb) = fresh.advance_widths_with_fallbacks(text, &d16).unwrap();
+            assert_eq!(first, fresh_adv, "cached backend diverged from fresh backend on {text:?}");
+            assert_eq!(fb1, fresh_fb);
+        }
+
+        // 2. Interleaved sizes and weights reuse faces cleanly without stale FT_Set_Char_Size state.
+        let w16_a: f32 = b.advance_widths("TipTap Editor", &d16).unwrap().iter().sum();
+        let w24: f32 = b.advance_widths("TipTap Editor", &d24).unwrap().iter().sum();
+        let w16_bold: f32 = b.advance_widths("TipTap Editor", &d16_bold).unwrap().iter().sum();
+        let w16_b: f32 = b.advance_widths("TipTap Editor", &d16).unwrap().iter().sum();
+        assert!((w16_a - w16_b).abs() < 1e-4, "size switch corrupted 16px width: {w16_a} vs {w16_b}");
+        assert!((w24 / w16_a - 1.5).abs() < 0.02, "24px/16px ratio unexpected: {w24} / {w16_a}");
+        assert!(w16_bold > 0.0);
+
+        // 3. Mixed primary + fallback emoji + variation selector records the exact fallback family set.
+        if !b.has_glyph(&d16, '\u{1F600}') && b.resolve_family(["Noto Color Emoji"]).contains("Emoji") {
+            let text = "Hi \u{1F600} there \u{23F1}\u{FE0F}!";
+            let (adv, fbs) = b.advance_widths_with_fallbacks(text, &d16).unwrap();
+            assert_eq!(adv.len(), text.chars().count());
+            assert!(
+                fbs.iter().any(|f| f.contains("Emoji")),
+                "expected emoji fallback family in {fbs:?}"
+            );
+            // Verify fallback set matches per-char `source_descriptor_varied`.
+            let chars: Vec<char> = text.chars().collect();
+            let mut expected = Vec::new();
+            for (i, &c) in chars.iter().enumerate() {
+                if c.is_whitespace() || is_zero_width(c) {
+                    continue;
+                }
+                let src = b.source_descriptor_varied(c, crate::Variation::after(chars.get(i + 1).copied()), &d16);
+                if src.family != d16.family && !expected.contains(&src.family) {
+                    expected.push(src.family);
+                }
+            }
+            assert_eq!(fbs, expected);
+        }
     }
 }

@@ -3695,23 +3695,14 @@ impl TextShaper {
                 },
                 size,
             };
-            let advances = backend.advance_widths(text, &descriptor).ok()?;
+            let (advances, used_fallbacks) = backend.advance_widths_with_fallbacks(text, &descriptor).ok()?;
             let lines = backend.line_metrics(&descriptor).ok()?;
             // The union of the extents (ascent, descent, line gap) of the fallback faces this run
             // draws characters from, as on macOS: Blink unites every used fallback face into the
             // line box under `line-height: normal` (NGInlineBoxState::AccumulateUsedFonts).
             let mut fallback: Option<(f32, f32, f32)> = None;
-            let chars: Vec<char> = text.chars().collect();
-            for (i, &c) in chars.iter().enumerate() {
-                if c.is_whitespace() || matches!(c as u32, 0x200B..=0x200D | 0xFE00..=0xFE0F | 0x2060) {
-                    continue;
-                }
-                // The selector after the character decides its face, as for its advance.
-                let variation = rustkit_text::Variation::after(chars.get(i + 1).copied());
-                let src = backend.source_descriptor_varied(c, variation, &descriptor);
-                if src.family == descriptor.family {
-                    continue;
-                }
+            for fb_family in used_fallbacks {
+                let src = FontDescriptor { family: fb_family, ..descriptor.clone() };
                 if let Ok((a, d, g)) = backend.line_metrics(&src) {
                     fallback = Some(match fallback {
                         Some((fa, fd, fg)) => (fa.max(a), fd.max(d), fg.max(g)),

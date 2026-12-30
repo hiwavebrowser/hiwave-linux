@@ -1341,7 +1341,9 @@ impl Engine {
         copy_all_paint(Rc::make_mut(&mut laid), &fresh);
         // Kept as `lay_out_document` keeps a build's tree: nothing animates (checked above).
         if view.lay.want_script_unlaid.get() {
-            view.lay.script_unlaid_animated.set(false);
+            view.lay.script_unlaid_animated_nodes.borrow_mut().clear();
+            view.lay.script_unlaid_svg_animated.set(false);
+            view.lay.script_unlaid_anim_controls.set(view.lay.animations.borrow().control_generation);
             view.lay.script_unlaid_generation.set(view.lay.animated.borrow().generation);
             view.lay.script_unlaid_images.set(images);
             view.lay.script_unlaid_serial.set(view.lay.script_unlaid_serial.get() + 1);

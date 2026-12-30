@@ -7,7 +7,7 @@ use super::{
 };
 use crate::arm64::*;
 use crate::{
-    JitHelpers, PropIc, PropIcSlot, IC_ARRAY_LENGTH, IC_ELEM_DENSE, IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE,
+    JitHelpers, PropIc, PropIcSlot, IC_ARRAY_LENGTH, IC_ELEM_DENSE, IC_ELEM_TYPED, IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE,
     IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW, IC_OWN_INLINE, IC_OWN_OVERFLOW, IC_PROTO_DATA, IC_PROTO_GETTER,
     IC_PROTO_MISSING, IC_PROTO_SETTER, IC_TRANSITION_INLINE, IC_TRANSITION_OVERFLOW, IC_WAYS,
 };
@@ -452,6 +452,7 @@ fn emit_get_elem(a: &mut Asm, pc: usize, d: u8, o: u8, k: u8, fb: u16, epilogue:
     let dense_probe = a.label();
     let dense_next = a.label();
     let dense_hit = a.label();
+    let typed_hit = a.label();
     let str_probe = a.label();
     let str_next = a.label();
     let str_hit = a.label();
@@ -477,16 +478,30 @@ fn emit_get_elem(a: &mut Asm, pc: usize, d: u8, o: u8, k: u8, fb: u16, epilogue:
     a.bind(dense_probe);
     a.ldrb(W13, X10, offset_of!(PropIc, kind) as u32);
     a.cbz_w(W13, slow);
-    a.cmp_w_imm(W13, u16::from(IC_ELEM_DENSE));
-    a.b_cond(Cond::Ne, dense_next);
     a.ldr_w(W11, X10, offset_of!(PropIc, shape) as u32);
     a.cmp_w(W12, W11);
+    a.b_cond(Cond::Ne, dense_next);
+    a.cmp_w_imm(W13, u16::from(IC_ELEM_DENSE));
     a.b_cond(Cond::Eq, dense_hit);
+    a.cmp_w_imm(W13, u16::from(IC_ELEM_TYPED));
+    a.b_cond(Cond::Eq, typed_hit);
     a.bind(dense_next);
     a.subs_w_imm(W8, W8, 1);
     a.b_cond(Cond::Eq, slow);
     a.add_x_imm(X10, X10, std::mem::size_of::<PropIc>() as u16);
     a.b(dense_probe);
+
+    a.bind(typed_hit);
+    a.mov_x(X2, X1);
+    a.mov_x(X1, X0);
+    a.mov_x(X0, X20);
+    a.ldr_x(X16, X26, offset_of!(JitHelpers, get_typed_elem) as u32);
+    a.blr(X16);
+    a.mov_imm64(X15, T_HOLE);
+    a.cmp_x(X0, X15);
+    a.b_cond(Cond::Eq, slow);
+    a.str_x(X0, X19, u32::from(d) * 8);
+    a.b(done);
 
     a.bind(dense_hit);
     a.ldr_x(X11, X9, OFF_ELEMENTS);
@@ -575,6 +590,7 @@ fn emit_set_elem(a: &mut Asm, pc: usize, o: u8, k: u8, ra: u8, fb: u16, strict: 
     let dense_probe = a.label();
     let dense_next = a.label();
     let dense_hit = a.label();
+    let typed_hit = a.label();
     let str_probe = a.label();
     let str_next = a.label();
     let str_hit = a.label();
@@ -600,16 +616,28 @@ fn emit_set_elem(a: &mut Asm, pc: usize, o: u8, k: u8, ra: u8, fb: u16, strict: 
     a.bind(dense_probe);
     a.ldrb(W13, X10, offset_of!(PropIc, kind) as u32);
     a.cbz_w(W13, slow);
-    a.cmp_w_imm(W13, u16::from(IC_ELEM_DENSE));
-    a.b_cond(Cond::Ne, dense_next);
     a.ldr_w(W11, X10, offset_of!(PropIc, shape) as u32);
     a.cmp_w(W12, W11);
+    a.b_cond(Cond::Ne, dense_next);
+    a.cmp_w_imm(W13, u16::from(IC_ELEM_DENSE));
     a.b_cond(Cond::Eq, dense_hit);
+    a.cmp_w_imm(W13, u16::from(IC_ELEM_TYPED));
+    a.b_cond(Cond::Eq, typed_hit);
     a.bind(dense_next);
     a.subs_w_imm(W8, W8, 1);
     a.b_cond(Cond::Eq, slow);
     a.add_x_imm(X10, X10, std::mem::size_of::<PropIc>() as u16);
     a.b(dense_probe);
+
+    a.bind(typed_hit);
+    a.mov_x(X2, X1);
+    a.mov_x(X1, X0);
+    a.mov_x(X0, X20);
+    a.ldr_x(X3, X19, u32::from(ra) * 8);
+    a.ldr_x(X16, X26, offset_of!(JitHelpers, set_typed_elem) as u32);
+    a.blr(X16);
+    a.cbnz_w(W0, slow);
+    a.b(done);
 
     a.bind(dense_hit);
     a.ldr_x(X0, X9, OFF_ELEMENTS);

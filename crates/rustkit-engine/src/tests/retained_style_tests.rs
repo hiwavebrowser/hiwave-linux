@@ -371,7 +371,9 @@ fn boxes_verify_counts_a_splice_that_sweeps_like_a_full_build() {
     assert!(found > 0, "boxes-verify found no difference in a splice that swept like a full build");
 }
 
-/// The same for an `@keyframes` animation of an inherited property on an ancestor.
+/// The same for an `@keyframes` animation of an inherited property on an ancestor:
+/// scoped animation splicing includes `#p` (and its subtree) in the splice roots so every
+/// frame splices and still matches a full build box for box.
 #[test]
 fn a_running_animation_on_an_inherited_property_reaches_the_children() {
     assert_replays_match_a_fresh_cascade(
@@ -382,7 +384,7 @@ fn a_running_animation_on_an_inherited_property_reaches_the_children() {
             "<div id=p><span id=s>x<em id=e>y</em></span></div><div id=w></div>",
             "document.getElementById('w').style.width = (10 + n % 50) + 'px';",
         ),
-        Some(false),
+        Some(true),
     );
 }
 

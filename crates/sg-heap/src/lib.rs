@@ -19,7 +19,7 @@ mod space;
 mod value;
 mod weak;
 
-pub use bytes::{BorrowedGuard, BorrowedSpan, BytesInfo};
+pub use bytes::{BorrowedGuard, BorrowedSpan, BytesInfo, TypedElemAccess};
 pub use handles::{Escapable, Local, Scope};
 pub use raw::{PropRead, PropReadResult, PropWrite, RootSource};
 pub use value::{BIGINT, OBJECT, STRING, SYMBOL};

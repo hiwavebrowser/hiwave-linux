@@ -24,6 +24,16 @@ pub trait Matcher: Sized {
         memory: &mut Memory,
         poll: &dyn Fn() -> bool,
     ) -> Result<Option<Range<usize>>, Stopped>;
+
+    /// Like [`find`](Matcher::find), with an explicit `sticky` override (e.g. non-sticky scan for `@@split`).
+    fn find_with_sticky(
+        &self,
+        text: Text<'_>,
+        start: usize,
+        sticky: bool,
+        memory: &mut Memory,
+        poll: &dyn Fn() -> bool,
+    ) -> Result<Option<Range<usize>>, Stopped>;
 }
 
 pub struct Compiled {
@@ -61,5 +71,16 @@ impl Matcher for Compiled {
         poll: &dyn Fn() -> bool,
     ) -> Result<Option<Range<usize>>, Stopped> {
         self.regex.find_in(text, start, self.flags.sticky(), memory, poll)
+    }
+
+    fn find_with_sticky(
+        &self,
+        text: Text<'_>,
+        start: usize,
+        sticky: bool,
+        memory: &mut Memory,
+        poll: &dyn Fn() -> bool,
+    ) -> Result<Option<Range<usize>>, Stopped> {
+        self.regex.find_in(text, start, sticky, memory, poll)
     }
 }

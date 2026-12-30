@@ -795,10 +795,16 @@ pub(crate) struct ViewLayout {
     /// RETAINED-STYLES-SPLICE cluster B: the elements under which this relayout's splice sets the
     /// kept boxes' identity selectors again (`Engine::relayout` sets it beside `splice_roots`).
     pub(crate) splice_identity: RefCell<Vec<usize>>,
-    /// A transition or animation was moving when the kept tree (`script_unlaid`) was built, so
-    /// boxes no later write reaches may hold a value it has moved on from, or that went when it
-    /// ended: the kept tree is not spliced into (#1247 R1 item 2).
-    pub(crate) script_unlaid_animated: Cell<bool>,
+    /// Originating element raw NodeIds that had a moving CSS transition or `@keyframes` animation
+    /// when the kept tree (`script_unlaid`) was built. Including them in the next splice's roots
+    /// ensures boxes no later write reaches do not keep a stale animated value after the animation
+    /// moves on or ends (#1247 R1 item 2), without forcing a full-document rebuild.
+    pub(crate) script_unlaid_animated_nodes: RefCell<Vec<usize>>,
+    /// Whether an inline SVG paint transition (`Animations::svg_moving`) was running when the
+    /// kept tree (`script_unlaid`) was built.
+    pub(crate) script_unlaid_svg_animated: Cell<bool>,
+    /// `Animations::control_generation` when the kept tree (`script_unlaid`) was built.
+    pub(crate) script_unlaid_anim_controls: Cell<u64>,
     /// The script animation layer's generation (`animated.generation`) when the kept tree was
     /// built. Script animations (`element.animate`) are applied in the build from that layer and
     /// can start, move or fill in paint-only frames no build sees; when the layer has been written
@@ -904,6 +910,12 @@ pub(crate) struct ViewLayout {
 }
 
 impl ViewLayout {
+    /// Whether any CSS transition, CSS animation, or SVG paint transition was moving when
+    /// `script_unlaid` was captured.
+    pub(crate) fn script_unlaid_has_animations(&self) -> bool {
+        self.script_unlaid_svg_animated.get() || !self.script_unlaid_animated_nodes.borrow().is_empty()
+    }
+
     /// A navigation committed: the script restyle path starts the new document afresh. No kept
     /// tree (its node ids were the old document's), no cooldown, and no run of misses (LPF3 R1).
     pub(crate) fn forget_script_restyle(&self) {
@@ -913,7 +925,9 @@ impl ViewLayout {
         self.background_patches.set(0);
         self.block_resizes.set(0);
         self.last_measured_style.set(None);
-        self.script_unlaid_animated.set(false);
+        self.script_unlaid_animated_nodes.borrow_mut().clear();
+        self.script_unlaid_svg_animated.set(false);
+        self.script_unlaid_anim_controls.set(0);
         self.forced_tree.borrow_mut().take();
         self.forced_laid.borrow_mut().take();
         self.answered_unverified.borrow_mut().take();

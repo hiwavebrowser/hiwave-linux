@@ -371,6 +371,7 @@ impl<S: Store> Vm<S> {
 
     #[inline(never)]
     pub(super) fn get_elem_slow(&self, r: &[Cell<S::V>; NEAR], o: u8, k: u8) -> Result<S::V, Halt> {
+        self.get_elem_slow_count.set(self.get_elem_slow_count.get() + 1);
         let (object, key) = (&r[usize::from(o)], &r[usize::from(k)]);
         match self.own_element(object.get(), key.get()) {
             Some(v) => Ok(v),
@@ -380,6 +381,7 @@ impl<S: Store> Vm<S> {
 
     #[inline(never)]
     pub(super) fn set_elem_slow(&self, r: &[Cell<S::V>; NEAR], o: u8, k: u8, a: u8, strict: bool) -> Result<(), Halt> {
+        self.set_elem_slow_count.set(self.set_elem_slow_count.get() + 1);
         let (object, key, value) = (&r[usize::from(o)], &r[usize::from(k)], &r[usize::from(a)]);
         if !self.save_primitive(object.get(), key.get(), value.get()) {
             self.write_element(object, key, value, strict)?;

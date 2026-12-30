@@ -269,7 +269,9 @@ impl<S: Store> JitHost for Vm<S> {
             Ok(v) => v,
             Err(h) => return halt_to_exit(h),
         };
-        r[usize::from(d)].set(v);
+        // Read `obj` and `key` and plan the IC BEFORE writing `r[d]`, because the bytecode compiler
+        // commonly aliases `d == o` (e.g. chained `a[i][j]`) or `d == k`. Neither `sync_all_ics` nor
+        // `ic_plan_*` can allocate or collect, so `v` remains valid across planning.
         self.sync_all_ics();
         let (obj, key) = (r[usize::from(o)].get(), r[usize::from(k)].get());
         let plan = if key.as_int32().is_some_and(|i| i >= 0) {
@@ -287,6 +289,7 @@ impl<S: Store> JitHost for Vm<S> {
                 self.note_ic_populated(at);
             }
         }
+        r[usize::from(d)].set(v);
         0
     }
 
@@ -326,6 +329,19 @@ impl<S: Store> JitHost for Vm<S> {
             }
         }
         0
+    }
+
+    #[inline]
+    fn jit_get_typed_elem(&self, obj_bits: u64, index: u32) -> u64 {
+        match self.store.ic_get_typed_elem(Self::from_bits(obj_bits), index) {
+            Some(v) => v.bits(),
+            None => S::V::hole().bits(),
+        }
+    }
+
+    #[inline]
+    fn jit_set_typed_elem(&self, obj_bits: u64, index: u32, val_bits: u64) -> u32 {
+        u32::from(!self.store.ic_set_typed_elem(Self::from_bits(obj_bits), index, Self::from_bits(val_bits)))
     }
 
     fn jit_load_global(&self, loaded_id: u32, pc: u32, base: u32, top: u32, d: u8, name: u16, _or_undef: bool) -> u32 {
