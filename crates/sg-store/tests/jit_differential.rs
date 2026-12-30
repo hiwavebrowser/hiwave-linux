@@ -929,3 +929,291 @@ fn jit_matches_interpreter_throws_from_for_in_for_of_and_fused_compare() {
         "#,
     );
 }
+
+#[test]
+fn jit_differential_regexp_fast_paths_cold_warm_and_unicode() {
+    assert_jit_matches_interp(
+        "regexp_fast_paths_cold_warm_unicode_and_legacy_statics",
+        r##"
+        function runSplit(s, re, lim) {
+            return s.split(re, lim);
+        }
+        function runReplace(s, re, rep) {
+            return s.replace(re, rep);
+        }
+        function runMatch(s, re) {
+            return s.match(re);
+        }
+        function runSearch(s, re) {
+            return s.search(re);
+        }
+        function runExecTest(s, re) {
+            re.lastIndex = 0;
+            var count = 0;
+            while (re.exec(s) !== null) count++;
+            re.lastIndex = 0;
+            var hits = 0;
+            while (re.test(s)) hits++;
+            return count * 100 + hits;
+        }
+
+        // Exercise cold calls (0..7), compilation boundary (7->8->9), and warmed JIT calls (10..15).
+        var doc = "alpha\r\nbeta\ngamma\rdelta\u2028epsilon\u2029zeta";
+        var lineRe = /\r\n?|\n|\u2028|\u2029/;
+        var capRe = /(\r\n|\n|\r)/;
+        var emptyRe = /(?:)/;
+        var stickyLineRe = /\n/y;
+        var uniRe = /😀/u;
+        var tagRe = /<\/?(?<tag>[a-z]+)>/g;
+        var dupNamedRe = /(?:(?<v>[a-z]+)|(?<v>[0-9]+))/g;
+        var gyRe = /a/gy;
+        var wordRe = /\b[a-z]+\b/g;
+
+        for (var i = 0; i < 16; i++) {
+            var p1 = runSplit(doc, lineRe, undefined);
+            var p2 = runSplit("a\r\nb\nc", capRe, 3);
+            var p3 = runSplit("a😀b😀c", uniRe, undefined);
+            var p4 = runSplit("a😀b", /(?:)/u, undefined);
+            var p5 = runSplit("", /a/, undefined);
+            var p6 = runSplit("", /(?:)/, undefined);
+            var p7 = runSplit("x\ny\nz", stickyLineRe, undefined);
+            var p8 = runSplit("abc", /b/, 0);
+
+            var r1 = runReplace("<b>hi</b><i>ok</i>", tagRe, "[$<tag>:$1:$$:$&]");
+            var r2 = runReplace("a1b2", dupNamedRe, "<$<v>>");
+            var r3 = runReplace("no-match-here", /zzz/g, "X");
+            var r4 = runReplace("aaab", gyRe, "X");
+            var seenInCb = [];
+            var r5 = runReplace("foo=1 bar=2", /([a-z]+)=(\d+)/g, function(m, k, v, off) {
+                seenInCb.push(RegExp.$1 + ":" + RegExp.$2 + ":" + off);
+                return k.toUpperCase() + "#" + v;
+            });
+
+            var m1 = runMatch("one two three", wordRe);
+            var m2 = runMatch("aaab", gyRe);
+            var m3 = runMatch("abc", /z/g);
+            var m4 = runMatch("ab", /(?=.)/g);
+
+            var sRe = /gamma/;
+            sRe.lastIndex = 99;
+            var s1 = runSearch(doc, sRe);
+            var s2 = runSearch(doc, /missing/);
+            var et = runExecTest("one two three four", /\b[a-z]+\b/g);
+
+            if (i === 0 || i === 7 || i === 8 || i === 15) {
+                print(
+                    i,
+                    p1.join("|"),
+                    p2.join("|"),
+                    p3.join("|"),
+                    p4.join("|"),
+                    p5.length,
+                    p6.length,
+                    p7.join("|"),
+                    p8.length,
+                    r1,
+                    r2,
+                    r3,
+                    r4,
+                    r5,
+                    seenInCb.join(","),
+                    m1.join(","),
+                    m2.join(","),
+                    m3 === null,
+                    m4.length,
+                    s1,
+                    sRe.lastIndex,
+                    s2,
+                    et,
+                    RegExp.lastMatch
+                );
+            }
+        }
+        "##,
+    );
+}
+
+#[test]
+fn jit_differential_regexp_invalidation_and_fallbacks() {
+    assert_jit_matches_interp(
+        "regexp_fast_path_invalidation_shape_proto_getters_and_species",
+        r#"
+        function doSplit(s, re, lim) { return s.split(re, lim); }
+        function doReplace(s, re, rep) { return s.replace(re, rep); }
+        function doMatch(s, re) { return s.match(re); }
+        function doSearch(s, re) { return s.search(re); }
+        function doTest(s, re) { return re.test(s); }
+
+        var re = /,/g;
+        for (var i = 0; i < 12; i++) {
+            doSplit("a,b,c", re, undefined);
+            doReplace("a,b,c", re, ";");
+            doMatch("a,b,c", re);
+            doSearch("a,b,c", re);
+            doTest("a,b,c", re);
+        }
+
+        // 1. Own `exec` override on instance.
+        var ownExec = /,/g;
+        var ownExecCalls = 0;
+        ownExec.exec = function(s) {
+            ownExecCalls++;
+            return ownExecCalls === 1 ? Object.assign([","], { index: 1, input: s }) : null;
+        };
+        print("ownExec", doMatch("a,b", ownExec).join("|"), ownExecCalls, doTest("a,b", ownExec));
+
+        // 2. Own `flags` getter on instance.
+        var ownFlags = /,/g;
+        var flagsHits = 0;
+        Object.defineProperty(ownFlags, "flags", {
+            get: function() { flagsHits++; return ""; },
+            configurable: true
+        });
+        print("ownFlags", doReplace("a,b,c", ownFlags, ";"), flagsHits);
+
+        // 3. Prototype change via Object.setPrototypeOf.
+        var reProto = /,/g;
+        var customProto = Object.create(RegExp.prototype);
+        var protoExecCalls = 0;
+        customProto.exec = function(s) {
+            protoExecCalls++;
+            return RegExp.prototype.exec.call(this, s);
+        };
+        Object.setPrototypeOf(reProto, customProto);
+        print("setProto", doReplace("a,b,c", reProto, ":"), protoExecCalls);
+
+        // 4. In-place accessor redefinition of RegExp.prototype.global.
+        var origGlobalDesc = Object.getOwnPropertyDescriptor(RegExp.prototype, "global");
+        var globalGetterHits = 0;
+        Object.defineProperty(RegExp.prototype, "global", {
+            get: function() { globalGetterHits++; return false; },
+            configurable: true
+        });
+        print("protoGlobal", doReplace("a,b,c", /,/g, "!"), globalGetterHits);
+        Object.defineProperty(RegExp.prototype, "global", origGlobalDesc);
+
+        // 5. Mutate RegExp.prototype.exec, then restore and re-enter fast path.
+        var origExec = RegExp.prototype.exec;
+        var execPatchHits = 0;
+        RegExp.prototype.exec = function(s) {
+            execPatchHits++;
+            return origExec.call(this, s);
+        };
+        print("protoExec", doSplit("a,b,c", /,/, undefined).join("|"), execPatchHits);
+        RegExp.prototype.exec = origExec;
+        print("restored", doSplit("a,b,c", /,/, undefined).join("|"), doReplace("a,b,c", /,/g, "+"));
+
+        // 6. Custom RegExp[Symbol.species] on split.
+        var origSpeciesDesc = Object.getOwnPropertyDescriptor(RegExp, Symbol.species);
+        var speciesHits = 0;
+        Object.defineProperty(RegExp, Symbol.species, {
+            get: function() {
+                speciesHits++;
+                return function(p, f) { return new RegExp("-", f); };
+            },
+            configurable: true
+        });
+        print("species", doSplit("a-b-c", /,/, undefined).join("|"), speciesHits);
+        Object.defineProperty(RegExp, Symbol.species, origSpeciesDesc);
+
+        // 7. Object `limit` whose `valueOf` mutates `RegExp.prototype.exec` mid-split.
+        var limitMutHits = 0;
+        var evilLimit = {
+            valueOf: function() {
+                RegExp.prototype.exec = function(s) {
+                    limitMutHits++;
+                    return origExec.call(this, s);
+                };
+                return 2;
+            }
+        };
+        var limOut = doSplit("a,b,c", /,/, evilLimit);
+        RegExp.prototype.exec = origExec;
+        print("evilLimit", limOut.join("|"), limitMutHits);
+
+        // 8. Object `lastIndex` with `valueOf` side effect.
+        var liRe = /a/y;
+        var voHits = 0;
+        liRe.lastIndex = { valueOf: function() { voHits++; return 2; } };
+        print("liVo", doReplace("bba", liRe, "Z"), voHits, liRe.lastIndex);
+        "#,
+    );
+}
+
+#[test]
+fn jit_differential_regexp_exceptions_and_gc_pressure() {
+    assert_jit_matches_interp(
+        "regexp_exceptions_across_jit_and_gc_during_execution",
+        r#"
+        function callReplace(s, re, rep) { return s.replace(re, rep); }
+        function callSplit(s, re, lim) { return s.split(re, lim); }
+        function callMatch(s, re) { return s.match(re); }
+        function callSearch(s, re) { return s.search(re); }
+
+        // Warm all callers past JIT threshold (8).
+        for (var i = 0; i < 12; i++) {
+            callReplace("a,b,c", /,/g, ";");
+            callSplit("a,b,c", /,/, undefined);
+            callMatch("a,b,c", /,/g);
+            callSearch("a,b,c", /,/);
+        }
+
+        // 1. Non-writable lastIndex TypeError in global replace, global match, and non-zero search.
+        var ro1 = /a/g;
+        Object.defineProperty(ro1, "lastIndex", { value: 0, writable: false });
+        try { callReplace("aba", ro1, "X"); print("ro1-no-throw"); } catch (e) { print("ro1", e.name); }
+        try { callMatch("aba", ro1); print("ro1m-no-throw"); } catch (e) { print("ro1m", e.name); }
+
+        var ro2 = /a/;
+        Object.defineProperty(ro2, "lastIndex", { value: 1, writable: false });
+        try { callSearch("aba", ro2); print("ro2-no-throw"); } catch (e) { print("ro2", e.name); }
+
+        // Non-writable -0 lastIndex in search must also throw (SameValue(-0, +0) is false).
+        var roNegZero = /a/;
+        Object.defineProperty(roNegZero, "lastIndex", { value: -0, writable: false });
+        try { callSearch("aba", roNegZero); print("roNZ-no-throw"); } catch (e) { print("roNZ", e.name); }
+
+        // Non-writable +0 lastIndex in search must succeed.
+        var roPosZero = /b/;
+        Object.defineProperty(roPosZero, "lastIndex", { value: 0, writable: false });
+        print("roPZ", callSearch("aba", roPosZero));
+
+        // 2. Exception thrown mid-stream from functional replacer callback across JIT frame.
+        var cbCount = 0;
+        try {
+            callReplace("a1b2c3d4", /\d/g, function(m) {
+                cbCount++;
+                if (cbCount === 3) throw new RangeError("stop-at-3");
+                return "[" + m + "]";
+            });
+            print("cb-no-throw");
+        } catch (e) {
+            print("cb", e.name, e.message, cbCount);
+        }
+
+        // 3. Exception from string coercion and limit coercion.
+        try {
+            callSplit({ toString: function() { throw new Error("str-boom"); } }, /,/, undefined);
+        } catch (e) {
+            print("strBoom", e.message);
+        }
+        try {
+            callSplit("a,b", /,/, { valueOf: function() { throw new Error("lim-boom"); } });
+        } catch (e) {
+            print("limBoom", e.message);
+        }
+
+        // 4. Heavy allocation / GC pressure during optimized split & functional replace.
+        var big = "";
+        for (var k = 0; k < 200; k++) big += "line_" + k + "_<tag>&x\r\n";
+        var parts = callSplit(big, /\r\n?|\n/, undefined);
+        var trash = [];
+        var replaced = callReplace(big, /<([a-z]+)>/g, function(m, g1, off) {
+            trash.push({ a: g1, b: off, arr: [1, 2, 3, 4] });
+            if (trash.length > 32) trash.length = 0;
+            return "{" + g1.toUpperCase() + "}";
+        });
+        print("gc", parts.length, parts[0], parts[199], replaced.length);
+        "#,
+    );
+}

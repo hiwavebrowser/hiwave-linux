@@ -53,6 +53,8 @@ pub use promise::{
     announce, announce_one, clear_rejections, end_of_turn, has_pending_rejections, late_handler_one, late_handlers,
     new_promise, queue_call, queue_microtask, reject_promise, rejection_info, resolve_promise, RejectionInfo,
 };
+#[doc(hidden)]
+pub use regexp::set_regexp_fast_path;
 use sg_vm::{intrinsic, kept, names, Args, Attrs, Halt, Key, Local, NativeFn, Scope, Store, Vm};
 
 /// What a native function returns.

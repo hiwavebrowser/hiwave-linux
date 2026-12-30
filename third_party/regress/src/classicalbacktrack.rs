@@ -1261,9 +1261,70 @@ impl<'r, Input: InputIndexer<Position = IndexPosition<'static>>> BacktrackExecut
         matcher.s.groups.clear();
         matcher.s.groups.resize(re.groups as usize, GroupData::new());
         let once = sticky || matches!(re.start_pred, StartPredicate::StartAnchored);
+        let one_byte = if once { None } else { input.one_byte_slice() };
+        let u16_units = if once || one_byte.is_some() { None } else { input.u16_slice() };
         let found = loop {
             if matcher.stopped.is_some() {
                 break None;
+            }
+            if let Some(bytes) = one_byte {
+                use crate::bytesearch::ByteSearcher;
+                let off = input.pos_to_offset(pos);
+                let delta = match &re.one_byte_start_pred {
+                    StartPredicate::Arbitrary | StartPredicate::StartAnchored => Some(0),
+                    StartPredicate::ByteSet1(b) => bytes.get(off..).and_then(|s| b.find_in(s)),
+                    StartPredicate::ByteSet2(b) => bytes.get(off..).and_then(|s| b.find_in(s)),
+                    StartPredicate::ByteSet3(b) => bytes.get(off..).and_then(|s| b.find_in(s)),
+                    StartPredicate::ByteSeq(f) => bytes.get(off..).and_then(|s| f.find_in(s)),
+                    StartPredicate::ByteBracket(bm) => bytes.get(off..).and_then(|s| bm.find_in(s)),
+                };
+                match delta {
+                    Some(0) => {}
+                    Some(d) => match input.try_move_right(pos, d) {
+                        Some(next) => pos = next,
+                        None => break None,
+                    },
+                    None => break None,
+                }
+            } else if let Some(units) = u16_units {
+                use crate::insn::U16StartPredicate;
+                let off = input.pos_to_offset(pos);
+                let delta = match &re.u16_start_pred {
+                    U16StartPredicate::Arbitrary => Some(0),
+                    &U16StartPredicate::Unit1(a) => units.get(off..).and_then(|s| s.iter().position(|&u| u == a)),
+                    &U16StartPredicate::Unit2(a, b) => units.get(off..).and_then(|s| s.iter().position(|&u| u == a || u == b)),
+                    &U16StartPredicate::Unit3(a, b, c) => units.get(off..).and_then(|s| s.iter().position(|&u| u == a || u == b || u == c)),
+                    &U16StartPredicate::Unit4(a, b, c, d) => units.get(off..).and_then(|s| s.iter().position(|&u| u == a || u == b || u == c || u == d)),
+                    U16StartPredicate::UnitSeq(seq) => units.get(off..).and_then(|s| {
+                        let first = seq[0];
+                        let slen = seq.len();
+                        if s.len() < slen {
+                            return None;
+                        }
+                        let end = s.len() - slen;
+                        let mut i = 0;
+                        while i <= end {
+                            let rel = s[i..=end].iter().position(|&u| u == first)?;
+                            let at = i + rel;
+                            if &s[at..at + slen] == seq.as_ref() {
+                                return Some(at);
+                            }
+                            i = at + 1;
+                        }
+                        None
+                    }),
+                    U16StartPredicate::Latin1Bitmap(bm) => {
+                        units.get(off..).and_then(|s| s.iter().position(|&u| u <= 0xFF && bm.contains(u as u8)))
+                    }
+                };
+                match delta {
+                    Some(0) => {}
+                    Some(d) => match input.try_move_right(pos, d) {
+                        Some(next) => pos = next,
+                        None => break None,
+                    },
+                    None => break None,
+                }
             }
             if let Some(end) = matcher.try_at_pos(input, 0, pos, Forward::new()) {
                 break Some(input.pos_to_offset(pos)..input.pos_to_offset(end));
