@@ -72,6 +72,13 @@ pub struct Counts {
     pub ops: Vec<u64>,
 }
 
+/// Counts of generic slow-path element dispatches (`get_elem_slow` / `set_elem_slow`) across interpreter and JIT.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ElemDispatchCounts {
+    pub get_elem_slow: u64,
+    pub set_elem_slow: u64,
+}
+
 /// Back-edges / calls before a function tiers up to the ARM64 JIT.
 const JIT_TIER_THRESHOLD: u32 = 8;
 
@@ -303,6 +310,9 @@ pub struct Vm<S: Store> {
     /// Per-realm tagged template object indices in `intrinsic::TEMPLATES`, keyed by
     /// `(realm_id, loaded_id, template_place)` so shared `Loaded` functions stay realm-isolated.
     pub(crate) templates: RefCell<std::collections::HashMap<(u32, u32, usize), u32>>,
+    /// Generic element slow-path dispatch counters (`get_elem_slow` / `set_elem_slow`).
+    pub(crate) get_elem_slow_count: Cell<u64>,
+    pub(crate) set_elem_slow_count: Cell<u64>,
 }
 
 impl<S: Store> Vm<S> {
@@ -349,6 +359,8 @@ impl<S: Store> Vm<S> {
             ic_epoch: Cell::new(0),
             populated_ics: RefCell::new(Vec::new()),
             templates: RefCell::new(std::collections::HashMap::new()),
+            get_elem_slow_count: Cell::new(0),
+            set_elem_slow_count: Cell::new(0),
         };
         vm.init_realm(0, true).map_err(|_| OutOfMemory)?;
         Ok(vm)
@@ -357,6 +369,20 @@ impl<S: Store> Vm<S> {
     /// Stops the program soon after `word` holds `turn` or `u64::MAX`. The same protocol as the Boa fork's.
     pub fn set_interrupt(&mut self, word: Arc<AtomicU64>, turn: u64) {
         self.interrupt = Some((word, turn));
+    }
+
+    /// Returns counts of generic element slow-path dispatches (`get_elem_slow` / `set_elem_slow`).
+    pub fn elem_dispatch_counts(&self) -> ElemDispatchCounts {
+        ElemDispatchCounts {
+            get_elem_slow: self.get_elem_slow_count.get(),
+            set_elem_slow: self.set_elem_slow_count.get(),
+        }
+    }
+
+    /// Resets generic element slow-path dispatch counters to zero.
+    pub fn reset_elem_dispatch_counts(&self) {
+        self.get_elem_slow_count.set(0);
+        self.set_elem_slow_count.set(0);
     }
 
     /// Remove the old view's interrupt word, including a pending stop-all.

@@ -177,6 +177,20 @@ extern "C" fn h_set_elem_slow<H: JitHost>(
     })
 }
 
+extern "C" fn h_get_typed_elem<H: JitHost>(ctx: *mut JitCtx, obj_bits: u64, index: u32) -> u64 {
+    // SAFETY: `ctx` and `ctx.host` are live for the duration of `execute`.
+    let ctx = unsafe { &*ctx };
+    let host = unsafe { &*(ctx.host.cast::<H>()) };
+    host.jit_get_typed_elem(obj_bits, index)
+}
+
+extern "C" fn h_set_typed_elem<H: JitHost>(ctx: *mut JitCtx, obj_bits: u64, index: u32, val_bits: u64) -> u32 {
+    // SAFETY: `ctx` and `ctx.host` are live for the duration of `execute`.
+    let ctx = unsafe { &*ctx };
+    let host = unsafe { &*(ctx.host.cast::<H>()) };
+    host.jit_set_typed_elem(obj_bits, index, val_bits)
+}
+
 extern "C" fn h_load_global<H: JitHost>(ctx: *mut JitCtx, pc: u32, d: u32, name: u32, or_undef: u32) -> u32 {
     call_exit_trampoline::<H, _>(ctx, pc, true, |ctx, host| {
         host.jit_load_global(
@@ -346,6 +360,8 @@ pub(crate) fn make_helpers<H: JitHost>() -> JitHelpers {
         set_prop_slow: h_set_prop_slow::<H>,
         get_elem_slow: h_get_elem_slow::<H>,
         set_elem_slow: h_set_elem_slow::<H>,
+        get_typed_elem: h_get_typed_elem::<H>,
+        set_typed_elem: h_set_typed_elem::<H>,
         load_global: h_load_global::<H>,
         store_global: h_store_global::<H>,
         load_env: h_load_env::<H>,
