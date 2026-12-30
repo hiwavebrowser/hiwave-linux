@@ -12,13 +12,32 @@ use crate::string::text::work;
 use crate::{built, constructor, kept, link, members, proto_from, Out};
 pub(crate) use symbol::by_pattern;
 use sg_regexp::{Flags, Refused};
-use sg_vm::{is_space, names, Args, Attrs, Class, ErrorKind, Halt, Key, Local, NativeFn, Scope, Store};
+use sg_vm::{is_space, names, Args, Attrs, Class, ErrorKind, Halt, Key, Local, NativeFn, Own, Scope, Store, Word};
 
 /// The slots of the object.
 const SOURCE: u8 = 0;
 const FLAGS: u8 = 1;
 /// The number of its compiled program among those that are kept, `undefined` before the first match.
 const PROGRAM: u8 = 2;
+
+/// Internal slots on the per-realm `kept::REGEXP_INTRINSICS` holder used by fast-path guards.
+const INTR_FLAGS: u8 = 0;
+const INTR_SPECIES: u8 = 1;
+const INTR_SYM_MATCH: u8 = 2;
+const INTR_FLAG_BASE: u8 = 3;
+const INTR_SLOTS: u8 = 11;
+
+/// The 8 flag getter keys in `INTR_FLAG_BASE + 0..8` order.
+const FLAG_KEYS: [Key; 8] = [
+    names::DOT_ALL,
+    names::GLOBAL,
+    names::HAS_INDICES,
+    names::IGNORE_CASE,
+    names::MULTILINE,
+    names::STICKY,
+    names::UNICODE,
+    names::UNICODE_SETS,
+];
 
 pub(crate) fn install<S: Store>(outer: &Scope<'_, S>) -> Result<(), Halt> {
     let cx = outer.child();
@@ -33,26 +52,160 @@ pub(crate) fn install<S: Store>(outer: &Scope<'_, S>) -> Result<(), Halt> {
     link(&cx, proto, regexp)?;
     members(&cx, proto, &[built("exec", 1, run::exec::<S>)])?;
     cx.keep(kept::REGEXP_EXEC, cx.get(proto, names::EXEC)?);
-    let getters: [(&str, NativeFn<S>); 10] = [
-        ("dotAll", flag::<S, b's'>),
-        ("flags", flags::<S>),
-        ("global", flag::<S, b'g'>),
-        ("hasIndices", flag::<S, b'd'>),
-        ("ignoreCase", flag::<S, b'i'>),
-        ("multiline", flag::<S, b'm'>),
-        ("source", source::<S>),
-        ("sticky", flag::<S, b'y'>),
-        ("unicode", flag::<S, b'u'>),
-        ("unicodeSets", flag::<S, b'v'>),
+    let intrinsics = cx.object_with(cx.null(), Class::Ordinary, INTR_SLOTS)?;
+    cx.keep(kept::REGEXP_INTRINSICS, intrinsics);
+    if let Some((_, species_getter, _)) = cx.own(regexp, Key::SPECIES)? {
+        cx.set_slot(intrinsics, INTR_SPECIES, species_getter);
+    }
+    let getters: [(Key, &str, NativeFn<S>, Option<u8>); 10] = [
+        (names::DOT_ALL, "dotAll", flag::<S, b's'>, Some(INTR_FLAG_BASE)),
+        (names::FLAGS, "flags", flags::<S>, Some(INTR_FLAGS)),
+        (names::GLOBAL, "global", flag::<S, b'g'>, Some(INTR_FLAG_BASE + 1)),
+        (names::HAS_INDICES, "hasIndices", flag::<S, b'd'>, Some(INTR_FLAG_BASE + 2)),
+        (names::IGNORE_CASE, "ignoreCase", flag::<S, b'i'>, Some(INTR_FLAG_BASE + 3)),
+        (names::MULTILINE, "multiline", flag::<S, b'm'>, Some(INTR_FLAG_BASE + 4)),
+        (names::SOURCE, "source", source::<S>, None),
+        (names::STICKY, "sticky", flag::<S, b'y'>, Some(INTR_FLAG_BASE + 5)),
+        (names::UNICODE, "unicode", flag::<S, b'u'>, Some(INTR_FLAG_BASE + 6)),
+        (names::UNICODE_SETS, "unicodeSets", flag::<S, b'v'>, Some(INTR_FLAG_BASE + 7)),
     ];
-    for (name, getter) in getters {
+    for (key, name, getter, intr_slot) in getters {
         let each = cx.child();
         let getter = each.function(&format!("get {name}"), 0, getter)?;
-        each.define_accessor(proto, each.key(name)?, getter, each.undefined(), Attrs::CONFIGURABLE)?;
+        if let Some(slot) = intr_slot {
+            each.set_slot(intrinsics, slot, getter);
+        }
+        each.define_accessor(proto, key, getter, each.undefined(), Attrs::CONFIGURABLE)?;
     }
     let methods = [built("compile", 2, compile::<S>), built("toString", 0, to_string::<S>), built("test", 1, run::test::<S>)];
     members(&cx, proto, &methods)?;
-    symbol::install(&cx, proto)
+    symbol::install(&cx, proto)?;
+    cx.set_slot(intrinsics, INTR_SYM_MATCH, cx.get(proto, Key::MATCH)?);
+    Ok(())
+}
+
+/// Live-verified, zero-allocation check that `rx` is a built-in `RegExp` whose prototype chain and
+/// relevant `RegExp.prototype` (and, when `check_species`, `RegExp[Symbol.species]`) intrinsics are
+/// unmodified, so symbol methods can execute directly without observable JS property-lookup side effects.
+pub(super) fn is_fast_regexp<S: Store>(cx: &Scope<'_, S>, rx: Local, check_species: bool) -> bool {
+    let store = cx.store();
+    let rx_val = cx.peek(rx);
+    if !rx_val.is_object() || store.class(rx_val) != Class::RegExp {
+        return false;
+    }
+    let proto_val = cx.peek(cx.at(kept::REGEXP));
+    if store.proto(rx_val).bits() != proto_val.bits() {
+        return false;
+    }
+    let intr = cx.peek(cx.at(kept::REGEXP_INTRINSICS));
+    if !intr.is_object() {
+        return false;
+    }
+    // Own properties on `rx` must not shadow any prototype method/getter we bypass.
+    if store.own(rx_val, names::EXEC).is_some() || store.own(rx_val, names::FLAGS).is_some() {
+        return false;
+    }
+    for key in FLAG_KEYS {
+        if store.own(rx_val, key).is_some() {
+            return false;
+        }
+    }
+    if check_species
+        && (store.own(rx_val, names::CONSTRUCTOR).is_some() || store.own(rx_val, Key::MATCH).is_some())
+    {
+        return false;
+    }
+    // Verify `RegExp.prototype` still holds the original intrinsics (checked live every call).
+    let expected_exec = cx.peek(cx.at(kept::REGEXP_EXEC)).bits();
+    if !matches!(store.own(proto_val, names::EXEC), Some(Own { attrs, value, .. }) if !attrs.accessor() && value.bits() == expected_exec) {
+        return false;
+    }
+    let expected_flags = store.slot(intr, INTR_FLAGS).bits();
+    if !matches!(store.own(proto_val, names::FLAGS), Some(Own { attrs, value, .. }) if attrs.accessor() && value.bits() == expected_flags) {
+        return false;
+    }
+    for (i, key) in FLAG_KEYS.into_iter().enumerate() {
+        let expected = store.slot(intr, INTR_FLAG_BASE + i as u8).bits();
+        if !matches!(store.own(proto_val, key), Some(Own { attrs, value, .. }) if attrs.accessor() && value.bits() == expected) {
+            return false;
+        }
+    }
+    if check_species {
+        let ctor_val = cx.peek(cx.at(kept::REGEXP_CONSTRUCTOR));
+        if !matches!(store.own(proto_val, names::CONSTRUCTOR), Some(Own { attrs, value, .. }) if !attrs.accessor() && value.bits() == ctor_val.bits()) {
+            return false;
+        }
+        let expected_match = store.slot(intr, INTR_SYM_MATCH).bits();
+        if !matches!(store.own(proto_val, Key::MATCH), Some(Own { attrs, value, .. }) if !attrs.accessor() && value.bits() == expected_match) {
+            return false;
+        }
+        let expected_species = store.slot(intr, INTR_SPECIES).bits();
+        if !matches!(store.own(ctor_val, Key::SPECIES), Some(Own { attrs, value, .. }) if attrs.accessor() && value.bits() == expected_species) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lightweight check that `rx` is a built-in `RegExp` whose `exec` resolves directly to `%RegExp.prototype%.exec`.
+pub(super) fn is_fast_exec<S: Store>(cx: &Scope<'_, S>, rx: Local) -> bool {
+    let store = cx.store();
+    let rx_val = cx.peek(rx);
+    if !rx_val.is_object() || store.class(rx_val) != Class::RegExp {
+        return false;
+    }
+    let proto_val = cx.peek(cx.at(kept::REGEXP));
+    if store.proto(rx_val).bits() != proto_val.bits() || store.own(rx_val, names::EXEC).is_some() {
+        return false;
+    }
+    let expected_exec = cx.peek(cx.at(kept::REGEXP_EXEC)).bits();
+    matches!(store.own(proto_val, names::EXEC), Some(Own { attrs, value, .. }) if !attrs.accessor() && value.bits() == expected_exec)
+}
+
+#[inline]
+fn f64_to_length(f: f64) -> u64 {
+    if f.is_nan() || f <= 0.0 {
+        0
+    } else if f >= 9_007_199_254_740_991.0 {
+        9_007_199_254_740_991
+    } else {
+        f.trunc() as u64
+    }
+}
+
+/// Reads `rx.lastIndex` without side effects when it is a plain numeric data property.
+/// Returns `(to_length_value, is_writable, is_exact_pos_zero)`.
+pub(super) fn read_fast_last_index<S: Store>(cx: &Scope<'_, S>, rx: Local) -> Option<(u64, bool, bool)> {
+    let store = cx.store();
+    let own = store.own(cx.peek(rx), names::LAST_INDEX)?;
+    if own.attrs.accessor() {
+        return None;
+    }
+    if let Some(i) = own.value.as_int32() {
+        Some((i.max(0) as u64, own.attrs.writable(), i == 0))
+    } else if let Some(f) = own.value.as_f64() {
+        let exact_pos_zero = f == 0.0 && f.is_sign_positive();
+        Some((f64_to_length(f), own.attrs.writable(), exact_pos_zero))
+    } else {
+        None
+    }
+}
+
+/// Writes `rx.lastIndex` directly when it is a writable own data property.
+pub(super) fn write_fast_last_index<S: Store>(cx: &Scope<'_, S>, rx: Local, to: u64) -> bool {
+    let store = cx.store();
+    let rx_val = cx.peek(rx);
+    if matches!(store.own(rx_val, names::LAST_INDEX), Some(Own { attrs, .. }) if !attrs.accessor() && attrs.writable()) {
+        let v = if to <= i32::MAX as u64 {
+            S::V::int32(to as i32)
+        } else {
+            S::V::number(to as f64)
+        };
+        store.put(rx_val, names::LAST_INDEX, v);
+        true
+    } else {
+        false
+    }
 }
 
 fn is_ours<S: Store>(cx: &Scope<'_, S>, value: Local) -> bool {
