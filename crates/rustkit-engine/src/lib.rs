@@ -19,7 +19,7 @@ use std::sync::Arc;
 use rustkit_bindings::{DomBindings, DomDirty};
 // Re-export IpcMessage for external use
 pub use rustkit_bindings::IpcMessage;
-pub use rustkit_bindings::{DialogAnswer, DialogKind, DialogRequest};
+pub use rustkit_bindings::{CloseRights, DialogAnswer, DialogKind, DialogRequest};
 /// The network identity profile (docs/NETWORK_IDENTITY.md).
 pub use rustkit_http::identity;
 /// The clipboard edit commands use (CH2.E1); a platform one plugs in with
@@ -81,17 +81,17 @@ pub(crate) fn test_compositor() -> Result<Compositor, rustkit_compositor::Compos
 /// itself, so a test must not keep a GPU engine alive on its own thread while
 /// waiting for such a helper; that would wait on itself.
 ///
-/// Waiting is bounded per holder: when one test has held the guard for
-/// [`test_gpu::MAX_WAIT`] the waiter panics and names it, so a test that
-/// hangs while holding the GPU fails the tests queued behind it loudly
-/// instead of stalling the binary silently. The limit used to be on the
-/// waiter's whole time in the queue: in a full run on a loaded machine the
-/// queue of GPU tests is longer than that, and tests failed naming whichever
-/// test happened to hold the GPU at the time.
+/// The limit is on the holder: a test that has held the guard for
+/// [`test_gpu::HOLD_LIMIT`] is taken to be hung, and the test run ends with
+/// its name, red, instead of stalling the binary silently. A waiter has no
+/// limit of its own. It used to have one (120 s), and on a loaded machine one
+/// slow test that then passed (181 s) failed the 17 queued behind it; before
+/// that the limit was on the waiter's whole time in the queue, and tests
+/// failed naming whichever test happened to hold the GPU at the time.
 #[cfg(test)]
 #[path = "tests/test_gpu.rs"]
 pub(crate) mod test_gpu;
-use rustkit_core::{LoadEvent, NavigationRequest, NavigationStateMachine};
+use rustkit_core::{NavigationRequest, NavigationStateMachine};
 use rustkit_css::background::{
     parse_background_origin, parse_background_position,
     parse_background_repeat, parse_background_size, split_top_level_whitespace,
@@ -109,9 +109,11 @@ mod accessibility;
 pub use accessibility::AccessibilityKey;
 pub mod inspector;
 mod inspector_glue;
+mod load_schedule;
 mod svg_computed;
 mod media;
 mod console_log;
+mod blob_images;
 pub mod console_file;
 mod relayout_cause;
 mod selection;
@@ -121,6 +123,9 @@ pub use text_input::{TextInputCaret, TextInputState};
 #[cfg(test)]
 #[path = "tests/selection_tests.rs"]
 mod selection_tests;
+#[cfg(test)]
+#[path = "tests/avif_image_tests.rs"]
+mod avif_image_tests;
 #[cfg(test)]
 #[path = "tests/background_longhand_order_tests.rs"]
 mod background_longhand_order_tests;
@@ -133,13 +138,21 @@ mod button_background_tests;
 #[cfg(test)]
 #[path = "tests/text_transform_layout_tests.rs"]
 mod text_transform_layout_tests;
+mod downloads;
+pub use downloads::{AskedBy, PageDownload};
+pub use rustkit_net::download;
 mod drag_drop;
+mod dead_key;
 mod tab_focus;
 mod select_popup;
 mod select_popup_engine;
 #[cfg(test)]
 #[path = "tests/select_popup_engine_tests.rs"]
 mod select_popup_engine_tests;
+mod validity_bubble;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/validity_bubble_tests.rs"]
+mod validity_bubble_tests;
 #[cfg(test)]
 #[path = "tests/select_popup_overlay_tests.rs"]
 mod select_popup_overlay_tests;
@@ -149,6 +162,7 @@ mod incremental_layout;
 mod forced_reuse;
 mod background_patch;
 mod root_restyle;
+mod edge_spaces;
 #[cfg(test)]
 #[path = "tests/restyle_invalidation_tests.rs"]
 mod restyle_invalidation_tests;
@@ -170,6 +184,8 @@ mod painted_region_tests;
 #[path = "tests/transparent_frame_tests.rs"]
 mod transparent_frame_tests;
 pub use presenter::WindowSurface;
+mod page_zoom;
+pub use page_zoom::{zoom_step_down, zoom_step_up, SiteZooms};
 mod page_protocol;
 pub use page_protocol::{
     connect, content_turn_wait, LiveClock, DevtoolsAnswer, DevtoolsQuery, DialogReply, LoadState, PageCmd, PageEndpoint,
@@ -222,6 +238,47 @@ mod web_storage;
 pub fn close_storage_tab(app_tab: u64) {
     web_storage::close_app_tab(app_tab);
 }
+/// SITE-STORAGE: keep `localStorage` in `dir` across restarts (`None`: memory only). An error
+/// (a damaged or unwritable file) leaves it in memory for this run; the file is not touched.
+/// IndexedDB uses disk only while `localStorage` holds the profile's lock: otherwise (another
+/// instance, a damaged file, no directory) its databases live in memory.
+pub fn set_site_storage_dir(dir: Option<&std::path::Path>) -> Result<(), String> {
+    let local = web_storage::set_dir(dir);
+    let idb_dir = match (&local, dir) {
+        (Ok(()), Some(dir)) => Some(dir.join("indexeddb")),
+        _ => None,
+    };
+    if let Err(e) = rustkit_idb::service::set_dir(idb_dir.as_deref()) {
+        tracing::warn!(error = %e, "IndexedDB files could not be opened; using memory");
+        let _ = rustkit_idb::service::set_dir(None);
+    }
+    local
+}
+/// SITE-STORAGE: "clear browsing data" for site data: every `localStorage` area, in memory and
+/// on disk. `Err` when the file could not be cleared; the caller must not report it cleared.
+pub fn clear_site_data() -> Result<(), String> {
+    let local = web_storage::clear_all_local();
+    let idb = rustkit_idb::service::clear_all();
+    local.and(idb)
+}
+/// SITE-STORAGE: delete the saved `localStorage` files in `dir` (keeping site data was turned
+/// off). `Err` when they are in use, by this process or another HiWave instance: they stay.
+pub fn delete_site_storage(dir: &std::path::Path) -> Result<(), String> {
+    let local = web_storage::delete_dir_files(dir);
+    let idb = rustkit_idb::service::delete_files(&dir.join("indexeddb"));
+    local.and(idb)
+}
+/// SITE-STORAGE: wait (bounded) for queued `localStorage` writes to reach disk, before exit.
+pub fn flush_site_storage() -> bool {
+    web_storage::flush()
+}
+/// SITE-STORAGE: at exit, write what is queued and close the files, so a run started right after
+/// gets them at once instead of when this process is gone. IndexedDB closes first: it is on disk
+/// only while `localStorage` holds the profile. `false` when a writer did not stop in time.
+pub fn close_site_storage() -> bool {
+    let idb = rustkit_idb::service::set_dir(None);
+    web_storage::set_dir(None).is_ok() && idb.is_ok()
+}
 /// The `sessionStorage` areas kept for the app's tab `app_tab` (tests).
 #[doc(hidden)]
 pub fn storage_tab_session_areas(app_tab: u64) -> usize {
@@ -266,6 +323,12 @@ mod dialogs_tests;
 #[path = "tests/nav_initiator_metadata_tests.rs"]
 mod nav_initiator_metadata_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/negative_calc_tests.rs"]
+mod negative_calc_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/cookie_site_tests.rs"]
+mod cookie_site_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/nested_body_tests.rs"]
 mod nested_body_tests;
 mod inspector_page;
@@ -297,6 +360,8 @@ use presenter::Presenter;
 use relayout_cause::{time_stage, PendingCauses, Stage};
 mod shadow_tree;
 mod canvas_paint;
+mod page_images;
+mod image_slots;
 #[cfg(test)]
 #[path = "tests/canvas_frame_cost_tests.rs"]
 mod canvas_frame_cost_tests;
@@ -308,9 +373,18 @@ pub use inspector::{
 };
 pub use rustkit_bindings::MutationKind;
 mod script_net;
+mod script_sizes;
+pub use script_sizes::ScriptSizeLimits;
+mod web_sockets;
 mod module_prefetch;
 mod layout_ctx;
 mod svg_prepass;
+#[cfg(test)]
+#[path = "tests/web_socket_tests.rs"]
+mod web_socket_tests;
+#[cfg(test)]
+#[path = "tests/test_server.rs"]
+mod test_server;
 #[cfg(test)]
 #[path = "tests/script_net_tests.rs"]
 mod script_net_tests;
@@ -320,6 +394,12 @@ mod script_net_t7_tests;
 #[cfg(test)]
 #[path = "tests/script_net_body_size_tests.rs"]
 mod script_net_body_size_tests;
+#[cfg(test)]
+#[path = "tests/frame_size_tests.rs"]
+mod frame_size_tests;
+#[cfg(test)]
+#[path = "tests/frame_window_tests.rs"]
+mod frame_window_tests;
 #[cfg(test)]
 #[path = "tests/frames_stage2_tests.rs"]
 mod frames_stage2_tests;
@@ -338,20 +418,34 @@ mod frame_round_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/clock_at_present_tests.rs"]
 mod clock_at_present_tests;
+mod load_source;
+pub use load_source::{copy_load_sources, note_opened_tab, LoadBy};
 mod script_cors;
 mod script_error_detail;
 #[cfg(test)]
 #[path = "tests/window_error_event_tests.rs"]
 mod window_error_event_tests;
 #[cfg(test)]
+#[path = "tests/focus_shown_tests.rs"]
+mod focus_shown_tests;
+#[cfg(test)]
+#[path = "tests/autofocus_tests.rs"]
+mod autofocus_tests;
+#[cfg(test)]
 #[path = "tests/frame_canvas_tests.rs"]
 mod frame_canvas_tests;
+#[cfg(test)]
+#[path = "tests/page_images_tests.rs"]
+mod page_images_tests;
 #[cfg(test)]
 #[path = "tests/frame_stage_timer_tests.rs"]
 mod frame_stage_timer_tests;
 #[cfg(test)]
 #[path = "tests/frame_sandbox_tests.rs"]
 mod frame_sandbox_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/integrity_tests.rs"]
+mod integrity_tests;
 #[cfg(test)]
 #[path = "tests/inspector_tests.rs"]
 mod inspector_tests;
@@ -359,17 +453,35 @@ mod inspector_tests;
 #[path = "tests/inspector_engine_tests.rs"]
 mod inspector_engine_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/xml_parser_tests.rs"]
+mod xml_parser_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/console_file_tests.rs"]
 mod console_file_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/inspector_network_tests.rs"]
 mod inspector_network_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/blob_loader_tests.rs"]
+mod blob_loader_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/blob_image_tests.rs"]
+mod blob_image_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/picture_blob_tests.rs"]
+mod picture_blob_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/script_crossorigin_mode_tests.rs"]
 mod script_crossorigin_mode_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/parser_script_event_tests.rs"]
+mod parser_script_event_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/script_lifecycle_tests.rs"]
 mod script_lifecycle_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/script_sizes_tests.rs"]
+mod script_sizes_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/relayout_cause_engine_tests.rs"]
 mod relayout_cause_engine_tests;
@@ -380,6 +492,8 @@ mod data_attr_write_tests;
 #[path = "tests/decode_pool_tests.rs"]
 mod decode_pool_tests;
 mod nav_cancel;
+mod page_health;
+pub use page_health::PageFailure;
 pub use nav_cancel::NavCanceller;
 use nav_cancel::{load_phase, LoadInProgress, NavWatch};
 #[cfg(all(test, feature = "headless"))]
@@ -430,6 +544,9 @@ mod script_net_engine_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/worker_url_e2e_tests.rs"]
 mod worker_url_e2e_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/mixed_content_tests.rs"]
+mod mixed_content_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/script_module_tests.rs"]
 mod script_module_tests;
@@ -503,11 +620,32 @@ mod sync_xhr_tests;
 #[path = "tests/inline_mid_line_tests.rs"]
 mod inline_mid_line_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/wrapped_link_click_tests.rs"]
+mod wrapped_link_click_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/link_hit_grid_tests.rs"]
+mod link_hit_grid_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/inline_hit_cost_tests.rs"]
+mod inline_hit_cost_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/inline_out_of_flow_tests.rs"]
+mod inline_out_of_flow_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/inline_wrap_tests.rs"]
+mod inline_wrap_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/logical_size_tests.rs"]
 mod logical_size_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/window_event_path_tests.rs"]
 mod window_event_path_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/download_tests.rs"]
+mod download_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/document_type_tests.rs"]
+mod document_type_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/window_open_tests.rs"]
 mod window_open_tests;
@@ -544,6 +682,9 @@ mod dom1_attr_order_hit_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/str8_web_api_tests.rs"]
 mod str8_web_api_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/dead_key_tests.rs"]
+mod dead_key_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/spd1_key_click_tests.rs"]
 mod spd1_key_click_tests;
@@ -718,6 +859,9 @@ mod fixed_zindex_paint_order_tests;
 #[path = "tests/lifted_clip_tests.rs"]
 mod lifted_clip_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/clip_stacking_tests.rs"]
+mod clip_stacking_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/hit_test_cost_tests.rs"]
 mod hit_test_cost_tests;
 #[cfg(all(test, feature = "headless"))]
@@ -769,7 +913,7 @@ fn font_family_items(list: &str) -> Vec<String> {
 /// A quoted name loses its quotes unless it is a generic keyword (then it is a family name, and
 /// the quotes say so); an unquoted run of identifiers is one name, its whitespace collapsed.
 fn parse_font_family_list(value: &str) -> String {
-    font_family_items(value)
+    font_family_items(&rustkit_css::font_options::family_text(value))
         .into_iter()
         .map(|item| {
             let quoted = item.len() >= 2
@@ -814,6 +958,9 @@ fn serialize_font_family_list(stored: &str) -> String {
         .map(|item| {
             if item.starts_with('"') {
                 item
+            } else if cfg!(target_os = "macos") && item.eq_ignore_ascii_case("BlinkMacSystemFont") {
+                // Chrome 148 on macOS maps unquoted `BlinkMacSystemFont` to quoted `"system-ui"`.
+                "\"system-ui\"".to_string()
             } else if GENERIC_FONT_FAMILIES.iter().any(|g| item.eq_ignore_ascii_case(g)) || is_css_identifier(&item) {
                 item
             } else {
@@ -847,6 +994,9 @@ pub(crate) mod image_source;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/image_source_engine_tests.rs"]
 mod image_source_engine_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/picture_dimensions_tests.rs"]
+mod picture_dimensions_tests;
 #[cfg(test)]
 #[path = "tests/computed_read_tests.rs"]
 mod computed_read_tests;
@@ -1004,6 +1154,9 @@ mod image_budget_tests;
 #[path = "tests/image_load_event_tests.rs"]
 mod image_load_event_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/image_slots_tests.rs"]
+mod image_slots_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/scroll_paints_first_tests.rs"]
 mod scroll_paints_first_tests;
 #[cfg(all(test, feature = "headless"))]
@@ -1063,6 +1216,9 @@ mod svg_custom_props_memo_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/svg_gradient_fill_tests.rs"]
 mod svg_gradient_fill_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/svg_edges_tests.rs"]
+mod svg_edges_tests;
 #[cfg(test)]
 #[path = "tests/block_in_inline_tests.rs"]
 mod block_in_inline_tests;
@@ -1076,6 +1232,9 @@ mod css_transitions_svg_paint_tests;
 #[path = "tests/media_box_tests.rs"]
 mod media_box_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/flex_video_tests.rs"]
+mod flex_video_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/media_controls_tests.rs"]
 mod media_controls_tests;
 #[cfg(all(test, feature = "headless"))]
@@ -1088,12 +1247,18 @@ mod media_fetch_tests;
 #[path = "tests/media_host_tests.rs"]
 mod media_host_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/render_pacing_tests.rs"]
+mod render_pacing_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/media_mse_attach_tests.rs"]
 mod media_mse_attach_tests;
 // AAC through AVFoundation (`Media::mse_audio`, `rustkit_media::audio_sync`): macOS only.
 #[cfg(all(test, feature = "headless", target_os = "macos"))]
 #[path = "tests/media_mse_audio_tests.rs"]
 mod media_mse_audio_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/media_mse_autoplay_tests.rs"]
+mod media_mse_autoplay_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/media_mse_decode_error_tests.rs"]
 mod media_mse_decode_error_tests;
@@ -1103,6 +1268,9 @@ mod media_mse_frame_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/media_mse_play_tests.rs"]
 mod media_mse_play_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/media_mse_start_gap_tests.rs"]
+mod media_mse_start_gap_tests;
 // macOS only: it reads the AVFoundation audio output (`mse_audio`, macOS-only).
 #[cfg(all(test, feature = "headless", target_os = "macos"))]
 #[path = "tests/media_mse_switch_tests.rs"]
@@ -1110,6 +1278,9 @@ mod media_mse_switch_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/media_play_tests.rs"]
 mod media_play_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/text_tracks_tests.rs"]
+mod text_tracks_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/replaced_float_avoid_tests.rs"]
 mod replaced_float_avoid_tests;
@@ -1159,11 +1330,17 @@ mod hidden_tiles_build_tests;
 #[path = "tests/retained_style_tests.rs"]
 mod retained_style_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/page_zoom_tests.rs"]
+mod page_zoom_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/paint_only_web_font_tests.rs"]
 mod paint_only_web_font_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/paint_style_read_tests.rs"]
 mod paint_style_read_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/animation_test_support.rs"]
+mod animation_test_support;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/animation_layer_reset_tests.rs"]
 mod animation_layer_reset_tests;
@@ -1204,7 +1381,11 @@ use selector_index::*;
 mod rule_index;
 mod style_cascade;
 mod style_apply;
+mod style_font;
+mod css_wide;
 mod style_share;
+mod ua_defaults;
+use ua_defaults::{apply_ua_control_defaults, replaced_aspect_ratio_hints};
 use style_share::*;
 mod restyle_plan;
 use restyle_plan::*;
@@ -1225,9 +1406,12 @@ pub use script_budget::{
     SCRIPT_LAYOUT_UNITS_PER_ELEMENT, forced_layout_elements, js_bytecode_ops, js_work_units,
 };
 mod engine_live;
+mod lists;
 mod engine_anim_frame;
 mod engine_scripts;
 mod engine_script_flush;
+mod engine_teardown;
+mod mse_decode;
 use engine_script_flush::*;
 mod engine_nav;
 mod engine_resources;
@@ -1265,6 +1449,9 @@ mod attr_value_escape_tests;
 #[path = "tests/css_has_tests.rs"]
 mod css_has_tests;
 #[cfg(test)]
+#[path = "tests/stylebench_tests.rs"]
+mod stylebench_tests;
+#[cfg(test)]
 #[path = "tests/container_query_tests.rs"]
 mod container_query_tests;
 #[cfg(test)]
@@ -1292,6 +1479,9 @@ mod clipboard_edit_tests;
 #[path = "tests/app_bridge_tests.rs"]
 mod app_bridge_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/deep_markup_tests.rs"]
+mod deep_markup_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/deep_relayout_cost_tests.rs"]
 mod deep_relayout_cost_tests;
 #[cfg(all(test, feature = "headless"))]
@@ -1318,6 +1508,9 @@ mod clock_chain_live_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/inserted_script_live_tests.rs"]
 mod inserted_script_live_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/script_filter_tests.rs"]
+mod script_filter_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/vm_interrupt_tests.rs"]
 mod vm_interrupt_tests;
@@ -1366,6 +1559,9 @@ mod post_form_referrer_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/post_navigation_tests.rs"]
 mod post_navigation_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/as_the_app_tests.rs"]
+mod as_the_app_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/post_onload_requests_tests.rs"]
 mod post_onload_requests_tests;
@@ -1439,6 +1635,9 @@ mod form_setter_calls_tests;
 #[path = "tests/document_title_tests.rs"]
 mod document_title_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/intl_default_locale_tests.rs"]
+mod intl_default_locale_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/template_in_head_tests.rs"]
 mod template_in_head_tests;
 #[cfg(all(test, feature = "headless"))]
@@ -1479,6 +1678,8 @@ thread_local! {
     pub(crate) static INLINE_SVG_MARKUP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Svg elements whose author paint style was computed afresh (SVG-PREPASS-CACHE's tests).
     pub(crate) static SVG_PAINT_COMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Svg paint maps worked out on this thread (SVG-PAINT-TWO-STATES' tests).
+    pub(crate) static SVG_PAINT_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Nodes whose custom properties an svg `var()` read folded afresh (SVG-CUSTOM-PROPS-MEMO's tests).
     pub(crate) static SVG_CUSTOM_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Svg paint rule selector lists split into members, or members' specificities
@@ -1495,8 +1696,20 @@ mod mouse_surface_tests;
 #[path = "tests/grid_flexible_row_tests.rs"]
 mod grid_flexible_row_tests;
 #[cfg(all(test, feature = "headless"))]
+#[path = "tests/grid_order_tests.rs"]
+mod grid_order_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/inline_edge_space_tests.rs"]
+mod inline_edge_space_tests;
+#[cfg(all(test, feature = "headless"))]
 #[path = "tests/place_shorthand_tests.rs"]
 mod place_shorthand_tests;
+#[cfg(all(test, target_os = "macos", feature = "headless"))]
+#[path = "tests/css_env_tests.rs"]
+mod css_env_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/flex_flow_tests.rs"]
+mod flex_flow_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/grid_block_axis_align_tests.rs"]
 mod grid_block_axis_align_tests;
@@ -1527,6 +1740,9 @@ mod grid_justify_content_auto_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/grid_sparse_step1_tests.rs"]
 mod grid_sparse_step1_tests;
+#[cfg(test)]
+#[path = "tests/grid_track_limit_tests.rs"]
+mod grid_track_limit_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/unitless_zero_tests.rs"]
 mod unitless_zero_tests;
@@ -1539,6 +1755,21 @@ mod border_shorthand_no_style_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/float_percent_height_tests.rs"]
 mod float_percent_height_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/absolute_last_pass_tests.rs"]
+mod absolute_last_pass_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/relative_inline_absolute_tests.rs"]
+mod relative_inline_absolute_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/nested_absolute_work_tests.rs"]
+mod nested_absolute_work_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/abspos_containing_width_tests.rs"]
+mod abspos_containing_width_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/abspos_controls_tests.rs"]
+mod abspos_controls_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/abspos_static_block_cb_tests.rs"]
 mod abspos_static_block_cb_tests;
@@ -1632,12 +1863,18 @@ mod zero_size_overflow_clip_tests;
 #[cfg(test)]
 #[path = "tests/table_engine_tests.rs"]
 mod table_engine_tests;
+#[cfg(test)]
+#[path = "tests/anonymous_table_tests.rs"]
+mod anonymous_table_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/ws_beside_block_replaced_tests.rs"]
 mod ws_beside_block_replaced_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/shadow_focus_nav_tests.rs"]
 mod shadow_focus_nav_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/slotchange_tests.rs"]
+mod slotchange_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/shadow_tree_tests.rs"]
 mod shadow_tree_tests;
@@ -1734,8 +1971,9 @@ mod clip_path_shape_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/script_global_lexical_tests.rs"]
 mod script_global_lexical_tests;
+use rustkit_net::document_type::DocumentType;
 use rustkit_net::policy::FetchPolicy;
-use rustkit_net::{LoaderConfig, NetError, ReferrerPolicy, Request, RequestDestination, ResourceLoader};
+use rustkit_net::{CookieSite, LoaderConfig, NetError, ReferrerPolicy, Request, RequestDestination, ResourceLoader};
 pub use rustkit_renderer::RenderStats;
 #[cfg(not(target_os = "macos"))]
 pub use rustkit_renderer::CaptureMetadata as ScreenshotMetadata;
@@ -1797,7 +2035,7 @@ pub enum EngineEvent {
     /// Navigation started.
     NavigationStarted { view_id: EngineViewId, url: Url },
     /// Navigation committed (first bytes received).
-    NavigationCommitted { view_id: EngineViewId, url: Url },
+    NavigationCommitted { view_id: EngineViewId, url: Url, nav_id: u64 },
     /// Page fully loaded.
     PageLoaded {
         view_id: EngineViewId,
@@ -1829,8 +2067,6 @@ pub enum EngineEvent {
     },
     /// View received focus.
     ViewFocused { view_id: EngineViewId },
-    /// Download started.
-    DownloadStarted { url: Url, filename: String },
     /// Image loaded.
     ImageLoaded {
         view_id: EngineViewId,
@@ -1853,13 +2089,13 @@ pub enum EngineEvent {
     FrameCommitted(FrameCommit),
 }
 
-/// The `Accept` of an image request: Chrome's image header without
-/// `image/avif`, which rustkit-codecs cannot decode. Without a header of
-/// its own an image request carried the transport's navigation default,
-/// which lists AVIF, and the image CDNs answered with it (44 `<img>`s on
-/// microsoft, shopify and walmart failed as "Unknown image format").
-/// Add `image/avif` back when a decoder lands.
-const IMAGE_ACCEPT: &str = rustkit_net::fetch_metadata::IMAGE_ACCEPT;
+// The `Accept` of an image request: Chrome's image header, with
+// `image/avif` only where rustkit-codecs decodes it (macOS 13 on). Without a
+// header of its own an image request carried the transport's navigation
+// default, which lists AVIF, and before the decoder the image CDNs'
+// answers failed (44 `<img>`s on microsoft, shopify and walmart failed as
+// "Unknown image format").
+use rustkit_net::fetch_metadata::image_accept;
 
 /// Frame spares built in this process and the time spent building them
 /// (`Engine::refill_spare`), logged at INFO on each build for the stress
@@ -1868,13 +2104,22 @@ static SPARES_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 static SPARE_BUILD_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// View state.
-#[allow(dead_code)]
 /// The document side of a subresource request (see
 /// [`Engine::subresource_referrer`]).
 #[derive(Debug, Clone, Default)]
 struct SubresourceReferrer {
     url: Option<Url>,
     policy: ReferrerPolicy,
+    /// The top-level page's site ([`Request::cache_site`]).
+    site: Option<String>,
+    /// What is behind the `blob:` URL this load is of ([`Engine::blob_of`]).
+    blob: Option<(bytes::Bytes, String)>,
+    /// The document's place among its page's documents, for `SameSite` cookies.
+    cookie_site: CookieSite,
+    /// The document whose security the requests are held to: this one, or the https one above it.
+    document: Option<Url>,
+    /// The images asked for were picked from a `srcset` or a `<picture>`.
+    image_set: bool,
 }
 
 impl SubresourceReferrer {
@@ -1883,11 +2128,16 @@ impl SubresourceReferrer {
     fn get_for(&self, url: Url, destination: RequestDestination) -> Request {
         let mut request = Request::get(url)
             .referrer_policy(self.policy)
+            .cookie_site(self.cookie_site.clone())
+            .container(rustkit_net::Container::Document(self.document.clone()))
             .destination(destination);
+        request.cache_site = self.site.clone();
+        request.blob = self.blob.clone();
+        request.image_set = self.image_set;
         if destination == RequestDestination::Image {
             request = request.header(
                 http::header::ACCEPT,
-                http::HeaderValue::from_static(IMAGE_ACCEPT),
+                http::HeaderValue::from_static(image_accept()),
             );
         }
         match &self.url {
@@ -1897,41 +2147,35 @@ impl SubresourceReferrer {
     }
 }
 
-/// The SVG sweep breaks a non-convex fill into consecutive trapezoids.
-/// Pack them once, so moving this list into a containing frame shares the
-/// points and the renderer can process a run with one transform and clip.
-/// Limit each run to keep batch growth and clipping at the edges bounded.
-fn append_svg_paint(out: &mut Vec<rustkit_layout::DisplayCommand>, paint: Vec<rustkit_layout::DisplayCommand>) {
-    use rustkit_layout::DisplayCommand as Cmd;
-    let mut iter = paint.into_iter();
-    while let Some(cmd) = iter.next() {
-        if let Cmd::FillPolygon { points, color } = &cmd {
-            if let Ok(first) = <[(f32, f32); 4]>::try_from(points.as_slice()) {
-                let rest = iter.as_slice().iter().take(127).take_while(|c| {
-                    matches!(c, Cmd::FillPolygon { points, color: next } if points.len() == 4 && color == next)
-                }).count();
-                if rest >= 7 {
-                    let mut quads = Vec::with_capacity(rest + 1);
-                    quads.push(first);
-                    for piece in iter.by_ref().take(rest) {
-                        if let Cmd::FillPolygon { points, .. } = piece {
-                            quads.push(points.as_slice().try_into().expect("four points"));
-                        }
-                    }
-                    out.push(Cmd::FillQuads { quads: quads.into(), color: *color });
-                    continue;
-                }
-            }
-        }
-        out.push(cmd);
-    }
-}
-
 /// Tiles one SVG background may paint before the rest are dropped: each
 /// tile is the document's whole command list again, so a 1px pattern
 /// repeated across a page would otherwise multiply into millions. The
 /// gradient lane caps at 50 per axis; this is the same total.
 const MAX_SVG_BACKGROUND_TILES: usize = 2500;
+
+/// The nearest whole pixel of the screen, a half going up, in CSS px (`rustkit_css::device_scale`).
+fn whole_px(v: f32) -> f32 {
+    let scale = rustkit_css::device_scale::get();
+    (v * scale + 0.5).floor() / scale
+}
+
+/// `rect` with its sides at whole pixels: where Chrome paints an image, a background or a mask.
+fn whole_px_rect(rect: rustkit_layout::Rect) -> rustkit_layout::Rect {
+    let (x, y) = (whole_px(rect.x), whole_px(rect.y));
+    let (width, height) = (whole_px(rect.x + rect.width) - x, whole_px(rect.y + rect.height) - y);
+    rustkit_layout::Rect { x, y, width, height }
+}
+
+/// Where the SVG that an `Image` command names is drawn. Chrome moves an inline `<svg>`'s box to a whole
+/// pixel and keeps its size, and the drawing moves along; an SVG file is an image ([`whole_px_rect`]).
+fn svg_image_rect(url: &str, dest: rustkit_layout::Rect, content_box: rustkit_layout::Rect) -> rustkit_layout::Rect {
+    if !url.starts_with("inline-svg:") {
+        return whole_px_rect(dest);
+    }
+    let x = dest.x + whole_px(content_box.x) - content_box.x;
+    let y = dest.y + whole_px(content_box.y) - content_box.y;
+    rustkit_layout::Rect { x, y, ..dest }
+}
 
 /// The vector commands that paint `svg` as a CSS background of the box
 /// `rect`: the document rendered once per tile the raster lane would draw
@@ -1950,6 +2194,7 @@ fn svg_background_commands(
     offset: (f32, f32),
     repeat: rustkit_layout::BackgroundRepeat,
 ) -> Vec<rustkit_layout::DisplayCommand> {
+    let rect = whole_px_rect(rect);
     let (width, height) = match (&svg.width, &svg.height, &svg.view_box) {
         (Some(_), Some(_), _) => svg.get_size(rect.width, rect.height),
         (_, _, Some(vb)) if vb.width > 0.0 && vb.height > 0.0 => {
@@ -1968,8 +2213,11 @@ fn svg_background_commands(
     }
     let mut commands = vec![rustkit_layout::DisplayCommand::PushClip(rect)];
     for tile in tiles {
+        // A tile under a pixel would round away.
+        let pixel = 1.0 / rustkit_css::device_scale::get();
+        let to = if tile.width < pixel || tile.height < pixel { tile } else { whole_px_rect(tile) };
         // A standalone SVG document: `currentColor` is the initial black.
-        for command in svg.render(tile.x, tile.y, tile.width, tile.height) {
+        for command in svg.render_onto((tile.width, tile.height), to, rustkit_css::Color::BLACK) {
             rustkit_layout::clip_vector_command(command, rect, &mut commands);
         }
     }
@@ -2041,7 +2289,6 @@ struct DocState {
     /// that came from no response (`load_html`).
     http_status: Option<u16>,
     document: Option<Rc<Document>>,
-    #[allow(dead_code)]
     layout: Option<Rc<LayoutBox>>,
     /// Where `layout` has its `position: fixed` boxes that the scroll
     /// leaves in place (`LayoutBox::held_fixed_paths`), read when the
@@ -2052,14 +2299,14 @@ struct DocState {
     /// The view's display list, shared with the presenter's newest
     /// `FrameCommit` for it (`Arc`: one allocation, two owners; a new
     /// layout replaces it, nothing writes into it).
-    #[allow(dead_code)]
     display_list: Option<Arc<DisplayList>>,
-    #[allow(dead_code)]
     bindings: Option<DomBindings>,
     /// The canvases of the page's bindings, held apart from them: the
     /// display list reads what they drew while the page's own scripts have
     /// the bindings out of the view (`run_page_scripts`).
     canvases: Option<rustkit_bindings::CanvasSource>,
+    /// The `blob:` URLs the document may read, held apart from the bindings for the same reason.
+    blob_urls: Option<rustkit_js::BlobUrls>,
     /// Each canvas's paint from the last display list, by node
     /// (`canvas_paint::CanvasPaint`): a canvas whose recording and box did
     /// not change is not painted again.
@@ -2139,14 +2386,27 @@ struct DocState {
     /// Script requests the live loop has started for the current document
     /// and not yet delivered.
     live_requests: Vec<script_net::LiveRequest>,
+    /// The current document's WebSockets.
+    web_sockets: Vec<web_sockets::Socket>,
     /// Modules a dynamic `import()` asked for after the load that the live
     /// loop has started and not yet supplied, and how many it has started
     /// for the current document (the page's module cap).
     live_modules: Vec<script_net::LiveModule>,
     live_modules_started: usize,
-    /// Image fetches the live loop has started for what the current
-    /// document's scripts added, and not yet kept.
+    /// Eager markup requests that can still delay window.load.
+    markup_images: Option<engine_resources::MarkupImages>,
+    /// Other image requests, including late arrivals after the load budget.
     live_images: Vec<script_net::LiveFuture<FetchedImages>>,
+    /// Coalesced count and arrival timestamp of live images waiting for a frame-aligned relayout.
+    pending_image_relayout_count: usize,
+    pending_image_relayout_since: Option<std::time::Instant>,
+    /// Scroll Y offset at which `<img loading="lazy">` visibility was last evaluated.
+    lazy_images_scroll_y: f32,
+    /// Remote `@font-face` fetches running in the background on `rustkit-net` (live app mode and
+    /// late/dynamically inserted stylesheets).
+    live_fonts: Vec<script_net::LiveFuture<(rustkit_layout::FontCacheKey, String, Result<Vec<u8>, String>)>>,
+    /// Remote font URLs already started for this document (prevents duplicate background fetches).
+    fonts_requested: std::collections::HashSet<Url>,
     /// MEDIA-AVF: the document's `<video>` / `<audio>` elements and their resources'
     /// fetches in flight (`media.rs`).
     media: media::MediaElements,
@@ -2155,7 +2415,7 @@ struct DocState {
     /// Stylesheet fetches still out: the load's past its subresource
     /// budget (Z row S6) and those for links scripts inserted (CH2.E20).
     /// Each lands in `fetched_sheets` under its URL on a live turn.
-    live_sheets: Vec<script_net::LiveFuture<(Url, Option<Stylesheet>)>>,
+    live_sheets: Vec<script_net::LiveFuture<(SheetRequest, Option<Stylesheet>)>>,
     /// The document's `<link rel=stylesheet>` elements in document order,
     /// each with its resolved URL: the load's, then as the live loop
     /// finds them. `external_stylesheets` is the sheet of each link whose
@@ -2169,17 +2429,17 @@ struct DocState {
     /// (`sheet_document_order`; #984 second HOLD: every external sheet
     /// used to come after every `<style>` sheet).
     external_sheet_owners: Rc<Vec<NodeId>>,
-    /// Every sheet this document has fetched, by URL; `None` when the
-    /// fetch failed or the body was not a sheet. A URL is fetched once per
+    /// Every sheet this document has fetched, by request (URL, `crossorigin`, `integrity`); `None` when the
+    /// fetch failed or the body was not a sheet. A request is made once per
     /// document (`sheet_urls_seen`) however many links name it.
-    fetched_sheets: std::collections::HashMap<Url, Option<Stylesheet>>,
+    fetched_sheets: std::collections::HashMap<SheetRequest, Option<Stylesheet>>,
     /// Every stylesheet link URL this document has requested, the load's
     /// and those its scripts inserted since (CH2.E20), so a link is
     /// fetched once.
-    sheet_urls_seen: std::collections::HashSet<Url>,
+    sheet_urls_seen: std::collections::HashSet<SheetRequest>,
     /// YAHOO-Y1: the stylesheet links that have fired `load` or `error`, by
     /// owner, with the URL they fired for (an `href` change fires again).
-    sheet_link_events: std::collections::HashMap<NodeId, Url>,
+    sheet_link_events: std::collections::HashMap<NodeId, SheetRequest>,
     /// YAHOO-Y1: the document's `<link rel=preload as=style>` elements: each
     /// URL is fetched once into `fetched_sheets` (a stylesheet link naming
     /// it later takes that sheet) and the link fires `load` or `error`.
@@ -2194,11 +2454,10 @@ struct DocState {
     /// `async = false` script waits for the in-order scripts before it) and
     /// fires `load` or `error`. A new document retires the queue.
     live_inserted: script_net::InsertedScripts,
-    /// Navigation whose `window` `load` is waiting on [`Self::live_inserted`].
-    /// Set only by [`Engine::load_url_yielding`], after `DOMContentLoaded`,
-    /// when an inserted script is still queued. `None` for [`Engine::load_url`]
-    /// and for a page that inserted nothing: those fire `load` before they
-    /// return. A newer document clears it without firing `load`.
+    /// The large scripts the document has run, for the limit on them.
+    script_sizes: Rc<script_sizes::ScriptSizes>,
+    /// Yielded navigation waiting on inserted scripts or eager markup images
+    /// after DOMContentLoaded. A new document abandons it without firing load.
     load_tail: Option<u64>,
     /// POST-NAVIGATION: a form POST handed to the embedder as a navigation to its action URL and
     /// not yet loaded. The embedder navigates by URL, so the body waits here and the next load of
@@ -2207,9 +2466,18 @@ struct DocState {
     /// Who started the navigation the embedder was last handed (`take_script_navigation*`), for the load of
     /// that URL: its Sec-Fetch-Site, Sec-Fetch-User and Referer (NAV-INITIATOR-METADATA).
     nav_initiator: std::cell::RefCell<Option<NavInitiator>>,
+    /// Who asks for the next load ([`Engine::next_load_by`]), taken by it.
+    load_by: std::cell::Cell<Option<LoadBy>>,
     /// WINDOW-OPEN: the bodies of POST forms aimed at a new tab, by action URL, until
     /// [`Engine::take_open_requests`] hands them out with their requests.
     open_posts: std::cell::RefCell<Vec<(String, OpenPost)>>,
+    /// Files navigations of this view were answered with, by the URL asked for, until [`Engine::take_downloads`].
+    downloads: std::cell::RefCell<Vec<(Url, rustkit_net::DownloadJob)>>,
+    /// Files this tab saved since the person last did something in it, and the number of the activation
+    /// they were counted from ([`Engine::may_save`]). Kept across documents.
+    saved_since: std::cell::Cell<(u64, u32)>,
+    /// Who the embedder says asked for the next load, and its URL ([`Engine::load_asked_by`]).
+    asked_by: std::cell::RefCell<Option<(Url, AskedBy)>>,
     /// Navigations this view has begun (`begin_nav_as`): an armed POST is for the next one only.
     navs_begun: u64,
     /// Causes noted since the last relayout (see `relayout_cause`).
@@ -2232,17 +2500,15 @@ struct FrameState {
     /// the parent's at the iframe's content box.
     view: EngineViewId,
     scroll_index: rustkit_renderer::ScrollIndex,
-    #[allow(dead_code)]
-    url: Url,
 }
 
 /// The display-list key of the iframe element `node`'s replaced box.
 fn frame_key(node: usize) -> String {
-    format!("rustkit-frame:{node}")
+    format!("{}frame:{node}", rustkit_layout::NO_RATIO_KEY_PREFIX)
 }
 
 fn frame_node(key: &str) -> Option<usize> {
-    key.strip_prefix("rustkit-frame:").and_then(|n| n.parse().ok())
+    key.strip_prefix(rustkit_layout::NO_RATIO_KEY_PREFIX)?.strip_prefix("frame:")?.parse().ok()
 }
 
 /// The document that started a navigation, held for the load of its URL ([`DocState::nav_initiator`]). As an
@@ -2255,6 +2521,8 @@ struct NavInitiator {
     policy: ReferrerPolicy,
     /// The page had transient user activation when the navigation was taken (a click, a key press).
     user: bool,
+    /// The request says so in its Referer and Fetch Metadata too. A new tab's (WINDOW-OPEN) only decides cookies.
+    refers: bool,
     armed_at: std::time::Instant,
     after_nav: u64,
 }
@@ -2285,6 +2553,12 @@ struct ViewState {
     /// (`EngineConfig::nested_contexts`), and the navigation they belong to.
     frames: HashMap<usize, FrameState>,
     frames_nav: u64,
+    /// This view is an iframe's document: its parent's frames draw it and no window hears its events.
+    framed: bool,
+    /// The painted frame of this view its iframes' boxes were last read from (`follow_frame_boxes`).
+    frames_sized_at: Option<(u64, u64)>,
+    /// For a frame's view: what its loads are cached under (`fetch_site::framed_site`), from before it loads anything.
+    framed_in: Option<Option<String>>,
     /// What the last wheel moved, while a run of wheels holds to it.
     wheel_gesture: Option<WheelGesture>,
     /// CH2.E7: a styled scrollbar's thumb being dragged, from the press to
@@ -2306,6 +2580,11 @@ struct ViewState {
     frames_presented: u64,
     /// SKIP-IDENTICAL-RENDER: commits that were the frame on screen, so not drawn again.
     frames_unchanged: u64,
+    /// Nesting depth of deferred-render scopes: while > 0, `Engine::render`
+    /// records `render_deferred = true` instead of committing/presenting
+    /// immediately so multi-relayout turns coalesce into one frame at turn end.
+    defer_render: u32,
+    render_deferred: bool,
     /// CH3.A7: the app owns this view (its chrome, a panel). Only a
     /// document the app loads into such a view (`load_html`) gets the app
     /// bridge (`window.ipc`, `window.hiwaveChrome`); web content never does.
@@ -2349,8 +2628,6 @@ struct ViewState {
     /// so Stop on a loaded page still drops the decodes it has out while
     /// later images on the same document (and `nav_id`) decode normally.
     decode_epoch: u64,
-    #[allow(dead_code)]
-    nav_event_rx: mpsc::UnboundedReceiver<LoadEvent>,
     /// A listener cancelled the `pointerdown` of the press in progress:
     /// its `mousedown` and `mouseup` are not fired (Pointer Events §11.3).
     compat_mouse_suppressed: bool,
@@ -2367,6 +2644,8 @@ struct ViewState {
     /// keyup it has not (key code, key), so a tab hidden mid-press hears
     /// their keyup (`tab_focus.rs`).
     keys_held: Vec<(u32, String)>,
+    /// The same for dead keys, by their `code` (`dead_key.rs`).
+    dead_keys_held: Vec<&'static str>,
     /// Where the pointer was at its last move, in viewport coordinates.
     pointer_at: Option<(f32, f32)>,
     /// The frame (`frame_generation`, scroll offset) the hovered chain was
@@ -2402,8 +2681,22 @@ struct ViewState {
     /// it came back: `document.hasFocus()` is false. A view that was never
     /// told either way (a headless one) reads as focused.
     view_blurred: bool,
+    /// VIEW-PER-TAB VT2: the view's tab is behind another one, or its window is minimised
+    /// (`PageCmd::SetVisible`): `document.hidden`, and every new document starts so.
+    page_hidden: bool,
+    /// VT2: what the page's bindings last heard of its sound (`set_page_audible`).
+    page_audible: bool,
+    /// WINDOW-CLOSE: what the embedder said about the view's tab ([`Engine::set_close_rights`]);
+    /// every new document gets it.
+    close_rights: CloseRights,
     /// Headless bounds (only set for headless views, None for window-based views).
     headless_bounds: Option<Bounds>,
+    /// The page zoom (#988, `page_zoom`): points per CSS px. A frame has its page's.
+    zoom: f32,
+    /// Device px per point: the display's scale.
+    backing: f32,
+    /// A frame's view: its bounds are CSS px, not the window's.
+    bounds_are_css: bool,
     /// Bounds the view was given since its last layout (`set_view_bounds`):
     /// the next live turn lays out once, at these, and fires `resize`.
     pending_resize: Option<Bounds>,
@@ -2486,7 +2779,7 @@ impl ViewState {
             .sheet_links
             .iter()
             .filter_map(|link| {
-                let sheet = self.fetched_sheets.get(&link.url)?.as_ref()?;
+                let sheet = self.fetched_sheets.get(&link.request)?.as_ref()?;
                 Some((link.owner, sheet.cssom_text.clone()))
             })
             .collect();
@@ -2588,6 +2881,17 @@ impl ViewState {
         }
     }
 
+    /// Before navigation `nav_id` commits `next`: whether the window may keep the page's picture
+    /// until `next` draws. As Chrome 148 (`Navigator::DidNavigate`): for a page of the same origin,
+    /// and for any page once the person has pressed or typed in this one.
+    fn clear_picture_for(&self, next: &Url, nav_id: u64) {
+        let same_origin = self.url.as_ref().is_some_and(|url| url.origin() == next.origin());
+        let used = self.bindings.as_ref().is_some_and(|b| b.media_activated());
+        if !same_origin && !used {
+            self.control.clear_picture(nav_id);
+        }
+    }
+
     /// Drops what belonged to the last document. Both load paths call
     /// this where they store the new one, before anything is laid out.
     fn reset_for_new_document(&mut self) {
@@ -2605,9 +2909,23 @@ impl ViewState {
         self.lay.tree_styles.borrow_mut().clear();
         self.lay.checked_states.borrow_mut().clear();
         self.lay.shown_images.borrow_mut().clear();
+        self.lay.boxless_styles.borrow_mut().clear();
+        self.lay.pseudo_styles.borrow_mut().clear();
+        self.lay.svg_paint.borrow_mut().take();
+        self.lay.svg_inline_display.borrow_mut().clear();
+        self.lay.svg_walked.borrow_mut().clear();
+        self.lay.layout_loan.borrow_mut().take();
+        self.lay.forced_numbering.borrow_mut().take();
+        *self.lay.attr_reads.borrow_mut() = Rc::new(None);
+        *self.lay.select_typeahead.borrow_mut() = (0, crate::select_popup::TypeAhead::default());
+        self.lay.forget_script_restyle();
+        self.bindings = None;
+        self.presented = None;
         *self.lay.failed_images.borrow_mut() = layout_ctx::FailedImages::default();
         *self.lay.loaded_images.borrow_mut() = layout_ctx::LoadedImages::default();
+        *self.lay.blob_images.borrow_mut() = blob_images::BlobImages::default();
         self.lay.select_popup.borrow_mut().take();
+        self.lay.validity_bubble.take();
         self.lay.select_popup_release.set(false);
         self.lay.select_popup_opening_press.set(false);
         self.lay.element_scrolls.borrow_mut().clear();
@@ -2663,12 +2981,20 @@ impl ViewState {
         // (Prometheus, #905 R1: a failed bindings creation must not leave
         // the old page's canvases painting into same-id nodes).
         self.canvases = None;
+        self.blob_urls = None;
         self.canvas_paints.clear();
         // The last document's requests are nobody's now.
         self.live_requests.clear();
+        self.web_sockets.clear();
         self.live_modules.clear();
         self.live_modules_started = 0;
+        self.markup_images = None;
         self.live_images.clear();
+        self.pending_image_relayout_count = 0;
+        self.pending_image_relayout_since = None;
+        self.lazy_images_scroll_y = 0.0;
+        self.live_fonts.clear();
+        self.fonts_requested.clear();
         self.media = media::MediaElements::default();
         self.live_media.clear();
         self.lay.media_sizes.borrow_mut().clear();
@@ -2687,6 +3013,7 @@ impl ViewState {
             self.control.end_load(nav_id);
         }
         self.live_inserted.retire(self.nav_id);
+        self.script_sizes = Rc::new(self.script_sizes.for_next_document());
         // The last document's sheets, before the first layout of this one.
         // `load_subresources` assigns the new document's when they have
         // been fetched, which is after a document that links none has been
@@ -2697,6 +3024,10 @@ impl ViewState {
         self.lay.sheet_cache.borrow_mut().clear();
         self.lay.prepared_sheets.borrow_mut().take();
         self.initial_layout_deferred = false;
+        // Its boxes and picture too: until the new document is laid out
+        // there is nothing of it to draw or to hit.
+        self.layout = None;
+        self.display_list = None;
         self.images_attempted.clear();
         self.stopped_images.clear();
     }
@@ -2779,15 +3110,21 @@ pub struct EngineConfig {
     /// budget stops a runaway and this is only a backstop. 10M ended a
     /// legitimate heavy loop in 50 to 70 ms in an optimized build (JS1).
     pub script_loop_iteration_limit: u64,
+    /// How large a page's scripts may be, one and together. One over the limit is not run: its element hears
+    /// `error` and the page's console says so.
+    pub script_size_limits: ScriptSizeLimits,
     /// Device pixel ratio an image's `srcset` is selected for (E54b): 1.0 for the headless and
     /// parity captures, the display's scale in the app. Not a layout scale: boxes stay in CSS px.
     pub device_pixel_ratio: f32,
-    /// Wall-clock budget for each subresource phase of a load (stylesheets,
-    /// then web fonts, then images). A fetch not finished when its phase's
-    /// budget runs out is dropped, and the page renders without it. The
-    /// network client's own timeout (30s) equals the real-site board's
-    /// whole capture budget, so one stalled stylesheet used to blank the page.
+    /// How long a load waits for each subresource phase (stylesheets, then
+    /// web fonts, then images). The page renders without what is still out
+    /// then; a stylesheet or an image goes on and is put in when it arrives,
+    /// a font is dropped. The network client's own limit (30s) equals the
+    /// real-site board's whole capture budget, so one stalled stylesheet
+    /// used to blank the page.
     pub subresource_budget_ms: u64,
+    /// How long a request of the loader may go without a byte before it ends as failed.
+    pub network_silence_ms: u64,
     /// Register the script-network bridge on pages loaded from a URL, so
     /// the page's `XMLHttpRequest`/`fetch` (built on the bridge) can reach
     /// the network, always under the page's `FetchPolicy`. Off: those
@@ -2800,22 +3137,32 @@ pub struct EngineConfig {
     pub script_network_rounds: u32,
     /// Same-origin `<iframe>` documents (nested browsing contexts, Stage 2
     /// of docs/diagnostics/2026-11-11/nested-browsing-contexts-plan.md).
-    /// Off by default: an iframe stays an empty box with `contentWindow`
-    /// null, as before.
+    /// Enabled by the macOS app. Other callers can opt in with `HIWAVE_NESTED_CONTEXTS=1`.
     pub nested_contexts: bool,
-    /// `WebAssembly` in every realm (WASM W1, docs/design/WASM-W1.md). Off
-    /// unless `HIWAVE_WEBASSEMBLY=1`: defining it changes what real pages do
-    /// (they take their wasm path), and W1 has stated gaps (no memory grow).
+    /// `WebAssembly` in every realm (WASM W1, docs/design/WASM-W1.md).
+    /// Enabled by the macOS app. Other callers can opt in with `HIWAVE_WEBASSEMBLY=1`.
     pub webassembly: bool,
+    /// `WebSocket` in every realm with the script network. On unless `HIWAVE_WEBSOCKET=0`; to ship it off,
+    /// make the default `== Some("1")`, as for `webassembly`.
+    pub web_socket: bool,
     /// With nested contexts on: pre-built spare frames, so a frame inserted
     /// by script has its about:blank document at once (JETSTREAM-IFRAME-SYNC).
     /// On by default; tests can set this to `false` to compare late attach.
     pub frame_spares: bool,
     /// Optional replay proxy URL (test-only, for deterministic HAR replay).
     pub replay_proxy: Option<Url>,
+    /// See `rustkit_net::LoaderConfig::any_loopback_web_socket`: for test hosts only.
+    pub any_loopback_web_socket: bool,
     /// A cookie jar shared with other engines (MULTI-VIEW-TABS: the app's one
     /// jar for every tab). `None`: the engine's loader keeps a jar of its own.
     pub cookie_jar: Option<Arc<rustkit_net::CookieJar>>,
+    /// A shared HTTP memory cache across engines/tabs (`None`: isolated per engine).
+    pub http_cache: Option<Arc<rustkit_net::MemoryCache>>,
+    /// A shared HTTP/2 + HTTP/1.1 connection pool and DNS cache across engines/tabs (`None`: isolated).
+    pub connection_pool: Option<Arc<rustkit_net::ConnectionPool>>,
+    /// Each site's page zoom, shared with other engines and the app (#988): a document starts at
+    /// its site's. `None`: a view keeps the zoom it was given ([`Engine::set_view_zoom`]).
+    pub site_zooms: Option<SiteZooms>,
     /// Stop a page script that is still running when `script_budget_ms` is
     /// spent, at its next call into the host (a read or write of the
     /// document: most DOM methods; a property the bindings keep in script
@@ -2857,7 +3204,7 @@ pub struct EngineConfig {
     /// one starts (load budget fix B, owner 2026-12-02).
     pub live_script_stop_ms: Option<u64>,
     /// Copy, cut and paste use the system clipboard (macOS `NSPasteboard`,
-    /// CH2.E3) instead of an in-memory one. Off by default: tests and
+    /// CH2.E3; on Windows the Windows clipboard) instead of an in-memory one. Off by default: tests and
     /// captures must not touch the user's clipboard. The app turns it on.
     pub system_clipboard: bool,
     /// The embedder loads the URL a page's script asks for
@@ -2903,17 +3250,24 @@ impl Default for EngineConfig {
             script_budget_wall_backstop_ms: 10_000,
             timer_horizon_ms: 5_000,
             script_loop_iteration_limit: 1_000_000_000,
+            script_size_limits: ScriptSizeLimits::default(),
             device_pixel_ratio: 1.0,
             subresource_budget_ms: 8_000,
+            network_silence_ms: 30_000,
             script_network_enabled: true,
             script_network_rounds: 8,
-            // Off unless `HIWAVE_NESTED_CONTEXTS=1`: the switch for trying
-            // frames in a built app or parity-capture before the flip.
+            // These switches control engine defaults. The macOS app explicitly
+            // enables both nested contexts and WebAssembly.
             nested_contexts: std::env::var("HIWAVE_NESTED_CONTEXTS").ok().as_deref() == Some("1"),
             webassembly: std::env::var("HIWAVE_WEBASSEMBLY").ok().as_deref() == Some("1"),
+            web_socket: std::env::var("HIWAVE_WEBSOCKET").ok().as_deref() != Some("0"),
             frame_spares: true,
             replay_proxy: None,
+            any_loopback_web_socket: false,
             cookie_jar: None,
+            http_cache: None,
+            connection_pool: None,
+            site_zooms: None,
             interrupt_scripts_at_budget: false,
             live_turn_budget_ms: 5_000,
             live_script_stop_ms: None,
@@ -3070,14 +3424,6 @@ enum ScriptTiming {
     Async,
 }
 
-/// The largest page script `run_page_scripts` starts. It was 4 MiB while
-/// Boa's parse and compile grew with the square of a scope's variables:
-/// YouTube's 10.9 MB `kevlar_base` bundle ran for 12.7 s. Since the scope
-/// name index (#1376) that bundle parses in about 1.4 s and compiles in about
-/// 0.6 s, so the limit now bounds memory, not time: Boa peaks at about 85
-/// bytes per source byte, about 1.4 GB for a 16 MiB script.
-const MAX_PAGE_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
-
 /// Why an inline HTML load (`load_html`) does not run a script: it runs
 /// inline classic scripts only. Every other `Skipped` there is a script it
 /// meant to run and could not.
@@ -3107,6 +3453,7 @@ struct ScriptFeed {
     slots: Rc<std::cell::RefCell<Vec<Option<FetchedScript>>>>,
     driver: Option<futures::future::LocalBoxFuture<'static, ()>>,
     prefetch: module_prefetch::ModulePrefetch,
+    rules: Rc<module_prefetch::ModuleRules>,
 }
 
 impl ScriptFeed {
@@ -3137,7 +3484,7 @@ impl ScriptFeed {
             0,
             Err(ScriptOutcome::Skipped("script fetch lost")),
             false,
-            ScriptFetched { kind, fetch: None, arrived: None, without_detail: false },
+            ScriptFetched { kind, requested: None, fetch: None, arrived: None, without_detail: false },
         ))
     }
 
@@ -3176,10 +3523,12 @@ impl ScriptFeed {
 
 /// What the Inspector's `script` record says about how a page script was
 /// loaded (`inspector::ScriptEnd`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ScriptFetched {
     /// `parser`, `defer`, `async` or `module`.
     kind: &'static str,
+    /// The URL it was asked for as; `None` for an inline script.
+    requested: Option<Url>,
     /// How long its fetch took; `None` for an inline script.
     fetch: Option<std::time::Duration>,
     /// When its body or failure arrived; `None` for an inline script.
@@ -3278,6 +3627,8 @@ pub enum FetchFailure {
     /// A `crossorigin` script whose response the CORS check refused (the reason). Chrome 148 does not run
     /// it either, and its element hears `error` (SCRIPT-CROSSORIGIN-MODE).
     Cors(String),
+    /// A script whose response its `integrity` does not allow. It does not run and its element hears `error`.
+    Integrity(rustkit_net::integrity::IntegrityError),
 }
 
 impl std::fmt::Display for FetchFailure {
@@ -3292,6 +3643,7 @@ impl std::fmt::Display for FetchFailure {
             },
             FetchFailure::Transport(message) => f.write_str(message),
             FetchFailure::Cors(why) => write!(f, "CORS: {why}"),
+            FetchFailure::Integrity(why) => write!(f, "integrity: {why}"),
         }
     }
 }
@@ -3325,7 +3677,7 @@ fn load_lost_a_script(log: &[ScriptRecord]) -> bool {
         let lost_in_chromium_too = matches!(
             record.outcome,
             ScriptOutcome::Nomodule
-                | ScriptOutcome::FetchFailed(FetchFailure::Status(_) | FetchFailure::Cors(_))
+                | ScriptOutcome::FetchFailed(FetchFailure::Status(_) | FetchFailure::Cors(_) | FetchFailure::Integrity(_))
         );
         !callback && !lost_in_chromium_too && record.outcome != ScriptOutcome::Ran
     })
@@ -3421,64 +3773,10 @@ fn parent_of_view(engine: &Engine, id: EngineViewId) -> Option<&DomBindings> {
 /// number of frames instead.
 pub(crate) const MAX_FRAME_DEPTH: usize = 16;
 
-/// What a frame's response becomes, by its MIME type (IFR-CT), as Chrome
-/// for Testing 148 renders a same-origin frame's response: only HTML types
-/// are parsed as markup; text and JSON become a text document, an image an
-/// image document, and anything else is downloaded (no document).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FrameDocumentKind {
-    Html,
-    Text,
-    Json,
-    Image,
-    Download,
-}
-
-impl FrameDocumentKind {
-    /// From the response's MIME essence (`type/subtype`, lowercased).
-    fn of(essence: Option<&str>) -> Self {
-        let Some(essence) = essence else {
-            // No type: sniffed as HTML, as a page with none is.
-            return Self::Html;
-        };
-        let (top, sub) = essence.split_once('/').unwrap_or((essence, ""));
-        match (top, sub) {
-            ("text", "html") | ("application", "xhtml+xml") => Self::Html,
-            ("application", "json") => Self::Json,
-            (_, sub) if sub.ends_with("+json") => Self::Json,
-            ("text", _) => Self::Text,
-            ("application", "javascript" | "ecmascript" | "x-javascript") => Self::Text,
-            // An SVG image is shown as an image here (Chrome renders it as
-            // an SVG document; a stated deviation).
-            ("image", _) => Self::Image,
-            _ => Self::Download,
-        }
-    }
-
-    /// The markup the frame's document is parsed from.
-    fn markup(self, body: String, url: &Url) -> String {
-        fn escape(text: &str) -> String {
-            text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-        }
-        match self {
-            Self::Html | Self::Download => body,
-            Self::Text => format!(
-                "<html><head></head><body><pre style=\"word-wrap: break-word; white-space: pre-wrap;\">{}</pre></body></html>",
-                escape(&body)
-            ),
-            Self::Json => format!(
-                "<html><head></head><body><pre>{}</pre><div class=\"json-formatter-container\"></div></body></html>",
-                escape(&body)
-            ),
-            Self::Image => {
-                let name = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or("").to_string();
-                let src = escape(url.as_str()).replace('"', "&quot;");
-                format!(
-                    "<html><head><title>{}</title></head><body><img style=\"display: block;-webkit-user-select: none;\" src=\"{src}\"></body></html>",
-                    escape(&name)
-                )
-            }
-        }
+impl Engine {
+    /// Whether a page can play `content_type`.
+    pub(crate) fn plays(&self, content_type: &str) -> bool {
+        self.media_backend.is_some() && !media::can_play_type(content_type).is_empty()
     }
 }
 
@@ -3500,7 +3798,7 @@ pub enum LoadYield {
     /// `window` `load` has fired and `PageLoaded` was sent.
     Complete,
     /// `DOMContentLoaded` has fired. `readyState` is `interactive`.
-    /// Inserted scripts are still arriving; live turns finish the load.
+    /// Inserted scripts or eager images are still arriving; live turns finish the load.
     Yielded,
 }
 
@@ -3532,7 +3830,7 @@ thread_local! {
 /// holding a view borrow can use it.
 fn image_env_of(config: &EngineConfig, viewport: Option<(f32, f32)>) -> image_source::Env {
     let (w, h) = viewport.unwrap_or((800.0, 600.0));
-    image_source::Env { viewport_w: w, viewport_h: h, dpr: config.device_pixel_ratio.max(0.1) }
+    image_source::Env { viewport_w: w, viewport_h: h, dpr: (config.device_pixel_ratio * rustkit_css::device_scale::get()).max(0.1) }
 }
 
 /// Opens a turn of script on `bindings` for the watchdog, which stops it
@@ -3720,6 +4018,8 @@ pub struct Engine {
     /// (`docs/design/MEDIA_AVF.md` §3.2). `None` (the default until step 6): media
     /// elements load their metadata and nothing more.
     media_backend: Option<Arc<dyn rustkit_media::host::MediaBackend>>,
+    /// The shield's script filters for a document's URL ([`ScriptFilter`]); `None`: none.
+    script_filter: Option<ScriptFilter>,
     /// DIALOGS: what shows the pages' alerts, confirms and prompts
     /// ([`Engine::set_dialog_handler`]); every page's bindings ask it.
     dialogs: Rc<std::cell::RefCell<Option<EngineDialogHandler>>>,
@@ -4090,6 +4390,9 @@ pub struct OpenRequest {
     /// embedder that loads the tab in another view arms it there first
     /// ([`Engine::arm_open_post`]).
     pub post: Option<OpenPost>,
+    /// The page that asked, for the tab's cookies: armed on the view that asked, as `post` is; an embedder
+    /// that loads the tab in another view arms it there first ([`Engine::arm_opener`]).
+    pub from: Option<Url>,
 }
 
 /// The POST a form sends to the tab it opens ([`OpenRequest::post`]).
@@ -4193,13 +4496,19 @@ impl Engine {
         nav_seq: Arc<AtomicU64>,
     ) -> Result<Self, EngineError> {
         info!("Initializing RustKit Engine");
+        // Before the first page or worker realm: the engine's Intl answers with the host's locale, as the shim and navigator do.
+        rustkit_bindings::set_host_intl_default_locale();
 
         // Initialize ResourceLoader
         let loader_config = LoaderConfig {
             user_agent: config.user_agent.clone(),
             cookies_enabled: config.cookies_enabled,
             replay_proxy: config.replay_proxy.clone(),
+            any_loopback_web_socket: config.any_loopback_web_socket,
             cookie_jar: config.cookie_jar.clone(),
+            http_cache: config.http_cache.clone(),
+            connection_pool: config.connection_pool.clone(),
+            default_timeout: std::time::Duration::from_millis(config.network_silence_ms),
             ..Default::default()
         };
         let loader = Arc::new(
@@ -4219,6 +4528,7 @@ impl Engine {
             presenter,
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             dialogs: Rc::default(),
             nav_seq,
             host_reentry_override: None,
@@ -4272,11 +4582,16 @@ impl Engine {
         viewhost_id: ViewId,
         headless_bounds: Option<Bounds>,
     ) -> ViewState {
-        let (nav_tx, nav_rx) = mpsc::unbounded_channel();
+        // The engine publishes its own EngineEvents. Drop the unused core
+        // receiver immediately so load events cannot accumulate for the life of the view.
+        let (nav_tx, _) = mpsc::unbounded_channel();
         let navigation = NavigationStateMachine::new(nav_tx);
         ViewState {
             frames: HashMap::new(),
             frames_nav: 0,
+            framed: false,
+            frames_sized_at: None,
+            framed_in: None,
             doc: DocState {
                 base_url_cache: std::cell::RefCell::new(None),
                 lay: Rc::default(),
@@ -4289,6 +4604,7 @@ impl Engine {
                 display_list: None,
                 bindings: None,
                 canvases: None,
+                blob_urls: None,
                 canvas_paints: HashMap::new(),
                 hovered_node: None,
                 pending_dirty: None,
@@ -4313,9 +4629,16 @@ impl Engine {
                 images_planned_for: 0,
                 script_policy: None,
                 live_requests: Vec::new(),
+                web_sockets: Vec::new(),
                 live_modules: Vec::new(),
                 live_modules_started: 0,
+                markup_images: None,
                 live_images: Vec::new(),
+                pending_image_relayout_count: 0,
+                pending_image_relayout_since: None,
+                lazy_images_scroll_y: 0.0,
+                live_fonts: Vec::new(),
+                fonts_requested: std::collections::HashSet::new(),
                 media: media::MediaElements::default(),
                 live_media: Vec::new(),
                 live_sheets: Vec::new(),
@@ -4327,10 +4650,15 @@ impl Engine {
                 style_preloads: Vec::new(),
                 sheets_checked_for: None,
                 live_inserted: script_net::InsertedScripts::new(),
+                script_sizes: Rc::new(script_sizes::ScriptSizes::new(self.config.script_size_limits)),
                 load_tail: None,
                 armed_post: std::cell::RefCell::new(None),
                 nav_initiator: std::cell::RefCell::new(None),
+                load_by: std::cell::Cell::new(None),
                 open_posts: std::cell::RefCell::new(Vec::new()),
+                downloads: std::cell::RefCell::default(),
+                saved_since: std::cell::Cell::default(),
+                asked_by: std::cell::RefCell::default(),
                 navs_begun: 0,
                 relayout_pending: PendingCauses::default(),
                 relayout_stats: RelayoutStats::default(),
@@ -4346,11 +4674,12 @@ impl Engine {
             presented: None,
             frames_presented: 0,
             frames_unchanged: 0,
+            defer_render: 0,
+            render_deferred: false,
             navigation,
             nav_id: 0,
             nav_signal: Arc::new(tokio::sync::Notify::new()),
             decode_epoch: 0,
-            nav_event_rx: nav_rx,
             compat_mouse_suppressed: false,
             wheel_gesture: None,
             scrollbar_drag: None,
@@ -4359,6 +4688,7 @@ impl Engine {
             focus_by_pointer: false,
             space_armed: None,
             keys_held: Vec::new(),
+            dead_keys_held: Vec::new(),
             pointer_at: None,
             hover_hit_at: None,
             primary_button_down: false,
@@ -4372,7 +4702,13 @@ impl Engine {
             select_drag: None,
             view_focused: false,
             view_blurred: false,
+            page_hidden: false,
+            page_audible: false,
+            close_rights: CloseRights::default(),
             headless_bounds,
+            zoom: 1.0,
+            backing: 1.0,
+            bounds_are_css: false,
             pending_resize: None,
             announced_viewport: None,
             inspector: Inspector::new(&self.config.inspector),
@@ -4602,6 +4938,7 @@ impl Engine {
 
     /// Destroy a view.
     pub fn destroy_view(&mut self, id: EngineViewId) -> Result<(), EngineError> {
+        self.destroy_frame_subtree(id);
         let view = self
             .views
             .remove(&id)
@@ -4688,11 +5025,14 @@ impl Engine {
         let view = self.views.get(&id).ok_or(EngineError::ViewNotFound(id))?;
         let viewhost_id = view.viewhost_id;
         let is_headless = view.headless_bounds.is_some();
+        let backing = view.backing;
 
-        debug!(?id, ?bounds, is_headless, "Resizing view");
+        debug!(?id, ?bounds, is_headless, backing, "Resizing view");
 
-        if let Some(presenter) = self.presenter.as_mut() {
-            presenter.apply_bounds(viewhost_id, is_headless, bounds)?;
+        // A frame's document has no texture of its own (its page's frame draws it), so its size has no
+        // texture's limits: it may be 0x0, or past the GPU's largest.
+        if let Some(presenter) = self.presenter.as_mut().filter(|_| !view.framed) {
+            presenter.apply_bounds(viewhost_id, is_headless, bounds, backing)?;
         }
 
         if is_headless {
@@ -4743,12 +5083,13 @@ impl Engine {
             self.relayout_for(id, RelayoutCause::Resize)?;
         }
 
+        let css = self.enter_zoom(id, bounds);
         if let Some(view) = self.views.get_mut(&id) {
             // As `fire_mouse`: a document being left hears no `resize`;
             // `innerWidth`/`innerHeight` are kept current all the same.
             let leaving = view.control.stops_all();
             if let Some(bindings) = view.doc.bindings.as_ref().filter(|_| !view.doc.script_retired) {
-                let sized = bindings.set_dimensions(bounds.width as f64, bounds.height as f64);
+                let sized = bindings.set_dimensions(page_zoom::whole_px(css.0), page_zoom::whole_px(css.1));
                 if leaving {
                     debug!(?id, "Resize event not dispatched: the document is being left");
                 } else {
@@ -4972,12 +5313,8 @@ impl Engine {
             return false;
         };
         jar.clear();
+        load_source::clear();
         true
-    }
-
-    /// Get the download manager.
-    pub fn download_manager(&self) -> Arc<rustkit_net::DownloadManager> {
-        self.loader.download_manager()
     }
 
     /// Get GPU info.
@@ -4991,27 +5328,21 @@ impl Engine {
 
     /// Load an image from a URL.
     pub async fn load_image(&self, view_id: EngineViewId, url: Url) -> Result<(), EngineError> {
-        let image_manager = self.lctx.image_manager.clone();
+        let image_manager = self.images_of(view_id).manager.clone();
         let event_tx = self.event_tx.clone();
         let referrer = self.subresource_referrer(view_id);
 
         let inspector = self.views.get(&view_id).map(|v| v.inspector.clone());
-        let deadline = self.subresource_deadline();
-        let load = fetch_raster_image(
+        let loaded = fetch_raster_image(
             &self.loader,
             &image_manager,
             &referrer,
             url.clone(),
             self.decode_nav(view_id),
-            inspector.as_ref().map(|i| (i, "script", deadline)),
-        );
-        let loaded = tokio::time::timeout_at(deadline, load)
-            .await
-            .unwrap_or_else(|_| {
-                Err(rustkit_image::ImageError::FetchError(
-                    "over the subresource budget".into(),
-                ))
-            });
+            inspector.as_ref().map(|i| (i, "script")),
+            None,
+        )
+        .await;
         match loaded {
             Ok(image) => {
                 let _ = event_tx.send(EngineEvent::ImageLoaded {
@@ -5037,24 +5368,7 @@ impl Engine {
         }
     }
 
-    /// Preload an image (non-blocking).
-    pub fn preload_image(&self, url: Url) {
-        self.lctx.image_manager.preload(url);
-    }
-
-    /// Check if an image is cached.
-    pub fn is_image_cached(&self, url: &Url) -> bool {
-        self.lctx.image_manager.is_cached(url)
-    }
-
-    /// Get a cached image's dimensions.
-    pub fn get_image_dimensions(&self, url: &Url) -> Option<(u32, u32)> {
-        self.lctx.image_manager
-            .get_cached(url)
-            .map(|img| (img.natural_width, img.natural_height))
-    }
-
-    /// Get the image manager for direct access.
+    /// The decode threads' manager. It holds no page's images: [`Self::is_image_cached`] asks those.
     pub fn image_manager(&self) -> Arc<ImageManager> {
         self.lctx.image_manager.clone()
     }
@@ -5087,18 +5401,26 @@ impl Engine {
             runtime.set_host_reentry_limit(limit);
         }
     }
-
-    /// Clear the image cache.
-    pub fn clear_image_cache(&self) {
-        self.lctx.image_manager.clear_cache();
-    }
 }
 
 
+/// For a document's URL, the texts that keep its page scripts from running: the shield's
+/// curated script filters for that site (see `rustkit_js::JsRuntime::set_script_filter`).
+pub type ScriptFilter = Arc<dyn Fn(&Url) -> Vec<String> + Send + Sync>;
+
+impl Engine {
+    /// Filter the page scripts of each document loaded from now on (see [`ScriptFilter`]).
+    pub fn set_script_filter(&mut self, filter: Option<ScriptFilter>) {
+        self.script_filter = filter;
+    }
+}
+
 /// Builder for Engine.
+#[derive(Clone)]
 pub struct EngineBuilder {
     config: EngineConfig,
     interceptor: Option<rustkit_net::RequestInterceptor>,
+    script_filter: Option<ScriptFilter>,
     /// MEDIA-AVF step 3 (`avfoundation_media`).
     #[cfg(target_os = "macos")]
     avf_media: bool,
@@ -5110,6 +5432,7 @@ impl EngineBuilder {
         Self {
             config: EngineConfig::default(),
             interceptor: None,
+            script_filter: None,
             #[cfg(target_os = "macos")]
             avf_media: false,
         }
@@ -5118,6 +5441,12 @@ impl EngineBuilder {
     /// Set a request interceptor for filtering network requests.
     pub fn request_interceptor(mut self, interceptor: rustkit_net::RequestInterceptor) -> Self {
         self.interceptor = Some(interceptor);
+        self
+    }
+
+    /// Filter page scripts by the shield's curated script filters (see [`ScriptFilter`]).
+    pub fn script_filter(mut self, filter: ScriptFilter) -> Self {
+        self.script_filter = Some(filter);
         self
     }
 
@@ -5243,6 +5572,18 @@ impl EngineBuilder {
         self
     }
 
+    /// Share an HTTP memory cache across engines/tabs.
+    pub fn http_cache(mut self, cache: Arc<rustkit_net::MemoryCache>) -> Self {
+        self.config.http_cache = Some(cache);
+        self
+    }
+
+    /// Share an HTTP/2 + HTTP/1.1 connection pool and DNS cache across engines/tabs.
+    pub fn connection_pool(mut self, pool: Arc<rustkit_net::ConnectionPool>) -> Self {
+        self.config.connection_pool = Some(pool);
+        self
+    }
+
     /// MEDIA-AVF step 3: media elements play through AVFoundation, on the main-thread
     /// `MediaHost` (`rustkit_media::avf_host`). The main thread's queue has to drain
     /// (AppKit's does in the app).
@@ -5257,6 +5598,7 @@ impl EngineBuilder {
         let media = self.media_backend();
         let mut engine = Engine::with_interceptor(self.config, self.interceptor)?;
         engine.media_backend = media;
+        engine.script_filter = self.script_filter;
         Ok(engine)
     }
 
@@ -5266,6 +5608,7 @@ impl EngineBuilder {
         let media = self.media_backend();
         let mut engine = Engine::new_page(self.config, self.interceptor, nav_seq)?;
         engine.media_backend = media;
+        engine.script_filter = self.script_filter;
         Ok(engine)
     }
 
@@ -5318,6 +5661,9 @@ mod svg_image_tests;
 #[path = "tests/link_click_tests.rs"]
 mod link_click_tests;
 
+#[cfg(test)]
+#[path = "tests/font_axis_tests.rs"]
+mod font_axis_tests;
 #[cfg(test)]
 #[path = "tests/web_font_tests.rs"]
 mod web_font_tests;
@@ -5434,6 +5780,36 @@ mod page_script_tests;
 
 
 
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/canvas_background_tests.rs"]
+mod canvas_background_tests;
+
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/hit_rounded_corner_tests.rs"]
+mod hit_rounded_corner_tests;
+
+#[cfg(test)]
+#[path = "tests/clip_text_tests.rs"]
+mod clip_text_tests;
+
+// Needs Engine::create_headless_view.
+#[cfg(test)]
+#[path = "tests/css_wide_tests.rs"]
+mod css_wide_tests;
+
+// Needs Engine::create_headless_view.
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/css_value_pages_tests.rs"]
+mod css_value_pages_tests;
+
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/text_align_computed_tests.rs"]
+mod text_align_computed_tests;
+
+#[cfg(test)]
+#[path = "tests/color_space_tests.rs"]
+mod color_space_tests;
+
 #[cfg(test)]
 #[path = "tests/style_share_tests.rs"]
 mod style_share_tests;
@@ -5450,6 +5826,9 @@ mod incremental_restyle_tests;
 // DisplayList::build, selector_matches, compute_style_for_element,
 // load_html) on one Engine; `Engine::new` takes the GPU test guard
 // (hiwave-windows #51).
+#[cfg(all(test, windows, feature = "headless"))]
+#[path = "tests/windows_clipboard_tests.rs"]
+mod windows_clipboard_tests;
 #[cfg(test)]
 #[path = "tests/windows_engine_pins.rs"]
 mod windows_engine_pins;
@@ -5472,6 +5851,15 @@ mod logical_property_tests;
 // The two-value form was handed whole to `parse_length`, which fails on
 // it, so `gap: 10px 20px` set neither (nested layout matrix,
 // `gap-two-value-shorthand-dropped`).
+#[cfg(test)]
+#[path = "tests/css_cases.rs"]
+mod css_cases;
+#[cfg(test)]
+#[path = "tests/css_alias_tests.rs"]
+mod css_alias_tests;
+#[cfg(test)]
+#[path = "tests/css_lists_tests.rs"]
+mod css_lists_tests;
 #[cfg(test)]
 #[path = "tests/gap_shorthand_tests.rs"]
 mod gap_shorthand_tests;
@@ -5523,6 +5911,11 @@ mod referrer_tests;
 #[path = "tests/image_loader_routing_tests.rs"]
 mod image_loader_routing_tests;
 
+// The shield's top-level site changes only when a new document replaces the shown one.
+#[cfg(all(test, target_os = "macos", feature = "headless"))]
+#[path = "tests/top_level_commit_tests.rs"]
+mod top_level_commit_tests;
+
 // ── A document that is not UTF-8 (NAV-UTF8-REFUSED, WEB-1000 12-04: vk.com,
 //    vk.ru, netease, userapi). The navigation read the body as strict UTF-8 and
 //    failed the load ("body is not UTF-8"); Chrome decodes it by the HTML
@@ -5559,6 +5952,9 @@ mod script_selector_tests;
 #[cfg(test)]
 #[path = "tests/light_dark_tests.rs"]
 mod light_dark_tests;
+#[cfg(all(test, target_os = "macos", feature = "headless"))]
+#[path = "tests/css_round_tests.rs"]
+mod css_round_tests;
 
 #[cfg(test)]
 #[path = "tests/pseudo_inheritance_tests.rs"]
@@ -5657,6 +6053,9 @@ mod walk_smalls_tests;
 #[cfg(test)]
 #[path = "tests/grid_item_child_abspos_tests.rs"]
 mod grid_item_child_abspos_tests;
+#[cfg(all(test, feature = "headless"))]
+#[path = "tests/grid_track_lengths_tests.rs"]
+mod grid_track_lengths_tests;
 
 // Needs a headless view: `cargo test -p rustkit-engine --features headless`.
 #[cfg(all(test, target_os = "macos", feature = "headless"))]
@@ -5667,7 +6066,7 @@ mod error_response_tests;
 #[path = "tests/scroll_extent_tests.rs"]
 mod scroll_extent_tests;
 
-// ── `<style>` sheet cache and O(1) rule-index reuse (`RUSTKIT_SHEET_CACHE`) ──
+// ── `<style>` sheet cache and O(1) rule-index reuse ──
 #[cfg(test)]
 #[path = "tests/sheet_cache_tests.rs"]
 mod sheet_cache_tests;

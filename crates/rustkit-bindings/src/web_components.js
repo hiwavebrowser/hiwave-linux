@@ -25,7 +25,6 @@
     var state = typeof WeakMap === 'function' ? new WeakMap() : new Map();
     var stack = [];                 // upgrade/construct in progress
     var anyFormAssociated = false;  // some definition is form-associated
-    var selector = '';              // joined defined names, for subtree scans
     // The natives already wrapped: kept here, not as a property of the function.
     var WRAPPED = new WeakSet();
     var shadowHost = g.__rkShadowInternals || null;  // tells the DOM a name is defined
@@ -45,7 +44,7 @@
     var RESERVED = ['annotation-xml', 'color-profile', 'font-face', 'font-face-src', 'font-face-uri',
                     'font-face-format', 'font-face-name', 'missing-glyph'];
     function validName(name) {
-        return /^[a-z][-._0-9a-z·À-ÖØ-öø-ͽͿ-῿‌‍‿⁀⁰-↏Ⰰ-⿯、-퟿豈-﷏ﷰ-�]*-[-._0-9a-z·À-ÖØ-öø-ͽͿ-῿‌‍‿⁀⁰-↏Ⰰ-⿯、-퟿豈-﷏ﷰ-�]*$/.test(name) &&
+        return /^[a-z][-._0-9a-z·À-ÖØ-öø-ͽͿ-῿‌‍‿⁀⁰-↏Ⰰ-⿯、-퟿豈-﷏ﷰ-�]*$/.test(name) && name.indexOf('-') > 0 &&
             RESERVED.indexOf(name) < 0;
     }
 
@@ -98,26 +97,37 @@
         enqueueConnected(el, st);
     }
 
-    // Everything in `root` (and root itself) whose name is defined.
+    // Everything in `root` (and root itself) whose name is defined, in tree order.
+    // Uses the native Rust defined-set walk (`shadowHost.nodes('defined', root)`) to avoid
+    // reparsing a comma-separated CSS selector of hundreds of custom element names on every DOM write.
     function candidates(root) {
-        if (!selector || !root) return [];
-        var out = [];
-        try {
-            if (root.nodeType === 1 && root.matches(selector)) out.push(root);
-            if (typeof root.querySelectorAll === 'function') {
-                var found = root.querySelectorAll(selector);
-                for (var i = 0; i < found.length; i++) out.push(found[i]);
+        if (!names.length || !root) return [];
+        var nt = root.nodeType;
+        if (nt === 3 || nt === 8) return [];
+        if (shadowHost) {
+            try { return shadowHost.nodes('defined', root); } catch (e) {}
+        }
+        var out = [], walk = [root];
+        while (walk.length) {
+            var n = walk.pop();
+            if (n.nodeType === 1 && byName[String(n.localName).toLowerCase()]) out.push(n);
+            for (var c = n.lastChild; c; c = c.previousSibling) {
+                if (c.nodeType === 1) walk.push(c);
             }
-        } catch (e) { report(e); }
+        }
         return out;
     }
     function definitionOf(el) {
         if (el.nodeType !== 1) return null;
         return byName[String(el.localName).toLowerCase()] || null;
     }
-    // After an insertion: upgrade what can be, and connect what is now connected.
-    function reconcile(root) {
+    // After an insertion (or explicit `customElements.upgrade(root)` when `forceUpgrade` is true):
+    // upgrade what can be, and connect what is now connected. Disconnected insertions do not upgrade
+    // custom elements (HTML §4.13.4).
+    function reconcile(root, forceUpgrade) {
+        if (!forceUpgrade && root && root.nodeType !== 11 && !root.isConnected) return;
         candidates(root).forEach(function (el) {
+            if (!forceUpgrade && !el.isConnected) return;
             var def = definitionOf(el);
             if (!def) return;
             var st = stateOf(el);
@@ -128,6 +138,7 @@
     }
     // Before a removal: the connected custom elements that may leave the document.
     function connectedCustom(root) {
+        if (!root || (root.nodeType !== 11 && !root.isConnected)) return [];
         return candidates(root).filter(function (el) {
             var st = stateOf(el);
             return st && !st.failed && st.connected;
@@ -254,7 +265,6 @@
             HOOKS.createdElement = createdElement;
             HOOKS.appending = appending;
         }
-        selector = names.join(',');
         if (shadowHost) shadowHost.call('define', document, name);
         // Every connected element of that name that already exists upgrades,
         // shadow trees included.
@@ -284,7 +294,7 @@
         return new Promise(function (resolve) { (pending[name] || (pending[name] = [])).push(resolve); });
     };
     CustomElementRegistry.prototype.upgrade = function (root) {
-        reconcile(root);
+        reconcile(root, true);
     };
     Object.defineProperty(CustomElementRegistry.prototype, Symbol.toStringTag, { value: 'CustomElementRegistry', configurable: true });
     var registry = Object.create(CustomElementRegistry.prototype);
@@ -321,7 +331,10 @@
             st.connected = false;
             if (st.def.disconnected) call(st.def.disconnected, el, []);
         });
-        inserted.forEach(reconcile);
+        for (var i = 0; i < inserted.length; i++) {
+            var n = inserted[i];
+            if (n && n.isConnected) reconcile(n, false);
+        }
     }
     // Insertions: reconcile what was inserted. `which` names the argument
     // positions that are nodes (all, or the first).
@@ -378,10 +391,14 @@
         var set = d.set;
         var wrapped = function (v) {
             if (!names.length) return set.call(this, v);
-            var leaving = connectedCustom(this).filter(function (el) { return el !== this; }, this);
+            var fc = this.firstChild;
+            var hasElementChild = fc && (fc.nodeType === 1 || fc.nextSibling !== null);
+            var leaving = hasElementChild && this.isConnected
+                ? connectedCustom(this).filter(function (el) { return el !== this; }, this)
+                : [];
             var result = set.call(this, v);
-            afterRemoval(leaving);
-            if (prop === 'innerHTML') reconcile(this);
+            if (leaving.length) afterRemoval(leaving);
+            if (prop === 'innerHTML' && this.localName !== 'template') reconcile(this, true);
             return result;
         };
         WRAPPED.add(wrapped);
@@ -397,7 +414,7 @@
             var result = native.apply(this, arguments);
             if (names.length) {
                 var w = String(where).toLowerCase();
-                reconcile(w === 'beforebegin' || w === 'afterend' ? this.parentNode : this);
+                reconcile(w === 'beforebegin' || w === 'afterend' ? this.parentNode : this, true);
             }
             return result;
         };
@@ -492,7 +509,8 @@
     }
     function isDisabled(el) { return el.hasAttribute('disabled'); }
     function isValid(r) {
-        for (var i = 0; i < FLAGS.length; i++) if (r.flags[FLAGS[i]]) return false;
+        var flags = r.flags;
+        for (var i = 0; i < FLAGS.length; i++) if (flags[FLAGS[i]]) return false;
         return true;
     }
 
@@ -505,6 +523,13 @@
         Object.defineProperty(ValidityProto, Symbol.toStringTag, { value: 'ValidityState', configurable: true });
         Object.defineProperty(g, 'ValidityState', { value: ValidityStateCtor, writable: true, configurable: true, enumerable: false });
     }
+
+    // For web_validity.js: a ValidityState over a record's `flags`.
+    __rk.makeValidity = function (record) {
+        var v = Object.create(ValidityProto);
+        validityRecords.set(v, record);
+        return v;
+    };
 
     var proto = ElementInternals.prototype;
     define(proto, 'form', function () {
@@ -527,8 +552,9 @@
     });
     define(proto, 'validationMessage', function () {
         var r = recordOf(this); needAssociated(r, true, 'validationMessage');
-        return !isDisabled(r.el) && !isValid(r) ? r.message : '';
+        return messageNow(r);
     });
+    function messageNow(r) { return !isDisabled(r.el) && !isValid(r) ? r.message : ''; }
     define(proto, 'shadowRoot', function () {
         var r = recordOf(this);
         return shadowHost ? shadowHost.node('root', r.el) || null : null;
@@ -564,8 +590,8 @@
     });
     function invalidEvent(r) {
         var ev;
-        try { ev = __rk.make('Event', 'invalid', { cancelable: true }); __rk.trust(ev); } catch (_) { return; }
-        r.el.dispatchEvent(ev);
+        try { ev = __rk.make('Event', 'invalid', { cancelable: true }); __rk.trust(ev); } catch (_) { return true; }
+        return r.el.dispatchEvent(ev);
     }
     // The body of checkValidity, called by the prototype method and by a form's own check (`customForm`): a
     // form never calls a method a page can replace with an element's internals as `this`.
@@ -581,7 +607,7 @@
     method(proto, 'reportValidity', function reportValidity() {
         var r = recordOf(this); needAssociated(r, false, 'reportValidity');
         if (isDisabled(r.el) || isValid(r)) return true;
-        invalidEvent(r);
+        if (invalidEvent(r)) __rk.validity.show(r.el, function () { return messageNow(r); });
         return false;
     });
     // ARIA defaults: nullable strings, never reflected to the element's own attributes.
@@ -658,9 +684,9 @@
     // What a form's own code (web_forms.js constraint validation, web_blob.js FormData) asks of its form-associated
     // custom elements.
     function associatedWith(form) {
-        if (!anyFormAssociated || !selector) return [];
+        if (!anyFormAssociated || !names.length) return [];
         var out = [];
-        Array.prototype.forEach.call(document.querySelectorAll(selector), function (el) {
+        candidates(document).forEach(function (el) {
             var st = stateOf(el);
             if (st && !st.failed && st.def.formAssociated && formOwner(el) === form) out.push(el);
         });
@@ -668,10 +694,19 @@
     }
     var customForm = __rk.customForm = {
         checkValidity: function (form) {
+            return customForm.report(form, false);
+        },
+        // With `report`, the first one whose `invalid` event no listener cancelled shows its message.
+        report: function (form, report) {
             var ok = true;
             associatedWith(form).forEach(function (el) {
                 var i = internalsOf.get(el), r = i && records.get(i);
-                if (r && !checkRecord(r)) ok = false;
+                if (!r || isDisabled(el) || isValid(r)) return;
+                ok = false;
+                if (invalidEvent(r) && report) {
+                    report = false;
+                    __rk.validity.show(el, function () { return messageNow(r); });
+                }
             });
             return ok;
         },

@@ -6,16 +6,39 @@ impl Engine {
     /// tab in one view, names the tab before it loads that tab's page, so two
     /// tabs on one origin keep their own areas and a tab shown again finds
     /// its own. With a view per tab (MULTI-VIEW-TABS) the view's own tab
-    /// serves and the app need not call this.
-    pub fn set_storage_tab(&mut self, id: EngineViewId, app_tab: u64) {
+    /// serves and the app need not call this. Whether the view showed
+    /// another tab until now.
+    pub fn set_storage_tab(&mut self, id: EngineViewId, app_tab: u64) -> bool {
+        let Some(view) = self.views.get_mut(&id) else {
+            return false;
+        };
+        if view.app_storage_tab == Some(app_tab) {
+            return false;
+        }
+        web_storage::hide(view.storage_key());
+        view.app_storage_tab.replace(app_tab).is_some()
+    }
+
+    /// Drop the view's document, as before its first load: the view goes to
+    /// another tab, whose page is not here yet.
+    pub(crate) fn empty_view(&mut self, id: EngineViewId) {
+        self.cleanup_for_navigation(id);
         let Some(view) = self.views.get_mut(&id) else {
             return;
         };
-        if view.app_storage_tab == Some(app_tab) {
+        if view.document.is_none() {
             return;
         }
-        web_storage::hide(view.storage_key());
-        view.app_storage_tab = Some(app_tab);
+        view.reset_for_new_document();
+        view.document = None;
+        view.bindings = None;
+        view.url = None;
+        view.title = None;
+        view.header_referrer_policy = None;
+        view.http_status = None;
+        view.layout = None;
+        view.display_list = None;
+        view.scroll_offset = (0.0, 0.0);
     }
 
     /// Execute JavaScript in a view.
@@ -84,6 +107,7 @@ impl Engine {
         // IPC path, a toolbar's `history.back()`): a W-gate entry, so a
         // listener that spins without writing to the DOM is still seen.
         let _hold = wgate::hold("script");
+        self.enter_scale(id);
         let doc = &mut self.views.get_mut(&id).ok_or(EngineError::ViewNotFound(id))?.doc;
 
         let retired = doc.script_retired;
@@ -175,6 +199,7 @@ impl Engine {
     ) -> Result<bool, EngineError> {
         let laid = self.flush_script_dom_writes_and_follow(id, trigger);
         self.drop_forced_tree(id);
+        self.follow_validity_report(id);
         laid
     }
 
@@ -282,6 +307,10 @@ impl Engine {
             return;
         }
         view.title = title.clone();
+        // A frame's document has a view of its own; only the page's names the tab.
+        if view.framed {
+            return;
+        }
         let _ = self.event_tx.send(EngineEvent::TitleChanged {
             view_id: id,
             title: title.unwrap_or_default(),
@@ -576,8 +605,7 @@ impl Engine {
         let view = self.views.get(&id)?;
         let document = view.document.clone()?;
         let building = self.build_view(id);
-        let (width, height) = building.viewport?;
-        let bounds = (width as u32, height as u32);
+        let bounds = building.viewport?;
         let lctx = self.lctx.clone();
         let lay = view.lay.clone();
         let sheets = view.external_stylesheets.clone();
@@ -639,7 +667,7 @@ impl Engine {
                     &mut lay.checked_states.borrow_mut(),
                     writes,
                 );
-                lctx.install_web_fonts_for(&Engine::font_partition(building.url.as_ref()));
+                lctx.install_web_fonts_for(&building.font_site);
                 lctx.cache_svg_paint_styles(&document, Some(&lay), &sheets, &owners, javascript_enabled, building.viewport);
                 lctx.svg_paint_transitions(&lay, &document);
                 lctx.note_svg_paint(&lay, &document);
@@ -702,7 +730,7 @@ impl Engine {
                 &mut lay.checked_states.borrow_mut(),
                 writes,
             );
-            lctx.install_web_fonts_for(&Engine::font_partition(building.url.as_ref()));
+            lctx.install_web_fonts_for(&building.font_site);
             lctx.cache_svg_paint_styles(&document, Some(&lay), &sheets, &owners, javascript_enabled, building.viewport);
             lctx.svg_paint_transitions(&lay, &document);
             lctx.note_svg_paint(&lay, &document);
@@ -1092,6 +1120,14 @@ impl Engine {
             warn!(?id, ?e, "Relayout between lifecycle steps failed");
             return;
         }
+        self.publish_script_layout(id, bindings);
+        bindings.tick_observers();
+        info!(?id, elapsed_ms = started.elapsed().as_millis() as u64, "Relaid out for script");
+    }
+
+    /// During load the script runner owns the bindings outside the view.
+    /// Publish non-DOM relayouts there too, before dispatching image events.
+    pub(crate) fn publish_script_layout(&self, id: EngineViewId, bindings: &DomBindings) {
         if let Some(view) = self.views.get(&id) {
             if let Some(layout) = view.layout.as_ref() {
                 publish_geometry(bindings, layout, root_element_id(view), view.lay.clone());
@@ -1099,15 +1135,13 @@ impl Engine {
             bindings.set_scroll_state(view.scroll_offset, view.max_scroll_offset);
         }
         bindings.set_forced_layout(self.forced_layout_for(id));
-        bindings.tick_observers();
-        info!(?id, elapsed_ms = started.elapsed().as_millis() as u64, "Relaid out for script");
     }
 }
 
 /// One Storage operation from a document's script (`DomBindings::set_web_storage`).
 pub(crate) fn storage_call(
     tab: u64,
-    origin: &str,
+    origin: &rustkit_storage::Partition,
     url: &str,
     area: &str,
     op: &str,

@@ -232,6 +232,8 @@
     // without it every later `onerror` read and write on any element threw,
     // which stopped Next's bootstrap and webpack's chunk loader at the first
     // `<script src>` they inserted.
+    // No `ontouchstart` and its kind: there is no touch input, and pages take the property for a touch screen
+    // (Chrome 148 on a Mac has none either, docs/diagnostics/2026-12-21/touch_tests_cft148.txt).
     var HANDLER_TYPES = Object.create(null);
     ('abort animationcancel animationend animationiteration animationstart auxclick beforeinput ' +
      'beforematch beforetoggle blur cancel canplay canplaythrough change click close contextlost ' +
@@ -242,8 +244,7 @@
      'paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove ' +
      'pointerout pointerover pointerrawupdate pointerup progress ratechange reset resize scroll ' +
      'scrollend securitypolicyviolation seeked seeking select selectionchange selectstart ' +
-     'slotchange stalled submit suspend timeupdate toggle touchcancel touchend touchmove ' +
-     'touchstart transitioncancel transitionend transitionrun transitionstart volumechange ' +
+     'slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange ' +
      'waiting wheel').split(' ').forEach(function (type) {
         HANDLER_TYPES[type] = true;
         var desc = {
@@ -692,7 +693,7 @@
     getter(Event.prototype, 'target', function () { return mapHas(EV_TARGET, this) ? mapGet(EV_TARGET, this) : null; });
     getter(Event.prototype, 'currentTarget', function () { return mapHas(EV_CURRENT, this) ? mapGet(EV_CURRENT, this) : null; });
     getter(Event.prototype, 'eventPhase', function () { return mapHas(EV_PHASE, this) ? mapGet(EV_PHASE, this) : 0; });
-    Object.defineProperty(Event.prototype, Symbol.toStringTag, { value: 'Event' });
+    Object.defineProperty(Event.prototype, Symbol.toStringTag, { value: 'Event', configurable: true });
     ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].forEach(function (k, i) {
         Event[k] = Event.prototype[k] = i;
     });
@@ -706,7 +707,7 @@
     CustomEvent.prototype = Object.create(Event.prototype, {
         constructor: { value: CustomEvent, writable: true, configurable: true }
     });
-    Object.defineProperty(CustomEvent.prototype, Symbol.toStringTag, { value: 'CustomEvent' });
+    Object.defineProperty(CustomEvent.prototype, Symbol.toStringTag, { value: 'CustomEvent', configurable: true });
     CustomEvent.prototype.initCustomEvent = function (type, bubbles, cancelable, detail) {
         if (setHas(DISPATCHING, this)) return;
         this.initEvent(type, bubbles, cancelable);
@@ -728,8 +729,45 @@
     __rk.keepCtor('Event', Event);
     __rk.keepCtor('CustomEvent', CustomEvent);
 
-    // DOMParser (HTML §8.5.1), for 'text/html' only: the XML types need an
-    // XML parser, which RustKit does not have yet.
+    // HTML documents have a distinct interface. Keep the realm's constructor
+    // even when a script replaces the writable window property.
+    var HTMLDocument = function HTMLDocument() {
+        throw new TypeError("Failed to construct 'HTMLDocument': Illegal constructor");
+    };
+    Object.setPrototypeOf(HTMLDocument, Document);
+    Object.setPrototypeOf(HTMLDocument.prototype, Document.prototype);
+    Object.defineProperty(HTMLDocument, 'prototype', { writable: false });
+    Object.defineProperty(HTMLDocument.prototype, Symbol.toStringTag, { value: 'HTMLDocument', configurable: true });
+    Object.defineProperty(g, 'HTMLDocument', { value: HTMLDocument, writable: true, configurable: true });
+
+    // DOMParser (HTML §8.5.1). The XML types go to rustkit-dom's XML parser; their document is an XMLDocument.
+    var XMLDocument = function XMLDocument() { throw new TypeError('Illegal constructor'); };
+    XMLDocument.prototype = Object.create(Document.prototype, {
+        constructor: { value: XMLDocument, writable: true, configurable: true }
+    });
+    Object.setPrototypeOf(XMLDocument, Document);
+    Object.defineProperty(XMLDocument.prototype, Symbol.toStringTag, { value: 'XMLDocument', configurable: true });
+    Object.defineProperty(g, 'XMLDocument', { value: XMLDocument, writable: true, configurable: true });
+    // `strict` (XMLHttpRequest): null for a text that is not well-formed, not a document that shows the error.
+    function parseXml(text, type, strict) {
+        var d = create(strict ? 'documentXMLStrict' : 'documentXML', text, 'parseFromString');
+        if (d === null) return null;
+        anyXml = true;
+        xmlTypes.set(d, type);
+        Object.setPrototypeOf(d, XMLDocument.prototype);
+        var doctype = null;
+        for (var c = d.firstChild; c; c = c.nextSibling) if (c.nodeType === 10) doctype = c;
+        if (doctype) {
+            if (g.DocumentType) Object.setPrototypeOf(doctype, g.DocumentType.prototype);
+            fixed(doctype, 'publicId', info(doctype, 'publicId'));
+            fixed(doctype, 'systemId', info(doctype, 'systemId'));
+        }
+        fixed(d, 'contentType', type);
+        fixed(d, 'compatMode', 'CSS1Compat');
+        fixed(d, 'doctype', doctype);
+        return d;
+    }
+    __rk.parseXml = parseXml;
     var DOMParser = function DOMParser() {
         if (!(this instanceof DOMParser)) {
             throw new TypeError("Failed to construct 'DOMParser': Please use the 'new' operator.");
@@ -738,18 +776,16 @@
     DOMParser.prototype.parseFromString = function (str, type) {
         type = String(type);
         if (type === 'text/xml' || type === 'application/xml' ||
-            type === 'application/xhtml+xml' || type === 'image/svg+xml') {
-            __rk.unsupported('DOMParser', 'parseFromString(XML)');
-            throw new DOMException("Failed to execute 'parseFromString' on 'DOMParser': " +
-                "XML documents are not supported yet.", 'NotSupportedError');
-        }
+            type === 'application/xhtml+xml' || type === 'image/svg+xml') return parseXml(String(str), type, false);
         if (type !== 'text/html') {
             throw new TypeError("Failed to execute 'parseFromString' on 'DOMParser': The provided value '" +
                 type + "' is not a valid enum value of type DOMParserSupportedType.");
         }
-        return create('document', String(str), 'parseFromString');
+        var parsed = create('document', String(str), 'parseFromString');
+        Object.setPrototypeOf(parsed, HTMLDocument.prototype);
+        return parsed;
     };
-    Object.defineProperty(DOMParser.prototype, Symbol.toStringTag, { value: 'DOMParser' });
+    Object.defineProperty(DOMParser.prototype, Symbol.toStringTag, { value: 'DOMParser', configurable: true });
     g.DOMParser = DOMParser;
     // HTML §6.4.4 "click()": nothing on a disabled form control; otherwise a
     // synthetic pointer event, which in Chrome for Testing 148 is an
@@ -773,7 +809,7 @@
 
     // The global `document` becomes the Document wrapper.
     var doc = g.document;
-    Object.setPrototypeOf(doc, Document.prototype);
+    Object.setPrototypeOf(doc, HTMLDocument.prototype);
     // DOCUMENT-ACCESSORS-ON-PROTOTYPE: readyState, cookie, referrer, URL,
     // domain and lastModified are accessors on Document.prototype, as in
     // Chrome for Testing 148 (enumerable, configurable; cookie and domain
@@ -918,6 +954,21 @@
         setImplicitSubmit: function (f) { implicitSubmit = f; },
         setPickOption: function (f) { pickOption = f; }
     };
+    // For web_validity.js, which deletes it.
+    g.__rkValidityInternals = {
+        dispatch: function (target, event) { return dispatchTo(target, event); },
+        value: function (el) { return controlValue(el); },
+        // Whether the user's typing, not script or the markup, last made the control's value.
+        userEdited: function (el) {
+            var s = currentSlot(el);
+            return !!s && N.userEdited(s.gen, s.id) === true;
+        },
+        // Show `message`, and `hint` under it, at the control.
+        report: function (el, message, hint) {
+            var s = currentSlot(el);
+            if (s) N.reportValidity(s.gen, s.id, String(message), String(hint || ''));
+        }
+    };
     // window.stop(): drops the navigations script has asked for and stops the load (the engine
     // takes the flag). The script goes on running. Defined over web_platform.js's no-op.
     Object.defineProperty(g, 'stop', { value: function stop() {
@@ -940,8 +991,12 @@
         fetch: function (el, url, inOrder) {
             var s = currentSlot(el);
             var co = el.getAttribute ? el.getAttribute('crossorigin') : null;
-            if (s) N.insertedScript(s.id, String(url), !!inOrder, co === null ? null : String(co));
+            var integrity = el.getAttribute ? el.getAttribute('integrity') : null;
+            if (s) N.insertedScript(s.id, String(url), !!inOrder, co === null ? null : String(co), integrity === null ? null : String(integrity));
         },
+        // What to `import()` for a module script element: its `src`, which no import map changes, held to its
+        // `integrity` attribute (null when it has none).
+        moduleScript: function (url, integrity) { return N.moduleScript(String(url), integrity === null ? null : String(integrity)); },
         // `document.currentScript` while an inserted inline script runs;
         // answers what it was.
         current: function (el) { var was = currentScript; currentScript = el; return was; }
@@ -1016,7 +1071,9 @@
         TOKENS = objCreate(null);
         tokCount = 0;
         var root = N.root(gen, 'document');
-        Object.defineProperty(doc, SLOT, { value: slotRecord(root, 9), configurable: true });
+        var desc = objCreate(null);
+        desc.value = slotRecord(root, 9); desc.configurable = true;
+        defineOwn(doc, SLOT, desc);
         if (typeof root === 'number') cache[root] = doc;
     };
     __rk.domReset(0);

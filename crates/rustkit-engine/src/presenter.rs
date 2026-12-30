@@ -63,18 +63,27 @@ pub struct FrameCommit {
     /// commit from a navigation the page has since left is still drawable,
     /// and still named.
     pub nav_generation: u64,
+    /// The navigation whose document `list` draws. While a load has not
+    /// replaced the document this is older than `nav_generation`.
+    pub document: u64,
     /// `None` before the view's first layout: the background is drawn.
     pub list: Option<Arc<DisplayList>>,
     /// Root scrollbar commands, drawn after the shared page in the same pass.
     pub root_scrollbar: Option<Arc<[rustkit_layout::DisplayCommand]>>,
     /// Routing and acknowledgements for window-thread trackpad scrolling.
     pub wheel: crate::WheelFrame,
-    /// The scroll offset the frame is drawn at, in CSS pixels.
+    /// The page zoom: points per CSS px. The list is in CSS px; the offsets and the wheel regions
+    /// are in points, like the window's input.
+    pub zoom: f32,
+    /// Device px per point the page was laid out for. The surface follows the newest frame, so a
+    /// window moved to another display changes when its page has.
+    pub backing: f32,
+    /// The scroll offset the frame is drawn at, in points.
     pub scroll_offset: (f32, f32),
     /// The largest offset the page allows (`ViewState::max_scroll_offset`),
     /// so a presenter-side scroll (M4b) can clamp without asking the page.
     pub max_scroll_offset: (f32, f32),
-    /// The viewport the list was laid out for, in CSS pixels (0 x 0 before
+    /// The viewport the list was laid out for, in points (0 x 0 before
     /// the first layout).
     pub laid_out_for: (u32, u32),
     /// Every input the page took since its last commit (moves sampled:
@@ -100,12 +109,39 @@ pub struct FrameCommit {
     /// faces or none; it installs these before drawing, because a line
     /// drawn per character resolves its family by name when drawn.
     pub web_fonts: rustkit_layout::webfonts::FaceSet,
+    /// The images of the page `list` was built from. `None` with no list.
+    pub images: Option<Arc<ImageManager>>,
     /// The frame log's page side of this frame (`HIWAVE_FRAME_LOG=1`, SCROLL-LAG): what the page
     /// thread spent on it, by phase, and the input it answers. `None` with the log off.
     pub page_work: Option<Arc<crate::frame_log::PageWork>>,
 }
 
 impl FrameCommit {
+    /// Whether the page has `url` decoded.
+    pub(crate) fn has_image(&self, url: &Url) -> bool {
+        self.images.as_ref().is_some_and(|images| images.is_cached(url))
+    }
+
+    /// This frame with nothing on it: the view has left its document.
+    /// Every page's own frame differs from it.
+    pub fn emptied(&self) -> Self {
+        Self {
+            generation: u64::MAX,
+            list: Some(Arc::new(DisplayList::new())),
+            root_scrollbar: None,
+            wheel: Default::default(),
+            scroll_offset: (0.0, 0.0),
+            max_scroll_offset: (0.0, 0.0),
+            canvas: [1.0; 4],
+            modal_popup: false,
+            inputs: Vec::new(),
+            page_work: None,
+            web_fonts: Default::default(),
+            images: None,
+            ..self.clone()
+        }
+    }
+
     /// Only the drawing commands cross to the renderer. Equal commands
     /// can share a buffer without merging input, wheel regions or geometry.
     /// A pure scroll never compares the contents of two lists.
@@ -177,6 +213,10 @@ pub(crate) struct Presenter {
     /// The newest commit of each view: what `present` draws.
     commits: HashMap<EngineViewId, FrameCommit>,
     image_commands: ImageCommands,
+    /// The page images the renderer's textures were made from, their page generation, and their URLs.
+    textures_of: std::sync::Weak<ImageManager>,
+    textures_page_gen: u64,
+    image_textures: HashSet<String>,
     /// Input-to-present samples (W-gate).
     latency: InputLatency,
     /// The frame log (SCROLL-LAG): each view's last presented frame, when it was drawn and which
@@ -265,6 +305,9 @@ impl Presenter {
             renderer: Some(renderer),
             commits: HashMap::new(),
             image_commands: ImageCommands::default(),
+            textures_of: Default::default(),
+            textures_page_gen: 0,
+            image_textures: HashSet::new(),
             latency: InputLatency::default(),
             frame_log_last: HashMap::new(),
             render_failing: HashSet::new(),
@@ -285,6 +328,9 @@ impl Presenter {
             renderer: None,
             commits: HashMap::new(),
             image_commands: ImageCommands::default(),
+            textures_of: Default::default(),
+            textures_page_gen: 0,
+            image_textures: HashSet::new(),
             latency: InputLatency::default(),
             frame_log_last: HashMap::new(),
             render_failing: HashSet::new(),
@@ -506,7 +552,10 @@ impl Presenter {
         viewhost_id: ViewId,
         is_headless: bool,
         bounds: Bounds,
+        backing: f32,
     ) -> Result<(), EngineError> {
+        let device = |points: u32| (points as f32 * backing).round() as u32;
+        let (width, height) = (device(bounds.width), device(bounds.height));
         if is_headless {
             // Headless view: recreate headless texture with new size
             // First destroy old texture
@@ -514,7 +563,7 @@ impl Presenter {
 
             // Create new texture with new size
             self.compositor
-                .create_headless_texture(viewhost_id, bounds.width, bounds.height)
+                .create_headless_texture(viewhost_id, width, height)
                 .map_err(|e| EngineError::RenderError(e.to_string()))?;
         } else {
             // Regular view: resize viewhost and surface
@@ -523,7 +572,7 @@ impl Presenter {
                 .map_err(|e| EngineError::ViewError(e.to_string()))?;
 
             self.compositor
-                .resize_surface(viewhost_id, bounds.width, bounds.height)
+                .resize_surface(viewhost_id, width, height)
                 .map_err(|e| EngineError::RenderError(e.to_string()))?;
         }
         Ok(())
@@ -629,10 +678,9 @@ impl Presenter {
         id: EngineViewId,
         viewhost_id: ViewId,
         is_headless: bool,
-        images: &ImageManager,
     ) -> Result<Option<PresentedFrame>, EngineError> {
         let Some(start) = crate::frame_log::present_start() else {
-            return self.present_frame(id, viewhost_id, is_headless, images);
+            return self.present_frame(id, viewhost_id, is_headless);
         };
         // The frame log (SCROLL-LAG): the commit as it was before the draw (its inputs are
         // measured and cleared by it).
@@ -640,7 +688,7 @@ impl Presenter {
             let oldest_input = c.inputs.iter().map(|i| i.at).min();
             ((c.nav_generation, c.generation, c.scroll_offset), c.page_work.clone(), oldest_input)
         });
-        let drawn = self.present_frame(id, viewhost_id, is_headless, images)?;
+        let drawn = self.present_frame(id, viewhost_id, is_headless)?;
         if drawn.is_some() {
             let stats = self.renderer.as_ref().map(|r| r.last_frame_stats()).unwrap_or_default();
             let present = crate::frame_log::present_done(start, stats);
@@ -681,16 +729,18 @@ impl Presenter {
         id: EngineViewId,
         viewhost_id: ViewId,
         is_headless: bool,
-        images: &ImageManager,
     ) -> Result<Option<PresentedFrame>, EngineError> {
         // The commit is the presenter's own; it is cloned out (an `Arc`
         // and a few words) so the draw can borrow the renderer mutably.
         let commit = self.commits.get(&id).cloned().unwrap_or(FrameCommit {
             generation: 0,
             nav_generation: 0,
+            document: 0,
             list: None,
             root_scrollbar: None,
             wheel: Default::default(),
+            zoom: 1.0,
+            backing: 1.0,
             scroll_offset: (0.0, 0.0),
             max_scroll_offset: (0.0, 0.0),
             laid_out_for: (0, 0),
@@ -700,6 +750,7 @@ impl Presenter {
             canvas: self.background_color,
             modal_popup: false,
             web_fonts: Default::default(),
+            images: None,
             page_work: None,
         });
         // The faces the frame was built with, on the thread that draws it
@@ -712,6 +763,8 @@ impl Presenter {
         let display_list = commit.list.as_ref();
         let generation = commit.generation;
         let scroll_offset = commit.scroll_offset;
+        // The renderer scrolls a list in the list's own CSS px.
+        let css_scroll = (scroll_offset.0 / commit.zoom, scroll_offset.1 / commit.zoom);
         let overlay = commit.root_scrollbar.as_deref().unwrap_or_default();
         let cmd_count = display_list.map(|dl| dl.commands.len()).unwrap_or(0) + overlay.len();
 
@@ -733,6 +786,7 @@ impl Presenter {
 
         if let Some(renderer) = &mut self.renderer {
             renderer.set_viewport_size(surface_width, surface_height);
+            renderer.set_scale(commit.zoom * commit.backing);
         }
 
         // What this frame is drawn from, kept when it has been presented.
@@ -740,8 +794,11 @@ impl Presenter {
         let upload_time = wgate::time_stage(HoldStage::Execute);
 
         // Upload images from cache to renderer before drawing
-        if let Some(display_list) = display_list {
+        if let (Some(display_list), Some(images)) = (display_list, &commit.images) {
+            self.drop_other_images(images);
             missing_images = self.upload_display_list_images(images, display_list);
+        } else if commit.images.is_none() {
+            self.drop_all_images();
         }
         let presented = PresentedFrame {
             generation,
@@ -797,7 +854,7 @@ impl Presenter {
             {
                 let _execute_span = tracing::info_span!("renderer_execute", cmd_count).entered();
                 if let Some(renderer) = &mut self.renderer {
-                    Self::execute(renderer, display_list, overlay, scroll_offset, &texture_view, canvas, transparent)?;
+                    Self::execute(renderer, display_list, overlay, css_scroll, &texture_view, canvas, transparent)?;
                 } else {
                     // Fallback to compositor solid color (shouldn't normally happen)
                     drop(output); // Release the texture
@@ -918,6 +975,46 @@ impl Presenter {
         self.compositor
             .capture_frame_with_renderer(viewhost_id, path, renderer, commands)
             .map_err(|e| EngineError::RenderError(e.to_string()))
+    }
+
+    /// Textures are named by URL. Before a frame of another page's images is drawn (including
+    /// same-site navigations that reuse the `ImageManager` `Arc`), stale textures from the
+    /// previous page are purged from GPU memory.
+    fn drop_other_images(&mut self, images: &Arc<ImageManager>) {
+        let gen = images.page_generation();
+        if std::ptr::eq(self.textures_of.as_ptr(), Arc::as_ptr(images)) && self.textures_page_gen == gen {
+            return;
+        }
+        self.textures_of = Arc::downgrade(images);
+        self.textures_page_gen = gen;
+        let gone = std::mem::take(&mut self.image_textures);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.retain_images(|key| {
+                !gone.contains(key)
+                    && !crate::media::is_video_key(key)
+                    && !crate::canvas_paint::is_bitmap_key(key)
+            });
+            renderer.on_navigation();
+        }
+    }
+
+    /// Drop all page-owned GPU textures and renderer scratch caches when presenting an
+    /// emptied/blank frame (`commit.images.is_none()`).
+    fn drop_all_images(&mut self) {
+        let had_page = self.textures_of.strong_count() > 0 || !self.image_textures.is_empty();
+        self.textures_of = std::sync::Weak::new();
+        self.textures_page_gen = 0;
+        let gone = std::mem::take(&mut self.image_textures);
+        if let Some(renderer) = self.renderer.as_mut() {
+            if had_page || !gone.is_empty() {
+                renderer.retain_images(|key| {
+                    !gone.contains(key)
+                        && !crate::media::is_video_key(key)
+                        && !crate::canvas_paint::is_bitmap_key(key)
+                });
+                renderer.on_navigation();
+            }
+        }
     }
 
     /// Upload images referenced in display commands to the renderer's texture cache.
@@ -1044,7 +1141,7 @@ impl Presenter {
             }
         }
         for (key, frame) in video_uploads {
-            match renderer.update_image(&key, frame.width, frame.height, &frame.rgba) {
+            match renderer.update_video_image(&key, frame.width, frame.height, &frame.rgba, frame.bgra) {
                 Ok(()) => uploaded_count += 1,
                 Err(e) => tracing::warn!(?e, "Failed to upload a video frame"),
             }
@@ -1061,6 +1158,7 @@ impl Presenter {
             } else {
                 uploaded_count += 1;
                 tracing::debug!(%url_str, "Uploaded image to renderer");
+                self.image_textures.insert(if mask { rustkit_renderer::mask_texture_key(&url_str) } else { url_str });
             }
         }
         #[cfg(test)]
@@ -1080,6 +1178,7 @@ impl Presenter {
         &mut self,
         viewhost_id: ViewId,
         display_list: Option<&DisplayList>,
+        scale: f32,
         path: &str,
     ) -> Result<(), EngineError> {
         // Get surface size
@@ -1099,6 +1198,7 @@ impl Presenter {
             (Some(display_list), Some(renderer)) => {
                 // Update viewport size for correct coordinate transforms
                 renderer.set_viewport_size(width, height);
+                renderer.set_scale(scale);
 
                 // Capture with actual display list rendering
                 self.compositor
@@ -1214,6 +1314,8 @@ pub struct WindowSurface {
     id: super::EngineViewId,
     shown: Option<ShownFrame>,
     drawn: Option<PresentedFrame>,
+    /// Device px per point of the surface now (`FrameCommit::backing`).
+    backing: f32,
 }
 
 impl WindowSurface {
@@ -1231,6 +1333,7 @@ impl WindowSurface {
             id: super::EngineViewId::new(),
             shown: None,
             drawn: None,
+            backing: 1.0,
         })
     }
 
@@ -1248,6 +1351,7 @@ impl WindowSurface {
             id: super::EngineViewId::new(),
             shown: None,
             drawn: None,
+            backing: 1.0,
         })
     }
 
@@ -1267,7 +1371,7 @@ impl WindowSurface {
     /// layout does not cover.
     pub fn resize(&mut self, bounds: Bounds) -> Result<(), EngineError> {
         self.shown = None;
-        self.presenter.apply_bounds(self.viewhost_id, false, bounds)
+        self.presenter.apply_bounds(self.viewhost_id, false, bounds, self.backing)
     }
 
     pub fn grab_keyboard(&self) {
@@ -1322,7 +1426,14 @@ impl WindowSurface {
     /// The commit's inputs (LAT1c) are measured by this present, or
     /// counted as `no_frame` when it draws nothing; either way the caller
     /// should not hand the same inputs in again (`FrameCommit::take_inputs`).
-    pub fn present_commit(&mut self, commit: &FrameCommit, images: &ImageManager) -> Result<(), EngineError> {
+    pub fn present_commit(&mut self, commit: &FrameCommit) -> Result<(), EngineError> {
+        if commit.list.is_some() && commit.backing != self.backing {
+            self.backing = commit.backing;
+            let bounds = self.presenter.host_bounds(self.viewhost_id)?;
+            self.resize(bounds)?;
+            let (width, height) = self.presenter.surface_size(self.viewhost_id)?;
+            info!(scale = self.backing, points = ?(bounds.width, bounds.height), width, height, "Window surface (size in pixels)");
+        }
         if present_choice(self.shown, commit) != PresentChoice::Draw {
             self.presenter.note_unpresented(commit);
             return Ok(());
@@ -1335,7 +1446,7 @@ impl WindowSurface {
         if let (Some(_), Some(drawn), Some(previous)) =
             (self.shown, self.drawn.as_mut(), self.presenter.latest(self.id))
         {
-            if same_window_frame(previous, drawn, commit, |url| images.is_cached(url)) {
+            if same_window_frame(previous, drawn, commit, |url| commit.has_image(url)) {
                 self.presenter.note_unpresented(commit);
                 let mut stored = commit.clone();
                 stored.presented();
@@ -1346,7 +1457,7 @@ impl WindowSurface {
             }
         }
         self.presenter.commit(self.id, commit.clone());
-        let drawn = self.presenter.present(self.id, self.viewhost_id, false, images);
+        let drawn = self.presenter.present(self.id, self.viewhost_id, false);
         let noted = match &drawn {
             Ok(_) => Ok(()),
             Err(error) => Err(EngineError::RenderError(error.to_string())),
@@ -1390,9 +1501,12 @@ mod present_choice_tests {
         FrameCommit {
             generation,
             nav_generation: nav,
+            document: nav,
             list: laid_out.then(|| Arc::new(DisplayList::new())),
             root_scrollbar: None,
             wheel: Default::default(),
+            zoom: 1.0,
+            backing: 1.0,
             scroll_offset: (0.0, 0.0),
             max_scroll_offset: (0.0, 0.0),
             laid_out_for: if laid_out { (800, 600) } else { (0, 0) },
@@ -1402,6 +1516,7 @@ mod present_choice_tests {
             canvas: [1.0, 1.0, 1.0, 1.0],
             modal_popup: false,
             web_fonts: Default::default(),
+            images: None,
             page_work: None,
         }
     }
@@ -1509,6 +1624,19 @@ mod present_choice_tests {
             present_choice(Some(shown), &commit(2, 1, true)),
             PresentChoice::Draw
         );
+    }
+
+    #[test]
+    fn emptied_commit_drops_images_and_web_fonts() {
+        let mut c = commit(1, 1, true);
+        let images = Arc::new(ImageManager::new());
+        c.images = Some(Arc::clone(&images));
+        assert_eq!(Arc::strong_count(&images), 2);
+        let emptied = c.emptied();
+        assert!(emptied.images.is_none(), "emptied commit must release ImageManager");
+        assert!(emptied.web_fonts.is_empty(), "emptied commit must release web_fonts");
+        drop(c);
+        assert_eq!(Arc::strong_count(&images), 1);
     }
 }
 

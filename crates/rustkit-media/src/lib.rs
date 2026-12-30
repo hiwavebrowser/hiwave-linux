@@ -61,6 +61,7 @@ pub mod avf {
         pub fn new() -> Arc<MediaSource> {
             Arc::new(MediaSource)
         }
+        pub fn set_on_want(&self, _wake: Arc<dyn Fn() + Send + Sync>) {}
         pub fn set_info(&self, _content_type: Option<String>, _total: u64) {}
         pub fn add(&self, _start: u64, _bytes: bytes::Bytes) {}
         pub fn fail(&self) {}

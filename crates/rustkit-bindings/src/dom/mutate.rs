@@ -1,7 +1,7 @@
 use super::dirty_reach::{node_label, trace_dirty, write_kind, write_reach};
 use super::host::{DomHost, SharedDomHost};
 use super::node_info::{node_id, number_arg, string_arg};
-use super::serialize::{is_html_element, is_in_html_content};
+use super::serialize::is_html_element;
 use crate::{inner_text, DomDirty, Gap, MutationKind, MutationLog, MutationRecord, ScriptMutations};
 use rustkit_dom::{Document, Node, NodeId, NodeType};
 use rustkit_js::JsValue;
@@ -36,7 +36,9 @@ fn is_child_of(node: &Rc<Node>, parent: &Rc<Node>) -> bool {
 /// appends). Returns the DOMException name on a failed validity check,
 /// before anything is touched. `replacing`: the caller takes `child` out
 /// next (replaceChild, replaceWith), so a Document is checked by the
-/// "replace" rules, which do not count `child` itself.
+/// "replace" rules, which do not count `child` itself. `replacing` with
+/// no `child` is `insertAll` filling its own fragment, which may hold a
+/// doctype on its way to a Document, as in Chrome 148.
 fn pre_insert(
     parent: &Rc<Node>,
     node: &Rc<Node>,
@@ -55,7 +57,8 @@ fn pre_insert(
     }
     match node.node_type {
         NodeType::Document => return Err("HierarchyRequestError"),
-        NodeType::DocumentType { .. } if !document => return Err("HierarchyRequestError"),
+        NodeType::DocumentType { .. } if !document && !(replacing && child.is_none()) => return Err("HierarchyRequestError"),
+        NodeType::DocumentFragment if !document && node.children().iter().any(is_doctype) => return Err("HierarchyRequestError"),
         NodeType::Text(_) if document => return Err("HierarchyRequestError"),
         _ => {}
     }
@@ -92,7 +95,6 @@ fn document_child_check(
     child: Option<&Rc<Node>>,
     replacing: bool,
 ) -> Result<(), &'static str> {
-    let is_doctype = |n: &Rc<Node>| matches!(n.node_type, NodeType::DocumentType { .. });
     let kids = document.children();
     // When replacing, `child` is about to leave and does not count.
     let counted = |n: &&Rc<Node>| !(replacing && child.is_some_and(|c| c.id == n.id));
@@ -105,6 +107,7 @@ fn document_child_check(
     let one_element = |elements: usize| {
         elements == 1 && (has_element || before_doctype || doctype_after)
     };
+    let bad_doctype = has_doctype || element_before || (child.is_none() && has_element);
     let bad = match node.node_type {
         NodeType::DocumentFragment => {
             let inner = node.children();
@@ -112,17 +115,22 @@ fn document_child_check(
             elements > 1
                 || inner.iter().any(|n| matches!(n.node_type, NodeType::Text(_)))
                 || one_element(elements)
+                || inner.iter().position(is_doctype).is_some_and(|i| {
+                    bad_doctype || inner[..i].iter().any(|n| n.is_element()) || inner[i + 1..].iter().any(is_doctype)
+                })
         }
         NodeType::Element { .. } => one_element(1),
-        NodeType::DocumentType { .. } => {
-            has_doctype || element_before || (child.is_none() && has_element)
-        }
+        NodeType::DocumentType { .. } => bad_doctype,
         _ => false,
     };
     match bad {
         true => Err("HierarchyRequestError"),
         false => Ok(()),
     }
+}
+
+fn is_doctype(node: &Rc<Node>) -> bool {
+    matches!(node.node_type, NodeType::DocumentType { .. })
 }
 
 fn is_fragment(node: &Node) -> bool {
@@ -224,6 +232,71 @@ pub(super) fn is_valid_name(name: &str) -> bool {
         })
 }
 
+/// Put Chrome's `<parsererror>` in an XML document that is not well-formed: first in its root element, or, for an SVG root
+/// or none, in the body of an HTML document made around it.
+fn show_xml_error(document: &Document, doc: &Rc<Node>, error: &rustkit_dom::xml::XmlError) {
+    let html = |tag: &str, style: &str, text: &str| {
+        let mut attributes = rustkit_dom::attr_map::AttrMap::new();
+        if !style.is_empty() {
+            attributes.insert("style".into(), style.into());
+        }
+        let node = document.create_node(NodeType::Element {
+            tag_name: tag.into(),
+            namespace: "http://www.w3.org/1999/xhtml".into(),
+            attributes,
+        });
+        if !text.is_empty() {
+            node.append_child(document.create_node(NodeType::Text(text.into())));
+        }
+        node
+    };
+    let shown = html(
+        "parsererror",
+        "display: block; white-space: pre; border: 2px solid #c77; padding: 0 1em 0 1em; margin: 1em; background-color: #fdd; color: black",
+        "",
+    );
+    shown.append_child(html("h3", "", "This page contains the following errors:"));
+    let line = format!("error on line {} at column {}: {}\n", error.line, error.column, error.message);
+    shown.append_child(html("div", "font-family:monospace;font-size:12px", &line));
+    shown.append_child(html("h3", "", "Below is a rendering of the page up to the first error."));
+    let root = doc.children().into_iter().find(|n| matches!(n.node_type, NodeType::Element { .. }));
+    match root {
+        Some(root) if !matches!(&root.node_type, NodeType::Element { namespace, .. } if namespace == "http://www.w3.org/2000/svg") => {
+            match root.first_child() {
+                Some(first) => root.insert_before(shown, first),
+                None => root.append_child(shown),
+            }
+        }
+        root => {
+            let page = html("html", "", "");
+            let body = html("body", "", "");
+            if let Some(root) = root {
+                let head = html("head", "", "");
+                let style = html("style", "", "");
+                style.append_child(document.create_node(NodeType::Text(String::new())));
+                head.append_child(style);
+                page.append_child(head);
+                root.remove_from_parent();
+                body.append_child(shown);
+                body.append_child(root);
+            } else {
+                body.append_child(shown);
+            }
+            page.append_child(body);
+            doc.append_child(page);
+        }
+    }
+}
+
+/// `name` as `node` stores it: an HTML element in an HTML document matches names ASCII-lowercased (DOM §4.9).
+pub(super) fn attr_name(host: &DomHost, node: &Node, name: &str) -> String {
+    if is_html_element(node) && !host.xml_documents.borrow().contains(&node.owner_document_id()) {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
 /// `write(gen, op, id, a, b)`: one write to a node's own data, or a node
 /// creation. `Ok` carries what to return to script (a new node's id, or
 /// null) and the §3 bucket the write dirtied.
@@ -257,7 +330,7 @@ pub(super) fn write(host: &DomHost, args: &[JsValue]) -> Result<(JsValue, DomDir
                 .map_or(0, |n| n.owner_document_id());
             let scripting = document.scripting() && owner == document.root().id.raw();
             let nodes = document
-                .parse_fragment_scripted(html, context, true, false, scripting)
+                .parse_fragment_in(html, rustkit_dom::FragmentContext::new(context), scripting)
                 .map_err(|_| "SyntaxError")?;
             let fragment = document.create_node(NodeType::DocumentFragment);
             fragment.set_owner(owner);
@@ -279,23 +352,22 @@ pub(super) fn write(host: &DomHost, args: &[JsValue]) -> Result<(JsValue, DomDir
                 // empty template table, then give its templates content.
                 doc.append_child(clone_node(document, &child, true, &mut HashMap::new()));
             }
-            // An HTML document always has a body, but rustkit-html drops
-            // it (and the text) for text-only input; supply an empty one.
-            // A frameset document's body element is its frameset (§3.1.3).
-            if let Some(html) = doc
-                .children()
-                .into_iter()
-                .find(|n| n.tag_name() == Some("html"))
-            {
-                if !html.children().iter().any(|n| matches!(n.tag_name(), Some("body") | Some("frameset"))) {
-                    html.append_child(document.create_node(NodeType::Element {
-                        tag_name: String::from("body"),
-                        namespace: String::from("http://www.w3.org/1999/xhtml"),
-                        attributes: Default::default(),
-                    }));
-                }
-            }
             adopt_template_contents(document, &doc, templates);
+            return Ok((node_id(Some(doc)), DomDirty::Clean));
+        }
+        // DOMParser's XML types: the tree up to the first error, with a `<parsererror>` in it. `documentXMLStrict`
+        // (XMLHttpRequest) makes none of a text that is not well-formed.
+        if kind == "documentXML" || kind == "documentXMLStrict" {
+            let doc = document.create_node(NodeType::Document);
+            doc.set_owner(doc.id.raw());
+            host.xml_documents.borrow_mut().insert(doc.id.raw());
+            if let Err(error) = document.parse_xml_into(&doc, &data) {
+                if kind == "documentXMLStrict" {
+                    return Ok((JsValue::Null, DomDirty::Clean));
+                }
+                show_xml_error(document, &doc, &error);
+            }
+            adopt_template_contents(document, &doc, &mut host.templates.borrow_mut());
             return Ok((node_id(Some(doc)), DomDirty::Clean));
         }
         let node_type = match kind {
@@ -337,11 +409,7 @@ pub(super) fn write(host: &DomHost, args: &[JsValue]) -> Result<(JsValue, DomDir
             if !is_valid_name(name) {
                 return Err("InvalidCharacterError");
             }
-            let name = if is_html_element(&node) {
-                name.to_ascii_lowercase()
-            } else {
-                name.to_string()
-            };
+            let name = attr_name(host, &node, name);
             // An `<img>` in a template's contents is in an inert document:
             // Chrome does not fetch it, so the engine is not told of it.
             if op == "setAttr" && tag_name == "img" && matches!(name.as_str(), "src" | "srcset") {
@@ -451,13 +519,7 @@ pub(super) fn write(host: &DomHost, args: &[JsValue]) -> Result<(JsValue, DomDir
                 || node.owner_document_id() != document.root().id.raw()
                 || (matches!(top.node_type, NodeType::Document) && !Rc::ptr_eq(&top, document.root()));
             let nodes = document
-                .parse_fragment_scripted(
-                    html,
-                    tag_name,
-                    is_in_html_content(&node),
-                    node.holds_svg_content(),
-                    document.scripting() && !inert,
-                )
+                .parse_fragment_in(html, node.fragment_context(), document.scripting() && !inert)
                 .map_err(|_| "SyntaxError")?;
             let templates = &mut host.templates.borrow_mut();
             let target = templates
@@ -485,14 +547,14 @@ pub(super) fn write(host: &DomHost, args: &[JsValue]) -> Result<(JsValue, DomDir
     }
 }
 
+/// Does this node, or anything under it, own a sheet (`<style>`, `<link rel=stylesheet>`).
+fn holds_sheet_owner(node: &Rc<Node>) -> bool {
+    node.is_sheet_owner() || node.children().iter().any(holds_sheet_owner)
+}
+
 /// The per-node record a `write` op makes (the `MutationLog`), read before
 /// the write so `class` and `id` keep their old value. `None` for an op
 /// that writes no connected data (creation, clone) or an unknown node.
-fn holds_sheet_owner(node: &Rc<Node>) -> bool {
-    matches!(node.tag_name().map(str::to_ascii_lowercase).as_deref(), Some("style" | "link"))
-        || node.children().iter().any(holds_sheet_owner)
-}
-
 pub(super) fn write_record(host: &DomHost, args: &[JsValue]) -> Option<MutationRecord> {
     let node = host.node_at(args, 2)?;
     let record = |kind, attr: Option<String>, old: Option<String>| MutationRecord {
@@ -511,11 +573,7 @@ pub(super) fn write_record(host: &DomHost, args: &[JsValue]) -> Option<MutationR
             if string_arg(args, 1) == Some("setAttr") {
                 host.note_wheel_handler_attribute(name);
             }
-            let name = if is_html_element(&node) {
-                name.to_ascii_lowercase()
-            } else {
-                name.to_string()
-            };
+            let name = attr_name(host, &node, name);
             let old = matches!(name.as_str(), "class" | "id" | "style")
                 .then(|| node.get_attribute(&name).map(str::to_string))
                 .flatten();
@@ -527,8 +585,8 @@ pub(super) fn write_record(host: &DomHost, args: &[JsValue]) -> Option<MutationR
         }
         ("setText", NodeType::Text(_) | NodeType::Comment(_)) => Some(record(MutationKind::Text, None, None)),
         // The element's children are replaced.
-        // A write that replaces every child says in `old` when it takes a `<style>` or `<link>` away: the
-        // old children are gone by flush time, and a sheet leaving body restyles the whole page.
+        // A write that replaces every child says in `old` when it takes a `<style>` or `<link rel=stylesheet>`
+        // away: the old children are gone by flush time, and a sheet leaving body restyles the whole page.
         ("setText" | "setHTML" | "setInnerText", _) => {
             let held_sheet = node.children().iter().any(holds_sheet_owner);
             Some(record(MutationKind::ChildList, None, held_sheet.then(|| "sheet".to_string())))

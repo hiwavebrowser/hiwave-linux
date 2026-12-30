@@ -143,6 +143,7 @@
         }
         return wrapNew(r, 11, DocumentFragment.prototype);
     };
+    var newFragment = Document.prototype.createDocumentFragment;
     // `new DocumentFragment()`, `new Text(data)` and `new Comment(data)` make
     // nodes of the current document, as its factories do; cargurus.com's
     // header (Radix UI Select) builds its portal in a `new DocumentFragment()`.
@@ -152,6 +153,7 @@
     // `new Document()`: a new document with no children.
     MAKE.Document = function () {
         var d = new g.DOMParser().parseFromString('<html></html>', 'text/html');
+        Object.setPrototypeOf(d, Document.prototype);
         while (d.firstChild) d.removeChild(d.firstChild);
         return d;
     };
@@ -215,7 +217,7 @@
         // makeRange already set the prototype via Object.create; copy the slot.
         this[RANGE] = made[RANGE];
     }
-    Object.defineProperty(Range.prototype, Symbol.toStringTag, { value: 'Range' });
+    Object.defineProperty(Range.prototype, Symbol.toStringTag, { value: 'Range', configurable: true });
     g.Range = Range;
     // AbstractRange and StaticRange (DOM §5.3, §5.4): a StaticRange is four
     // plain values, never updated and never validated beyond its containers'
@@ -507,7 +509,7 @@
     var DOMRectList = g.DOMRectList;
     if (typeof DOMRectList !== 'function') {
         DOMRectList = function DOMRectList() { throw new TypeError('Illegal constructor'); };
-        Object.defineProperty(DOMRectList.prototype, Symbol.toStringTag, { value: 'DOMRectList' });
+        Object.defineProperty(DOMRectList.prototype, Symbol.toStringTag, { value: 'DOMRectList', configurable: true });
         DOMRectList.prototype.item = function (i) { i = i >>> 0; return i < this.length ? this[i] : null; };
         g.DOMRectList = DOMRectList;
     }
@@ -635,7 +637,7 @@
     }
     function Selection() { throw new TypeError('Illegal constructor'); }
     var selection = Object.create(Selection.prototype);
-    Object.defineProperty(Selection.prototype, Symbol.toStringTag, { value: 'Selection' });
+    Object.defineProperty(Selection.prototype, Symbol.toStringTag, { value: 'Selection', configurable: true });
     g.Selection = Selection;
     getter(Selection.prototype, 'anchorNode', function () { var e = selEnds(); return e ? e.anchor.node : null; });
     getter(Selection.prototype, 'anchorOffset', function () { var e = selEnds(); return e ? e.anchor.offset : 0; });
@@ -800,10 +802,12 @@
         p.node.insertBefore(t, p.node.childNodes[p.offset] || null);
         caretAt(t, text.length);
     }
-    function preformatted(host) {
+    function preformatted(host, space) {
         if (/^plaintext-only$/i.test(host.getAttribute('contenteditable') || '')) return true;
         var ws = g.getComputedStyle ? String(g.getComputedStyle(host).whiteSpace || '') : '';
-        return /^(pre|pre-wrap|pre-line|break-spaces)$/.test(ws);
+        // Preserved line breaks alone do not preserve a trailing space.
+        if (space) return /^(pre|pre-wrap|break-spaces( nowrap)?)$/.test(ws);
+        return /^(pre|pre-wrap|pre-line|preserve-breaks nowrap|break-spaces( nowrap)?)$/.test(ws);
     }
     __rk.editKey = function (hostId, op, text) {
         var host = typeof hostId === 'number' ? wrap(hostId) : null;
@@ -851,7 +855,7 @@
             data = String(text);
             // A typed space at an edge or beside another space would
             // collapse away: it goes in as a no-break space, as in Chrome.
-            if (data === ' ' && !preformatted(host)) {
+            if (data === ' ' && !preformatted(host, true)) {
                 var t = p.node.nodeType === 3 ? p.node.data : '';
                 var prev = t.charAt(p.offset - 1), next = t.charAt(p.offset);
                 if (!prev || !next || prev === ' ' || next === ' ') data = ' ';
@@ -860,7 +864,14 @@
             changed = true;
         } else if (op === 'enter') {
             inputType = 'insertParagraph';
-            if (preformatted(host)) {
+            if (preformatted(host) && !/^plaintext-only$/i.test(host.getAttribute('contenteditable') || '') &&
+                p.node.nodeType === 3 && p.node === host.lastChild && p.offset === p.node.data.length &&
+                host.localName === 'div') {
+                var paragraph = g.document.createElement('div');
+                paragraph.appendChild(g.document.createElement('br'));
+                host.appendChild(paragraph);
+                caretAt(paragraph, 0);
+            } else if (preformatted(host)) {
                 insertText(host, p, '\n');
             } else {
                 var br = g.document.createElement('br');

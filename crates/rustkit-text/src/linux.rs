@@ -1087,6 +1087,9 @@ mod tests {
             &[crate::webfonts::WebFontFace {
                 family: family.to_string(),
                 weight: 400,
+                weights: None,
+                stretches: None,
+                variations: Vec::new(),
                 italic: false,
                 data: std::sync::Arc::new(AHEM.to_vec()),
                 unicode_range: Vec::new(),
@@ -1221,6 +1224,9 @@ mod weight_tests {
             &[crate::webfonts::WebFontFace {
                 family: "WeightTestVF".into(),
                 weight: 400,
+                weights: None,
+                stretches: None,
+                variations: Vec::new(),
                 italic: false,
                 data: Arc::new(bytes),
                 unicode_range: Vec::new(),

@@ -57,6 +57,10 @@ const SHELF_HEIGHT_EXPANDED: u32 = 280;
 const SIDEBAR_WIDTH: f64 = 220.0;
 
 // Core modules (needed by both modes)
+mod about_version;
+#[cfg(not(feature = "native-linux"))]
+mod crash_reports;
+mod disk_writer;
 mod import;
 mod state;
 
@@ -87,6 +91,9 @@ mod content_webview_trait;
 mod content_webview_enum;
 #[cfg(not(feature = "native-linux"))]
 mod chrome_ui;
+#[cfg(not(feature = "native-linux"))]
+#[allow(unused_imports)]
+use chrome_ui::ChromeUi;
 #[cfg(not(feature = "native-linux"))]
 mod inspector_panel;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
@@ -237,6 +244,38 @@ impl ShelfScope {
 }
 
 /// User events for cross-WebView communication
+/// Who started a navigation of the tab's page.
+#[cfg(not(feature = "native-linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum NavInitiator {
+    Browser,
+    Page,
+    OtherApp,
+    Shown,
+}
+
+#[cfg(all(not(feature = "native-linux"), feature = "rustkit"))]
+#[allow(dead_code)]
+impl NavInitiator {
+    /// Who the load's cookies are for.
+    pub(crate) fn load_by(self) -> rustkit_engine::LoadBy {
+        match self {
+            Self::Browser | Self::OtherApp => rustkit_engine::LoadBy::User,
+            Self::Page => rustkit_engine::LoadBy::Page,
+            Self::Shown => rustkit_engine::LoadBy::Again,
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "native-linux")))]
+#[allow(dead_code)]
+pub(crate) const EVENT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(all(test, not(feature = "native-linux")))]
+#[allow(dead_code)]
+pub(crate) const HELD_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 #[cfg(not(feature = "native-linux"))]
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -2187,10 +2226,13 @@ fn main() {
                 };
                 // The Settings "shield" switch reaches the RustKit page view, as upstream wires it; nothing reads
                 // this view's blocked count on Linux yet.
-                let shield = (
-                    Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    state.lock().unwrap().shield_switch(),
-                );
+                let shield = {
+                    let s = state.lock().unwrap();
+                    webview_rustkit::ContentShield {
+                        switch: s.shield_switch(),
+                        exceptions: s.shield_exceptions(),
+                    }
+                };
                 match rustkit_content::create(&window, b, shield) {
                     Ok(v) => Some(v),
                     Err(e) => {

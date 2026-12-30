@@ -9,11 +9,10 @@
 //! reach it (the viewhost records X11 events, the pump delivers them).
 
 use crate::webview::IWebContent as _;
-use crate::webview_rustkit::RustKitView;
+use crate::webview_rustkit::{ContentShield, RustKitView};
 use crate::UserEvent;
 use rustkit_viewhost::Bounds;
 use std::rc::Rc;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tao::event_loop::EventLoopProxy;
@@ -99,7 +98,7 @@ pub fn choose(window: &tao::window::Window) -> Engagement {
 pub fn create(
     window: &tao::window::Window,
     bounds: Bounds,
-    shield: (Arc<AtomicU64>, Arc<std::sync::atomic::AtomicBool>),
+    shield: ContentShield,
 ) -> Result<(Arc<RustKitView>, Instant), String> {
     let started = Instant::now();
     info!(?bounds.x, ?bounds.y, ?bounds.width, ?bounds.height, "RustKit content view: creating");

@@ -73,8 +73,8 @@ def run(cmd: list[str], label: str = "") -> tuple[int, str]:
 # The applier. Since the 2026-12 engine split its body is `apply_style_property_with_weight_impl` in
 # style_apply.rs, and `apply_style_property_impl` forwards to it; both names are matched and the
 # largest body is the applier (see `_applier_body`).
-APPLIER_FN = "fn apply_style_property_impl"
-APPLIER_RE = r"fn apply_style_property(?:_with_weight)?_impl"
+APPLIER_FN = "fn apply_style_property_with_weight"
+APPLIER_RE = r"fn apply_style_property(?:_with_weight)?(?:_impl)?"
 
 # ComputedStyle fields the layout reads that are ENGINE-INTERNAL STATE, not CSS properties: nothing in
 # the applier can set them because no author declaration maps to them. Each is set by the cascade or the
@@ -84,6 +84,7 @@ ENGINE_STATE = {
     "abspos_was_inline_level": "cascade flag: the element's display before out-of-flow blockification",
     "animation_settled_opacity": "animation system: the opacity a settled animation leaves for paint",
     "webkit_scrollbar": "cascade: built from ::-webkit-scrollbar pseudo-element rules, not a property",
+    "logical_flow": "cascade: seeded from direction and writing-mode via seed_logical_flow()",
 }
 
 

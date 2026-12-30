@@ -30,6 +30,7 @@ use tracing::debug;
 use url::Url;
 
 use crate::inspector::{self, FailureStage, Inspector, ResourceType};
+use crate::web_sockets::{self, Socket};
 
 /// What the page sees for every refusal and every failure.
 const NETWORK_ERROR: &str = "network error";
@@ -98,16 +99,24 @@ thread_local! {
     /// the horizon ran out (LOAD-WAITS-ON-TIMER-BEACONS). Still running: the load hands them to
     /// the live loop, which answers them as it does its own.
     static HANDED: std::cell::RefCell<Vec<LiveRequest>> = std::cell::RefCell::new(Vec::new());
+    /// WebSockets the load's scripts opened. Connected at once, and heard by the live loop: no load
+    /// waits for one.
+    static HANDED_SOCKETS: std::cell::RefCell<Vec<Socket>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn clear_parked_deliveries() {
     PARKED.with(|parked| parked.borrow_mut().clear());
     HANDED.with(|handed| handed.borrow_mut().clear());
+    HANDED_SOCKETS.with(|handed| handed.borrow_mut().clear());
 }
 
 /// The horizon's requests still out, for the view's live requests.
 pub(crate) fn take_handed_requests() -> Vec<LiveRequest> {
     HANDED.with(|handed| std::mem::take(&mut *handed.borrow_mut()))
+}
+
+pub(crate) fn take_handed_sockets() -> Vec<Socket> {
+    HANDED_SOCKETS.with(|handed| std::mem::take(&mut *handed.borrow_mut()))
 }
 
 pub(crate) fn take_parked_deliveries() -> Vec<(u64, NetDelivery)> {
@@ -133,6 +142,8 @@ pub(crate) struct Pump {
     pub rounds: u32,
     /// What each inserted script did, for the script log.
     pub records: Vec<crate::ScriptRecord>,
+    /// True when ready inserted scripts remain queued after yielding for the frame slice.
+    pub yielded: bool,
 }
 
 /// Run take / fetch / deliver rounds until the queue is empty or `rounds`
@@ -185,6 +196,10 @@ async fn pump_with(
     for _ in 0..rounds {
         if tokio::time::Instant::now() >= deadline {
             break;
+        }
+        if let Some((policy, loader)) = live {
+            let commands = bindings.take_socket_commands();
+            HANDED_SOCKETS.with(|sockets| web_sockets::run_commands(commands, policy, loader, inspector, &mut sockets.borrow_mut()));
         }
         let Ok(requests) = catch_unwind(AssertUnwindSafe(|| bindings.take_net_requests())) else {
             out.poisoned = true;
@@ -331,49 +346,34 @@ pub(crate) type LiveFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 /// A script request that is out: its id and, in the end, its outcome.
 pub(crate) type LiveRequest = LiveFuture<(u64, NetDelivery)>;
 
-/// Number of `rustkit-net` worker threads for live script requests (T8).
-const NET_WORKERS: usize = 2;
+/// Number of `rustkit-net` worker threads for live script requests, subresources, and media (T8).
+fn net_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get().clamp(2, 4))
+}
 
-/// The process's network runtime (T7): `NET_WORKERS` `rustkit-net` workers
-/// that run live script requests, so their bytes are read and their response
-/// and failure records written while the page thread is busy. Built on first
-/// use. `None` only when it could not be built (or forced off in unit tests);
-/// the page then polls its requests itself.
-/// It is never shut down: requests still out at process exit end
-/// unrecorded, with the ring that would have held their records.
-///
-/// The worker count does not reorder requests (T8): the policy's per-origin
-/// slots are FIFO semaphores, and [`start_live`] takes each request's place
-/// in them on the page thread ([`FetchPolicy::reserve`]), in the order the
-/// page started them. Before that the place was taken at the task's first
-/// poll, which two workers raced (T2's combined fixture: `/hang/4` capped
-/// instead of `/hang/6`), so T7a ran one thread (D1). [`DiagContext`] is
-/// set per poll, which a work-stealing runtime needs. What runs here:
-/// socket waits, TLS handshakes, body decode, the base64 of [`delivery`],
-/// Shield matching and the Inspector records. Nothing runs a page script.
+/// The process's network runtime (T7): `rustkit-net` workers that run live script requests,
+/// subresources, and media range fetches while the page thread is busy. Built on first use and
+/// stored directly in a static `OnceLock` (no extra parked keeper OS thread).
 fn net_runtime() -> Option<&'static tokio::runtime::Handle> {
-    static NET: OnceLock<Option<tokio::runtime::Handle>> = OnceLock::new();
+    static NET: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
     #[cfg(test)]
     if PAGE_POLLED.with(std::cell::Cell::get) {
         return None;
     }
     NET.get_or_init(|| {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
-        builder.worker_threads(NET_WORKERS).thread_name("rustkit-net");
-        let runtime = builder
+        builder
+            .worker_threads(net_worker_count())
+            .thread_name("rustkit-net");
+        builder
             .enable_all()
             .build()
             .map_err(|e| tracing::warn!(error = %e, "network runtime not built; the page polls its requests"))
-            .ok()?;
-        let handle = runtime.handle().clone();
-        std::thread::Builder::new()
-            .name("rustkit-net".into())
-            .spawn(move || runtime.block_on(std::future::pending::<()>()))
-            .map_err(|e| tracing::warn!(error = %e, "network thread not started; the page polls its requests"))
-            .ok()?;
-        Some(handle)
+            .ok()
     })
     .as_ref()
+    .map(tokio::runtime::Runtime::handle)
 }
 
 /// A task on the network runtime, aborted when its page side is dropped (a
@@ -419,6 +419,14 @@ where
         let _task = task;
         outcome.await.ok()
     }))
+}
+
+/// Runs a WebSocket's connection on the network runtime, on its own: it ends when its page side goes.
+/// Dropped without a runtime.
+pub(crate) fn spawn_socket(connection: impl Future<Output = ()> + Send + 'static) {
+    if let Some(net) = net_runtime() {
+        drop(net.spawn(DiagContext::new(connection)));
+    }
 }
 
 /// Runs `inner` with the page's diagnostic nav id (and, in tests, the
@@ -484,7 +492,7 @@ const TASK_PANICKED: &str = "engine failure: request task panicked";
 
 #[cfg(test)]
 thread_local! {
-    /// `HIWAVE_NET_RUNTIME=0` for requests this thread starts (T7 test 9).
+    /// Force page polling for requests this thread starts (T7 test 9).
     static PAGE_POLLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -604,18 +612,24 @@ pub(crate) fn start_live(
 /// returns. It runs as a live request does ([`execute`]: the policy, its slots and budgets,
 /// Shield, the Inspector record), on the network runtime when there is one, else on a thread of
 /// its own, while the page's thread waits here: nothing else runs on the page thread meanwhile,
-/// as in Chrome. The wait is bounded by [`SYNC_REQUEST_TIMEOUT`] (a network error after it).
+/// as in Chrome. The wait is bounded by [`SYNC_REQUEST_TIMEOUT`] (a network error after it), and
+/// ends as soon as the page is `left` (a navigation, Stop, a closed tab): the request is dropped.
 pub(crate) fn execute_sync(
     policy: Arc<FetchPolicy>,
     loader: Arc<ResourceLoader>,
     request: NetRequest,
     inspector: Arc<Inspector>,
+    left: impl Fn() -> bool,
 ) -> NetDelivery {
     let (answer, outcome) = std::sync::mpsc::channel();
+    // Dropped when this returns, which ends a request still out.
+    let (_waiting, gone) = tokio::sync::oneshot::channel::<()>();
     let deadline = tokio::time::Instant::now() + SYNC_REQUEST_TIMEOUT;
     let work = async move {
-        let delivered = execute(&policy, &loader, deadline, &request, &inspector, FailureStage::Timeout).await;
-        let _ = answer.send(delivered);
+        let request = Box::pin(execute(&policy, &loader, deadline, &request, &inspector, FailureStage::Timeout));
+        if let futures::future::Either::Left((delivered, _)) = futures::future::select(request, gone).await {
+            let _ = answer.send(delivered);
+        }
     };
     match net_runtime() {
         Some(net) => {
@@ -635,11 +649,18 @@ pub(crate) fn execute_sync(
         }
     }
     // The request ends itself at the deadline; the margin is for a task that never answers.
-    match outcome.recv_timeout(SYNC_REQUEST_TIMEOUT + std::time::Duration::from_secs(5)) {
-        Ok(delivered) => delivered,
-        Err(_) => NetDelivery::Error(NETWORK_ERROR.into()),
+    let give_up = std::time::Instant::now() + SYNC_REQUEST_TIMEOUT + std::time::Duration::from_secs(5);
+    loop {
+        match outcome.recv_timeout(SYNC_LEFT_POLL) {
+            Ok(delivered) => return delivered,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !left() && std::time::Instant::now() < give_up => {}
+            Err(_) => return NetDelivery::Error(NETWORK_ERROR.into()),
+        }
     }
 }
+
+/// How often a synchronous request's wait looks whether the page was left.
+const SYNC_LEFT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// SYNC-XHR: how long a synchronous request may take before it is a network error (a live
 /// request's own cap).
@@ -651,7 +672,7 @@ pub(crate) const SYNC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration
 /// document's promises never settle, because the document is gone. Each
 /// request still passes the policy (shield, budgets, slots) and is
 /// recorded; it fails at `deadline`. Only on the network runtime: on the
-/// page-polled path (`HIWAVE_NET_RUNTIME=0`) nothing would poll it, so
+/// page-polled path nothing would poll it, so
 /// nothing is sent; that request, and one past [`MAX_LIVE_NET_TASKS`], is
 /// recorded as failed. Returns how many went out.
 pub(crate) fn send_for_leaving_page(
@@ -699,6 +720,39 @@ pub(crate) fn send_for_leaving_page(
     sent
 }
 
+/// Poll once in submission order. Compact the pending jobs in one pass so
+/// a burst of image or stylesheet completions does not shift the tail per job.
+fn poll_ready_live<T>(jobs: &mut Vec<LiveFuture<T>>, done: &mut Vec<T>, cx: &mut std::task::Context<'_>) {
+    jobs.retain_mut(|job| match job.as_mut().poll(cx) {
+        Poll::Ready(value) => {
+            done.push(value);
+            false
+        }
+        Poll::Pending => true,
+    });
+}
+
+/// Non-blocking drain of every future in `in_flight` that is already `Poll::Ready`, registering
+/// the caller's waker on pending ones without sleeping. Used for tasks already running on the
+/// background `rustkit-net` runtime (which wake the page via `poke_live_turn()` on completion).
+pub(crate) async fn drain_ready_live<T>(in_flight: &mut Vec<LiveFuture<T>>) -> Vec<T> {
+    let mut done = Vec::new();
+    if in_flight.is_empty() {
+        return done;
+    }
+    std::future::poll_fn(|cx| {
+        poll_ready_live(in_flight, &mut done, cx);
+        Poll::Ready(())
+    })
+    .await;
+    done
+}
+
+/// Whether the dedicated `rustkit-net` background runtime is active for this thread.
+pub(crate) fn has_net_runtime() -> bool {
+    net_runtime().is_some()
+}
+
 /// Let what is out make progress for at most `slice`, and take the results
 /// that are ready, in the order the work was started. Returns as soon as one
 /// is; the rest stays in `in_flight` for a later turn.
@@ -710,19 +764,27 @@ pub(crate) async fn settle_live<T>(in_flight: &mut Vec<LiveFuture<T>>, slice: st
     if in_flight.is_empty() {
         return done;
     }
+    if slice.is_zero() {
+        std::future::poll_fn(|cx| {
+            let mut i = 0;
+            while i < in_flight.len() {
+                match in_flight[i].as_mut().poll(cx) {
+                    Poll::Ready(outcome) => {
+                        drop(in_flight.remove(i));
+                        done.push(outcome);
+                    }
+                    Poll::Pending => i += 1,
+                }
+            }
+            Poll::Ready(())
+        })
+        .await;
+        return done;
+    }
     let pause = tokio::time::sleep(slice);
     tokio::pin!(pause);
     std::future::poll_fn(|cx| {
-        let mut i = 0;
-        while i < in_flight.len() {
-            match in_flight[i].as_mut().poll(cx) {
-                Poll::Ready(outcome) => {
-                    drop(in_flight.remove(i));
-                    done.push(outcome);
-                }
-                Poll::Pending => i += 1,
-            }
-        }
+        poll_ready_live(in_flight, &mut done, cx);
         if !done.is_empty() {
             return Poll::Ready(());
         }
@@ -886,7 +948,7 @@ fn script_request(request: &NetRequest) -> Result<ScriptRequest, String> {
     for (name, value) in &request.headers {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "bad header name".to_string())?;
         let value = HeaderValue::from_str(value).map_err(|_| "bad header value".to_string())?;
-        headers.append(name, value);
+        headers.try_append(name, value).map_err(|_| "too many headers".to_string())?;
     }
 
     let body = match &request.body_b64 {
@@ -948,6 +1010,7 @@ fn script_request(request: &NetRequest) -> Result<ScriptRequest, String> {
         destination,
         referrer,
         referrer_policy,
+        integrity: request.integrity.clone(),
     })
 }
 
@@ -961,7 +1024,7 @@ fn delivery(response: ScriptResponse) -> NetDelivery {
             .iter()
             .filter_map(|(name, value)| Some((name.as_str().to_string(), value.to_str().ok()?.to_string())))
             .collect(),
-        body_b64: B64.encode(&response.body),
+        body: response.body.to_vec(),
         kind: match response.kind {
             ResponseKind::Basic => "basic",
             ResponseKind::Cors => "cors",
@@ -1014,7 +1077,7 @@ pub(crate) async fn pump_modules(
         // Within the page's module cap, fetch the level concurrently.
         let room = MAX_MODULES_PER_PAGE.saturating_sub(*fetched);
         *fetched += urls.len().min(room);
-        let outcomes = futures::future::join_all(urls.iter().enumerate().map(|(i, url)| async move {
+        let outcomes = futures::future::join_all(urls.iter().enumerate().map(|(i, wanted)| async move {
             if i >= room {
                 return Err(format!("too many modules (limit {MAX_MODULES_PER_PAGE})"));
             }
@@ -1023,13 +1086,13 @@ pub(crate) async fn pump_modules(
             // Still out, it is awaited here: the one request, not a second.
             // A prefetch that ran out of its own (earlier) deadline is
             // fetched again under this one.
-            if let Some(module) = prefetched.and_then(|p| p.take(url)) {
+            if let Some(module) = prefetched.and_then(|p| p.take(wanted)) {
                 let answer = module.await;
                 if !crate::module_prefetch::is_deadline_error(&answer) {
                     return answer;
                 }
             }
-            fetch_module(policy, loader, url, document, deadline, inspector).await
+            fetch_module(policy, loader, &wanted.url, wanted.integrity.as_deref(), document, deadline, inspector).await
         }))
         .await;
 
@@ -1047,11 +1110,13 @@ pub(crate) async fn pump_modules(
 }
 
 /// One module through the policy's module entry point, as the page gets
-/// it: its source, or why there is none.
+/// it: its source, or why there is none. `integrity` is what the body must match, if anything.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_module(
     policy: &FetchPolicy,
     loader: &ResourceLoader,
     url: &str,
+    integrity: Option<&str>,
     document: &Url,
     deadline: tokio::time::Instant,
     inspector: &Arc<Inspector>,
@@ -1061,8 +1126,8 @@ pub(crate) async fn fetch_module(
         .begin_request(&parsed, "GET", ResourceType::Module, Some("script"))
         .map(|g| g.waits_on(&rustkit_net::policy::SlotWait::new()).deadline(deadline));
     let wait = guard.as_ref().and_then(|g| g.slot()).cloned();
-    let fetched =
-        tokio::time::timeout_at(deadline, policy.fetch_module_waited(loader, &parsed, document, wait.as_ref())).await;
+    let fetch = policy.fetch_module_waited(loader, &parsed, document, wait.as_ref(), integrity);
+    let fetched = tokio::time::timeout_at(deadline, fetch).await;
     inspector::answer_module(guard, &fetched);
     match fetched {
         Ok(Ok(module)) => Ok(rustkit_bindings::FetchedModule {
@@ -1080,35 +1145,36 @@ pub(crate) async fn fetch_module(
 /// Why a module fetch failed when its deadline passed.
 pub(crate) const MODULE_FETCH_TIMED_OUT: &str = "timed out";
 
-/// A module a dynamic `import()` asked for that is out: the URL as asked
+/// A module a dynamic `import()` asked for that is out: what was asked
 /// for and, in the end, its source or why there is none.
-pub(crate) type LiveModule = LiveFuture<(String, Result<rustkit_bindings::FetchedModule, String>)>;
+pub(crate) type LiveModule = LiveFuture<(rustkit_js::WantedModule, Result<rustkit_bindings::FetchedModule, String>)>;
 
-/// Start the modules `urls` for the live loop, as [`start_live`] starts a
+/// Start the modules `wanted` for the live loop, as [`start_live`] starts a
 /// script request: nothing runs until [`settle_live`] polls them, and no
 /// turn waits for one. Past the page's module cap (`fetched` counts what
 /// this document has started), a module fails at once.
 pub(crate) fn start_live_modules(
     policy: &Arc<FetchPolicy>,
     loader: &Arc<ResourceLoader>,
-    urls: Vec<String>,
+    wanted: Vec<rustkit_js::WantedModule>,
     document: &Url,
     deadline: tokio::time::Instant,
     fetched: &mut usize,
     inspector: &Arc<Inspector>,
 ) -> Vec<LiveModule> {
-    urls.into_iter()
-        .map(|url| -> LiveModule {
+    wanted.into_iter()
+        .map(|wanted| -> LiveModule {
             if *fetched >= MAX_MODULES_PER_PAGE {
                 let refused = Err(format!("too many modules (limit {MAX_MODULES_PER_PAGE})"));
-                return Box::pin(std::future::ready((url, refused)));
+                return Box::pin(std::future::ready((wanted, refused)));
             }
             *fetched += 1;
             let (policy, loader, document, inspector) =
                 (policy.clone(), loader.clone(), document.clone(), inspector.clone());
             Box::pin(async move {
-                let outcome = fetch_module(&policy, &loader, &url, &document, deadline, &inspector).await;
-                (url, outcome)
+                let integrity = wanted.integrity.as_deref();
+                let outcome = fetch_module(&policy, &loader, &wanted.url, integrity, &document, deadline, &inspector).await;
+                (wanted, outcome)
             })
         })
         .collect()
@@ -1307,6 +1373,16 @@ impl FetchCancel {
     }
 }
 
+/// The body is not what the element's `integrity` allows: a network error to the page.
+fn integrity_refused() -> FetchedInserted {
+    FetchedInserted::Transport {
+        stage: FailureStage::Policy,
+        inspector_reason: inspector::INTEGRITY_REFUSED,
+        detail: inspector::INTEGRITY_REFUSED.into(),
+        blocked_by: None,
+    }
+}
+
 fn cancelled_fetch() -> FetchedInserted {
     FetchedInserted::Transport {
         stage: FailureStage::Cancelled,
@@ -1375,6 +1451,8 @@ struct FetchJob {
     wait: Option<rustkit_net::policy::SlotWait>,
     /// `crossorigin`: the response must pass the CORS check (SCRIPT-CROSSORIGIN-MODE).
     cors: Option<rustkit_net::CredentialsMode>,
+    /// The element's `integrity`: what the body must match.
+    integrity: Option<String>,
 }
 
 impl InsertedScripts {
@@ -1520,6 +1598,7 @@ pub(crate) fn drive_at_most_one(
     referrer: &crate::SubresourceReferrer,
     inspector: &Arc<Inspector>,
     scripts: &InsertedScripts,
+    sizes: &crate::script_sizes::ScriptSizes,
     execute: bool,
 ) -> Pump {
     let mut out = Pump::default();
@@ -1532,7 +1611,7 @@ pub(crate) fn drive_at_most_one(
         return out;
     }
     out.rounds += 1;
-    if run_inserted(bindings, inspector, scripts, &mut out) {
+    if run_inserted(bindings, inspector, scripts, sizes, &mut out) {
         scripts.abandon();
         return out;
     }
@@ -1541,6 +1620,54 @@ pub(crate) fn drive_at_most_one(
         scripts.abandon();
     }
     out
+}
+
+/// Run arrived inserted scripts within a live turn's frame slice without
+/// waiting for pending fetches. Stops once `slice_end` has passed (after
+/// running at least one script when `had_prior_work` is false) and sets
+/// `out.yielded` when ready scripts remain queued for the next turn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_inserted_scripts_in_slice(
+    bindings: &DomBindings,
+    loader: &Arc<ResourceLoader>,
+    referrer: &crate::SubresourceReferrer,
+    inspector: &Arc<Inspector>,
+    scripts: &InsertedScripts,
+    sizes: &crate::script_sizes::ScriptSizes,
+    execute: bool,
+    slice_end: std::time::Instant,
+    had_prior_work: bool,
+) -> Pump {
+    let mut out = Pump::default();
+    let mut ran = 0u32;
+    loop {
+        if !enqueue_inserted(bindings, loader, referrer, inspector, scripts) {
+            out.poisoned = true;
+            scripts.abandon();
+            return out;
+        }
+        if !scripts.has_jobs() || !execute || super::script_js_exhausted() || !scripts.has_ready() {
+            return out;
+        }
+        if (had_prior_work || ran > 0) && std::time::Instant::now() >= slice_end {
+            out.yielded = true;
+            return out;
+        }
+        ran += 1;
+        out.rounds += 1;
+        if run_inserted(bindings, inspector, scripts, sizes, &mut out) {
+            scripts.abandon();
+            return out;
+        }
+        if ran >= MAX_INSERTED_SCRIPT_ROUNDS {
+            if !enqueue_inserted(bindings, loader, referrer, inspector, scripts) {
+                out.poisoned = true;
+                scripts.abandon();
+            }
+            out.yielded = scripts.has_ready();
+            return out;
+        }
+    }
 }
 
 /// Fetch and run the external classic scripts the page inserted
@@ -1564,6 +1691,7 @@ pub(crate) async fn drive_inserted_scripts(
     referrer: &crate::SubresourceReferrer,
     inspector: &Arc<Inspector>,
     scripts: &InsertedScripts,
+    sizes: &crate::script_sizes::ScriptSizes,
     deadline: tokio::time::Instant,
     execute: bool,
 ) -> Pump {
@@ -1586,7 +1714,7 @@ pub(crate) async fn drive_inserted_scripts(
         if scripts.has_ready() {
             ran += 1;
             out.rounds += 1;
-            if run_inserted(bindings, inspector, scripts, &mut out) {
+            if run_inserted(bindings, inspector, scripts, sizes, &mut out) {
                 scripts.abandon();
                 return out;
             }
@@ -1656,7 +1784,7 @@ fn enqueue_inserted(
     {
         let mut board = lock_board(&scripts.board);
         let mut blob_texts = blob_texts.into_iter();
-        for rustkit_bindings::InsertedScript { node, url, in_order, inserted_by, inserted_at, crossorigin } in queued {
+        for rustkit_bindings::InsertedScript { node, url, in_order, inserted_by, inserted_at, crossorigin, integrity } in queued {
             let blob = blob_texts.next().flatten();
             let queued = taken_at.saturating_duration_since(inserted_at);
             if let Some(at) = inserted_by {
@@ -1704,7 +1832,7 @@ fn enqueue_inserted(
                 inspector: Arc::clone(inspector),
             });
             if let Some(text) = blob {
-                blobs.push((id, nav_id, text));
+                blobs.push((id, nav_id, text, integrity));
                 continue;
             }
             started.push(FetchJob {
@@ -1716,11 +1844,14 @@ fn enqueue_inserted(
                 cancel,
                 wait,
                 cors,
+                integrity,
             });
         }
     }
-    for (id, nav_id, text) in blobs {
+    for (id, nav_id, text, integrity) in blobs {
+        let allowed = |text: &String| rustkit_net::integrity::check(integrity.as_deref(), text.as_bytes(), true).is_ok();
         let fetched = match text {
+            Some(text) if !allowed(&text) => integrity_refused(),
             Some(text) => FetchedInserted::Source(InsertedSource {
                 text,
                 served: None,
@@ -1816,7 +1947,7 @@ async fn run_fetch_job(job: FetchJob) {
         log_request(job.request.method.as_str(), job.request.url.as_str(), "-", "cancelled");
         return;
     }
-    let fetched = fetch_inserted(&job.loader, job.request, &job.cancel, job.cors).await;
+    let fetched = fetch_inserted(&job.loader, job.request, &job.cancel, job.cors, job.integrity.as_deref()).await;
     if store_inserted_result(&job.board, job.job_id, job.nav_id, fetched) {
         poke_live_turn();
     }
@@ -1857,6 +1988,7 @@ async fn fetch_inserted(
     request: Request,
     cancel: &FetchCancel,
     cors: Option<rustkit_net::CredentialsMode>,
+    integrity: Option<&str>,
 ) -> FetchedInserted {
     if cancel.is_cancelled() {
         return cancelled_fetch();
@@ -1909,11 +2041,12 @@ async fn fetch_inserted(
         encoded_size: response.encoded_body_size,
         from_cache: response.from_cache,
     };
+    let eligible = crate::script_cors::integrity_eligible(document.as_ref(), &response, cors.is_some());
     let served = (response.redirect_chain.iter().map(|(url, _)| url.clone()).collect::<Vec<_>>(), response.url.clone());
     let text = tokio::select! {
         biased;
         _ = cancel.cancelled() => return cancelled_fetch(),
-        text = tokio::time::timeout_at(deadline, response.text()) => text,
+        text = tokio::time::timeout_at(deadline, response.text_with_integrity(integrity, eligible)) => text,
     };
     match text {
         Ok(Ok(text)) => FetchedInserted::Source(InsertedSource {
@@ -1925,6 +2058,7 @@ async fn fetch_inserted(
             encoded_size: http.encoded_size,
             from_cache: http.from_cache,
         }),
+        Ok(Err(rustkit_net::NetError::Integrity(_))) => integrity_refused(),
         Ok(Err(e)) => FetchedInserted::Transport {
             stage: FailureStage::Decode,
             inspector_reason: "body is not UTF-8",
@@ -1962,6 +2096,7 @@ fn run_inserted(
     bindings: &DomBindings,
     inspector: &Arc<Inspector>,
     scripts: &InsertedScripts,
+    sizes: &crate::script_sizes::ScriptSizes,
     out: &mut Pump,
 ) -> bool {
     use crate::{EngineFailure, FetchFailure, ScriptOutcome, ScriptRecord};
@@ -1986,11 +2121,8 @@ fn run_inserted(
     let mut record = ScriptRecord { source: job.url, bytes: 0, elapsed_ms: 0, outcome: ScriptOutcome::Ran };
     let mut without_detail = true;
     let text = match fetched {
-        FetchedInserted::Source(source) if source.text.len() > crate::MAX_PAGE_SCRIPT_BYTES => {
-            record.bytes = source.text.len();
-            Err(ScriptOutcome::Skipped("too large to run inside the script budget"))
-        }
         FetchedInserted::Source(source) => {
+            record.bytes = source.text.len();
             // What this script's `error` events may say: a blob the page
             // made is the page's own; a fetched one is reported in full
             // only if it was the document's origin all the way.
@@ -2001,26 +2133,19 @@ fn run_inserted(
                     crate::script_error_detail::without_detail(bindings.document_url().as_ref(), redirects.iter(), landed)
                 }
             };
-            Ok(source.text)
+            sizes.admit(source.text.len(), &record.source, bindings, inspector).map(|()| source.text)
         }
         FetchedInserted::Http(http) => Err(ScriptOutcome::FetchFailed(FetchFailure::Status(http.status))),
         FetchedInserted::Transport { detail, .. } => Err(ScriptOutcome::FetchFailed(FetchFailure::Transport(detail))),
     };
     let event = match text {
         Err(outcome) => {
-            // Too large is not a network failure, but `error` is still the
-            // one event that element gets: a loader waiting on it hears that
-            // it will not run.
-            let event = match outcome {
-                ScriptOutcome::FetchFailed(_) => Some("error"),
-                ScriptOutcome::Skipped(reason) if reason.starts_with("too large") => Some("error"),
-                _ => None,
-            };
+            // Not fetched, or too large: `error` is the one event that element
+            // gets, so a loader waiting on it hears that it will not run.
             record.outcome = outcome;
-            event
+            Some("error")
         }
         Ok(text) => {
-            record.bytes = text.len();
             // Named like a parser-inserted external script, not by its URL
             // (which would become its imports' base).
             let name = format!("inserted#{}", job.node);
@@ -2146,5 +2271,27 @@ fn finish_inserted_guard(guard: Option<crate::inspector::RequestGuard>, fetched:
         FetchedInserted::Transport { stage, inspector_reason, blocked_by, .. } => {
             guard.blocked_by(blocked_by.as_ref()).fail(*stage, inspector_reason)
         }
+    }
+}
+
+#[cfg(test)]
+mod request_header_tests {
+    use super::*;
+
+    fn with_headers(count: usize) -> Result<ScriptRequest, String> {
+        let request: NetRequest = serde_json::from_value(serde_json::json!({
+            "id": 1, "method": "GET", "url": "https://a.test/", "body_b64": null, "mode": "cors",
+            "credentials": "omit", "redirect": "follow", "destination": "fetch",
+            "headers": (0..count).map(|n| (format!("x-{n}"), "1")).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        script_request(&request)
+    }
+
+    /// The policy has a limit of its own on what a request may carry; this is the one of the map.
+    #[test]
+    fn a_script_request_with_too_many_headers_is_refused() {
+        assert_eq!(with_headers(100).ok().map(|r| r.headers.len()), Some(100));
+        assert_eq!(with_headers(30_000).err().as_deref(), Some("too many headers"));
     }
 }

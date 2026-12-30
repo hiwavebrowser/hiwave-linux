@@ -22,15 +22,32 @@ impl SelectorMatcher {
         selector: &str,
         checked: &HashMap<usize, bool>,
     ) -> Option<bool> {
-        #[cfg(test)]
-        QUERY_NODE_VISITS.with(|n| n.set(n.get() + 1));
         let selector = selector.trim();
-        // A query asks this for every node of the tree with one selector, so
-        // the selector is validated and prepared once, not once per node.
         let (valid, prepared) = Self::query_selector_prepared(selector);
         if selector.is_empty() || !valid {
             return None;
         }
+        let form_state = mentions_form_state(selector);
+        let carry = selector.contains(['[', ':']);
+        let reads_siblings = selector.contains(['+', '~', '\\'])
+            || selector.contains("child")
+            || selector.contains("of-type")
+            || selector.contains(":has");
+        self.node_matches_prepared(node, &prepared, form_state, carry, reads_siblings, checked)
+    }
+
+    /// `node_matches` for a selector already validated and prepared once (`svg_paint_rules`).
+    pub(crate) fn node_matches_prepared(
+        &self,
+        node: &Rc<Node>,
+        prepared: &PreparedSelector,
+        form_state: bool,
+        carry: bool,
+        reads_siblings: bool,
+        checked: &HashMap<usize, bool>,
+    ) -> Option<bool> {
+        #[cfg(test)]
+        QUERY_NODE_VISITS.with(|n| n.set(n.get() + 1));
         let NodeType::Element { tag_name, attributes, .. } = &node.node_type else {
             return Some(false);
         };
@@ -59,7 +76,7 @@ impl SelectorMatcher {
             }
         }
         // `:indeterminate` and `:default` on the element itself, for a query whose selector names them.
-        let _form_state = FormStateScope::enter(FORM_STATE_ON.with(|f| f.get()) || mentions_form_state(selector));
+        let _form_state = FormStateScope::enter(FORM_STATE_ON.with(|f| f.get()) || form_state);
         let query_checked = |other: &Node, own: &rustkit_dom::AttrMap| {
             checked.get(&other.id.raw()).copied().unwrap_or_else(|| own.contains_key("checked"))
         };
@@ -83,7 +100,7 @@ impl SelectorMatcher {
         // `querySelector('x-tag')` cost milliseconds.
         if prepared.is_context_free() {
             return Some(SelectorMatcher.selector_matches_prepared(
-                &prepared,
+                prepared,
                 &tag,
                 attributes,
                 &[],
@@ -102,30 +119,9 @@ impl SelectorMatcher {
         // checkedness (`dom_sibling_key`).
         let _walk_checked = WalkCheckedScope::enter((!checked.is_empty()).then(|| checked.clone()), None);
 
-        // ancestors[0] is the parent, as in the cascade. Each carries its
-        // attributes, as the cascade's do (`ancestor_entry_attributes`): an
-        // ancestor without them leaves a compound's `[...]`, `:not()` and
-        // `:is()` parts permissive, and `#tabs .tab[data-id="1"] .title`
-        // matched every tab's title (CH2.E50). Only a compound with `[` or
-        // `:` reads them; a selector without either does not pay the copy.
-        // Within one script query the keys are shared (`QueryKeys`,
-        // NODE-MATCHES-NO-COPY): a query built every ancestor's key again for
-        // each descendant, and every earlier sibling's for each sibling.
-        let carry = selector.contains(['[', ':']);
         let ancestors = QueryKeys::ancestors(node, carry, attr, checked);
 
         let has_children = Engine::node_has_children(node);
-        // Placing the element among its siblings reads every child of its
-        // parent, so a query that visits each of N siblings pays N^2 (Suits'
-        // `#shape-k path` over a few thousand particles: seconds). Only a
-        // sibling combinator and the `*-child` / `*-of-type` pseudo-classes
-        // read the place; `:has()` and an escape are kept on the full path
-        // rather than parsed here. An attribute value that happens to hold
-        // one of these only costs the walk.
-        let reads_siblings = selector.contains(['+', '~', '\\'])
-            || selector.contains("child")
-            || selector.contains("of-type")
-            || selector.contains(":has");
         let mut siblings: Option<Rc<SiblingKeys>> = None;
         let sib = match node.parent() {
             None => SiblingContext::SOLE.with_children(has_children),
@@ -139,7 +135,7 @@ impl SelectorMatcher {
         };
         let siblings_before = siblings.as_ref().map_or(&[][..], |list| &list.keys[..sib.index.min(list.keys.len())]);
         let ancestors = ancestors.as_deref().unwrap_or(&[]);
-        Some(self.selector_matches(selector, &tag, attributes, ancestors, siblings_before, sib))
+        Some(self.selector_matches_prepared(prepared, &tag, attributes, ancestors, siblings_before, sib))
     }
 
     /// Whether `selector` is a valid selector list, with its prepared form,
@@ -231,9 +227,6 @@ impl SelectorMatcher {
             return true;
         }
 
-        // Handle combinators by walking backwards through tokens
-        // Track current position in ancestor chain
-        let mut ancestor_idx = 0;
         // A compound with `:has()` is decided against the DOM element its
         // chain entry stands for, found from the subject's (still the one
         // in `RELATIONAL_NODE`: each scope below ends with its test).
@@ -251,106 +244,109 @@ impl SelectorMatcher {
             compound.matches_sibling_in_chain(prev, ancestors)
         };
 
-        // Where `+` and `~` look. The walk stands at the subject until a
-        // " " or ">" step moves it up to `ancestors[k]` (`level = Some(k)`);
-        // from there they read THAT element's earlier siblings, from the DOM
-        // (`up`: the element the next sibling step looks back from, the
-        // ancestor itself at the first), not the subject's: eBay's
-        // `.ctrl:checked + .icon .off` relates the icon span to its control.
-        // A sibling step that matched the one at j leaves only those before
-        // j to the next (`.t + .u + .v`; `sibling_end` at the subject).
-        // Like the ancestor steps, a `~` takes the nearest match and does
-        // not try a farther one. The DOM steps walk `previous_sibling`
-        // lazily: `+` reads one element, `~` stops at its match and is
-        // memoised (`nearest_earlier_sibling_matching`), so N siblings cost
-        // O(N), not O(N^2) (#878 batch 13 hold).
-        let mut level: Option<usize> = None;
-        let mut up: Option<Rc<Node>> = None;
+        // Between descendant steps, ">" consumes exactly one level and
+        // sibling steps stay at that level. If this segment fails we can try
+        // the next ancestor. On reaching another descendant step, the nearest
+        // successful segment already offers every ancestor a farther one
+        // could reach. Only the latest restart point is needed.
+        let mut retry = None;
+        let mut end = tokens.len() - 1;
+        let mut ancestor_idx = 0;
         let mut sibling_end = siblings_before.len();
-
-        for i in (0..tokens.len() - 1).rev() {
-            let combinator = &tokens[i].1;
+        let mut up: Option<Rc<Node>> = None;
+        while end != 0 {
+            let i = end - 1;
+            let combinator = tokens[i].1.as_str();
             let compound = &compounds[i];
-
-            match combinator.as_str() {
+            match combinator {
                 " " => {
-                    // Descendant combinator: some ancestor (from current position) must match
-                    let mut found = false;
-                    let mut found_idx = ancestor_idx;
-                    for (idx, anc) in ancestors.iter().enumerate().skip(ancestor_idx) {
-                        if at_ancestor(compound, idx, anc) {
-                            found = true;
-                            found_idx = idx + 1; // Next position after this ancestor
-                            break;
-                        }
-                    }
-                    if !found {
+                    let Some(j) = (ancestor_idx..ancestors.len()).find(|&j| at_ancestor(compound, j, &ancestors[j])) else {
                         return false;
-                    }
-                    ancestor_idx = found_idx;
-                    level = Some(found_idx - 1);
+                    };
+                    ancestor_idx = j + 1;
+                    retry = Some((end, ancestor_idx));
                     up = None;
+                    end = i;
+                    continue;
                 }
                 ">" => {
-                    // Child combinator: immediate parent (at current position) must match
                     if let Some(parent) = ancestors.get(ancestor_idx) {
-                        if !at_ancestor(compound, ancestor_idx, parent) {
-                            return false;
+                        if at_ancestor(compound, ancestor_idx, parent) {
+                            ancestor_idx += 1;
+                            up = None;
+                            end = i;
+                            continue;
                         }
-                        level = Some(ancestor_idx);
-                        up = None;
-                        ancestor_idx += 1; // Move to next ancestor
-                    } else {
-                        return false;
                     }
                 }
                 "+" | "~" => {
-                    if let Some(k) = level {
-                        let from = match up.take() {
-                            Some(at) => at,
-                            None => match subject_node().and_then(|n| chain_ancestor_node(&n, k, &ancestors[k])) {
-                                Some(a) => a,
-                                None => return false,
-                            },
-                        };
-                        let above = &ancestors[k + 1..];
-                        let test = |node: &Rc<Node>| {
-                            let Some(key) = dom_sibling_key(node) else {
+                    // In A + B ~ C a B qualifies only if A is adjacent.
+                    // Match the entire adjacent run before accepting B, so
+                    // even a failed run can be shared by the sibling memo.
+                    let mut first = i;
+                    while first > 0 && tokens[first - 1].1 == "+" {
+                        first -= 1;
+                    }
+                    if ancestor_idx == 0 {
+                        let test = |j: usize| {
+                            if !at_sibling(compound, j, &siblings_before[j]) {
                                 return false;
-                            };
-                            let _relational = compound
-                                .needs_node_as_sibling()
-                                .then(|| RelationalNodeScope::enter(Some(node.clone())));
-                            compound.matches_sibling_in_chain(&key, above)
+                            }
+                            if first == i {
+                                return true;
+                            }
+                            j >= i - first && (first..i).rev().zip((0..j).rev()).all(|(k, prev)| {
+                                at_sibling(&compounds[k], prev, &siblings_before[prev])
+                            })
                         };
-                        let matched = match combinator.as_str() {
-                            "+" => previous_element_sibling(&from).filter(|p| test(p)),
-                            _ => nearest_earlier_sibling_matching(&from, compound, &test),
+                        let found = if combinator == "+" {
+                            sibling_end.checked_sub(1).filter(|&j| test(j))
+                        } else {
+                            (0..sibling_end).rev().find(|&j| test(j))
                         };
-                        match matched {
-                            Some(at) => up = Some(at),
-                            None => return false,
-                        }
+                        let Some(j) = found else { return false };
+                        sibling_end = j - (i - first);
+                        end = first;
                         continue;
                     }
-                    let test = |j: usize| at_sibling(compound, j, &siblings_before[j]);
-                    let matched = match combinator.as_str() {
-                        // Adjacent: the sibling right before must match.
-                        "+" => sibling_end.checked_sub(1).filter(|&j| test(j)),
-                        // General: some earlier sibling must.
-                        _ => (0..sibling_end).rev().find(|&j| test(j)),
+
+                    // Above the subject, walk the ancestor's own siblings.
+                    let k = ancestor_idx - 1;
+                    let from = up.take().or_else(|| subject_node().and_then(|n| chain_ancestor_node(&n, k, &ancestors[k])));
+                    let test = |mut node: Rc<Node>| {
+                        for index in (first..=i).rev() {
+                            let part = &compounds[index];
+                            let key = dom_sibling_key(&node)?;
+                            let _relational = part.needs_node_as_sibling()
+                                .then(|| RelationalNodeScope::enter(Some(node.clone())));
+                            if !part.matches_sibling_in_chain(&key, &ancestors[ancestor_idx..]) {
+                                return None;
+                            }
+                            if index != first {
+                                node = previous_element_sibling(&node)?;
+                            }
+                        }
+                        Some(node)
                     };
-                    match matched {
-                        Some(j) => sibling_end = j,
-                        None => return false,
+                    up = from.and_then(|node| {
+                        if combinator == "+" {
+                            previous_element_sibling(&node).and_then(test)
+                        } else {
+                            nearest_earlier_sibling_matching(&node, compound, &test)
+                        }
+                    });
+                    if up.is_some() {
+                        end = first;
+                        continue;
                     }
                 }
-                _ => {
-                    // Unknown combinator, skip
-                }
+                _ => return false,
             }
+            let Some((resume, next)) = retry.take() else { return false };
+            end = resume;
+            ancestor_idx = next;
+            up = None;
         }
-
         true
     }
 

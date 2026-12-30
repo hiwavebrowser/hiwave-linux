@@ -695,7 +695,8 @@ pub(crate) struct WalkState {
     pub(crate) focus_visible: bool,
     /// `nearest_earlier_sibling_matching` by (compound address, raw NodeId
     /// it looks back from, inclusive): the nearest element at or before it
-    /// that matches. Valid for one scope: the DOM, checkedness and the
+    /// that ends a matching run, stored as its leftmost sibling.
+    /// Valid for one scope: the DOM, checkedness and the
     /// prepared selectors (kept by the rule index or the query) stand
     /// still in it. None outside a scope: nothing is kept.
     pub(crate) memo: Option<HashMap<(usize, usize), Option<Rc<Node>>>>,
@@ -857,11 +858,29 @@ impl Drop for WalkFocusScope {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SIBLING_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Earlier siblings this thread's selector matching has walked to or read so far (tests).
+#[cfg(test)]
+pub(crate) fn sibling_steps_for_test() -> usize {
+    SIBLING_STEPS.with(std::cell::Cell::get)
+}
+
+#[inline]
+fn count_sibling_steps(_n: usize) {
+    #[cfg(test)]
+    SIBLING_STEPS.with(|s| s.set(s.get() + _n));
+}
+
 /// The element sibling right before `node` in the DOM tree. Selectors read
 /// the DOM tree, so a host's light children are siblings as they stand in it.
 pub(crate) fn previous_element_sibling(node: &Rc<Node>) -> Option<Rc<Node>> {
     let mut at = node.previous_sibling();
     while let Some(n) = at {
+        count_sibling_steps(1);
         if n.is_element() {
             return Some(n);
         }
@@ -874,6 +893,7 @@ pub(crate) fn previous_element_sibling(node: &Rc<Node>) -> Option<Rc<Node>> {
 /// tests once a descendant or child step has moved it up to an ancestor
 /// (`.ctrl:checked + .icon .off`), with the live checkedness of the scope.
 pub(crate) fn dom_sibling_key(node: &Rc<Node>) -> Option<SiblingKey> {
+    count_sibling_steps(1);
     let NodeType::Element { tag_name, attributes, .. } = &node.node_type else {
         return None;
     };
@@ -907,15 +927,16 @@ pub(crate) fn dom_sibling_key(node: &Rc<Node>) -> Option<SiblingKey> {
     Some((tag, classes, attributes.get("id").cloned(), state))
 }
 
-/// The nearest element sibling before `from` that `test` (a `~` step's
-/// compound, as the sibling) accepts. Memoised in the scope's [`WalkState`]:
+/// Return the left edge of the nearest matching sibling run before `from`.
+/// `test` includes any adjacent steps to the left of the general sibling.
+/// Memoised in the scope's [`WalkState`]:
 /// every subject under one parent asks it, and a compound that matches no
 /// sibling (`.absent ~ li span`) would rescan them all per subject. The
 /// siblings share their ancestors, so the answer is the same for all.
 pub(crate) fn nearest_earlier_sibling_matching(
     from: &Rc<Node>,
     compound: &AncestorCompound,
-    test: &dyn Fn(&Rc<Node>) -> bool,
+    test: &dyn Fn(Rc<Node>) -> Option<Rc<Node>>,
 ) -> Option<Rc<Node>> {
     let id = compound as *const AncestorCompound as usize;
     let mut visited: Vec<usize> = Vec::new();
@@ -927,8 +948,8 @@ pub(crate) fn nearest_earlier_sibling_matching(
             break hit;
         }
         visited.push(n.id.raw());
-        if test(&n) {
-            break Some(n);
+        if let Some(left) = test(n.clone()) {
+            break Some(left);
         }
         at = previous_element_sibling(&n);
     };
@@ -1252,6 +1273,7 @@ pub(crate) fn chain_ancestor_node(node: &Rc<Node>, idx: usize, key: &AncestorKey
 /// takes some of them), so their positions need not be the DOM's: none.
 pub(crate) fn chain_sibling_node(node: &Rc<Node>, idx: usize, key: &SiblingKey) -> Option<Rc<Node>> {
     let parent = node.parent().filter(|p| p.shadow_root().is_none())?;
+    count_sibling_steps(idx + 1);
     let sibling = parent.children().into_iter().filter(|c| c.is_element()).nth(idx)?;
     sibling.tag_name().is_some_and(|t| t.eq_ignore_ascii_case(&key.0)).then_some(sibling)
 }

@@ -435,10 +435,9 @@ fn expands_to(name: &str) -> &'static [&'static str] {
 /// names it, or `all`), with a combined duration above zero.
 fn spec_for<'a>(items: &'a [TransitionItem], prop: &str) -> Option<&'a TransitionItem> {
     items.iter().rev().find(|item| {
-        let name = item.property.trim();
-        name.eq_ignore_ascii_case("all")
-            || name.eq_ignore_ascii_case(prop)
-            || expands_to(&name.to_ascii_lowercase()).contains(&prop)
+        // `transition: -webkit-transform 1s` computes to the name as written and moves `transform`.
+        let name = rustkit_css::canonical_property(item.property.trim());
+        name == "all" || name == prop || expands_to(&name).contains(&prop)
     })
 }
 
@@ -519,6 +518,7 @@ fn interpolate_color(a: &Color, b: &Color, t: f32) -> Color {
 fn identity_of(op: &TransformOp) -> TransformOp {
     use TransformOp::*;
     match op {
+        Translate3d(_) => Translate3d(Box::new((Length::Zero, Length::Zero, Length::Zero))),
         Translate(..) => Translate(Length::Zero, Length::Zero),
         TranslateX(_) => TranslateX(Length::Zero),
         TranslateY(_) => TranslateY(Length::Zero),
@@ -536,6 +536,11 @@ fn identity_of(op: &TransformOp) -> TransformOp {
 fn interpolate_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
     use TransformOp::*;
     Some(match (a, b) {
+        (Translate3d(a), Translate3d(b)) => Translate3d(Box::new((
+            interpolate_length(&a.0, &b.0, t)?,
+            interpolate_length(&a.1, &b.1, t)?,
+            interpolate_length(&a.2, &b.2, t)?,
+        ))),
         (Translate(ax, ay), Translate(bx, by)) => Translate(
             interpolate_length(ax, bx, t)?,
             interpolate_length(ay, by, t)?,
@@ -844,11 +849,21 @@ fn interpolate_visibility(a: Visibility, b: Visibility, t: f32) -> Option<Visibi
     })
 }
 
-/// `line-height`: numbers and lengths each with their own kind.
+/// `line-height`: numbers and lengths each with their own kind. A percentage or
+/// an `em` is a length here still in terms of the font size, which it gets
+/// after the animations.
 fn interpolate_line_height(a: &LineHeight, b: &LineHeight, t: f32) -> Option<LineHeight> {
+    let length = |l: &LineHeight| match *l {
+        LineHeight::Px(px) => Some((0.0, px)),
+        LineHeight::Relative { em, px } => Some((em, px)),
+        _ => None,
+    };
+    if let (Some((em_a, px_a)), Some((em_b, px_b))) = (length(a), length(b)) {
+        let (em, px) = (lerp(em_a, em_b, t), lerp(px_a, px_b, t));
+        return Some(if em == 0.0 { LineHeight::Px(px) } else { LineHeight::Relative { em, px } });
+    }
     match (a, b) {
         (LineHeight::Number(x), LineHeight::Number(y)) => Some(LineHeight::Number(lerp(*x, *y, t))),
-        (LineHeight::Px(x), LineHeight::Px(y)) => Some(LineHeight::Px(lerp(*x, *y, t))),
         _ => None,
     }
 }
@@ -1375,7 +1390,7 @@ impl Animations {
 
     fn note_unsupported(&mut self, specs: &[TransitionItem]) {
         for item in specs {
-            let name = item.property.trim().to_ascii_lowercase();
+            let name = rustkit_css::canonical_property(item.property.trim()).to_ascii_lowercase();
             // A custom property is no gap: an unregistered one is discrete
             // in Chrome too, and a registered one runs (TRANS-F).
             if name == "all"
@@ -1932,6 +1947,37 @@ pub(crate) fn set_transition_component<T: Clone>(
     }
 }
 
+/// `from`'s value of a `transition` property (`inherit`, `initial`, ...).
+/// False for a name that is none.
+pub(crate) fn copy_transition(style: &mut ComputedStyle, from: &ComputedStyle, property: &str) -> bool {
+    let items = &from.transitions;
+    fn list<T: Default>(items: &[TransitionItem], get: fn(&TransitionItem) -> T) -> Vec<T> {
+        if items.is_empty() { vec![T::default()] } else { items.iter().map(get).collect() }
+    }
+    match property {
+        "transition" => style.transitions = items.clone(),
+        "transition-property" if items.is_empty() => {
+            style.transitions.clear();
+            style.transition_property = from.transition_property.clone();
+        }
+        "transition-property" => {
+            let names: Vec<&str> = items.iter().map(|item| item.property.as_str()).collect();
+            set_transition_properties(style, &names.join(","));
+        }
+        // No item to change, and the initial value makes none.
+        _ if style.transitions.is_empty() && items.is_empty() => {}
+        "transition-duration" => set_transition_component(style, list(items, |i| i.duration), |i, v| i.duration = v),
+        "transition-delay" => set_transition_component(style, list(items, |i| i.delay), |i, v| i.delay = v),
+        "transition-timing-function" => {
+            set_transition_component(style, list(items, |i| i.timing.clone()), |i, v| i.timing = v)
+        }
+        _ => return false,
+    }
+    let none = style.transitions.is_empty() && from.transition_property == "none";
+    sync_transition_scalars(style, none);
+    true
+}
+
 /// The scalar transition fields follow the first item (what
 /// `getComputedStyle` serializes).
 pub(crate) fn sync_transition_scalars(style: &mut ComputedStyle, none: bool) {
@@ -1982,6 +2028,19 @@ pub(crate) fn prop_indices(name: &str) -> Vec<usize> {
         .iter()
         .filter_map(|n| PROPS.iter().position(|p| p.name == *n))
         .collect()
+}
+
+const _: () = assert!(PROPS.len() <= 64, "ComputedStyle::explicit_inherits has a bit for each");
+
+/// The animatable properties `name` sets, as bits by index.
+pub(crate) fn prop_mask(name: &str) -> u64 {
+    let bits = |name: &str| prop_indices(name).into_iter().fold(0, |mask, i| mask | 1u64 << i);
+    match name {
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            bits(&format!("{name}-color")) | bits(&format!("{name}-width"))
+        }
+        _ => bits(name),
+    }
 }
 
 /// The value of animatable property `index` in `style`.
@@ -2509,6 +2568,37 @@ pub(crate) fn set_animation_component<T: Clone>(
     }
 }
 
+/// `from`'s value of an `animation` property, as `copy_transition`.
+pub(crate) fn copy_animation(style: &mut ComputedStyle, from: &ComputedStyle, property: &str) -> bool {
+    let initial = [AnimationItem::default()];
+    let items = if from.animations.is_empty() { &initial[..] } else { &from.animations[..] };
+    macro_rules! component {
+        ($($field:ident).+) => {
+            set_animation_component(style, items.iter().map(|i| i.$($field).+.clone()).collect(), |i, v| i.$($field).+ = v)
+        };
+    }
+    match property {
+        "animation" => style.animations = from.animations.clone(),
+        "animation-name" if from.animations.is_empty() => style.animations.clear(),
+        "animation-name" => {
+            let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+            set_animation_names(style, &names.join(","));
+        }
+        // No item to change, and the initial value makes none.
+        _ if style.animations.is_empty() && from.animations.is_empty() => {}
+        "animation-duration" => component!(duration),
+        "animation-delay" => component!(delay),
+        "animation-timing-function" => component!(timing),
+        "animation-iteration-count" => component!(iteration_count),
+        "animation-direction" => component!(direction),
+        "animation-fill-mode" => component!(fill_mode),
+        "animation-play-state" => component!(play_state),
+        _ => return false,
+    }
+    sync_animation_scalars(style);
+    true
+}
+
 /// The scalar animation fields follow the first item, and `animation_name`
 /// joins every name (what `getComputedStyle` serializes, and what the
 /// parity capture's settle reads: it declines a list).
@@ -2769,6 +2859,11 @@ pub(crate) fn compose(underlying: &AnimValue, value: &AnimValue, composite: &str
                     .zip(&v.ops)
                     .map(|(a, b)| {
                         Some(match (a, b) {
+                            (Translate3d(a), Translate3d(b)) => Translate3d(Box::new((
+                                add_length(&a.0, &b.0)?,
+                                add_length(&a.1, &b.1)?,
+                                add_length(&a.2, &b.2)?,
+                            ))),
                             (Translate(ax, ay), Translate(bx, by)) => {
                                 Translate(add_length(ax, bx)?, add_length(ay, by)?)
                             }
@@ -3273,6 +3368,11 @@ impl Animations {
     /// transition.
     pub(crate) fn svg_lane_empty(&self) -> bool {
         self.svg_base.is_empty() && self.svg_transitions.is_empty()
+    }
+
+    /// Whether any svg paint transition is currently active or waiting out its delay.
+    pub(crate) fn has_svg_transitions(&self) -> bool {
+        !self.svg_transitions.is_empty()
     }
 
     /// Whether the svg lane holds anything for `node`'s `prop`.

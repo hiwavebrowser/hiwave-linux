@@ -24,7 +24,7 @@
 # 3. Gate store ($HIWAVE_GATE_STORE, default ~/Library/Application Support/hiwave/gate-store):
 #    in runs/<run>/ idle 2 days ($DISK_SWEEP_RUN_IDLE_MIN; 7 days before KEEP-RULES 2026-12-17), the heavy
 #    subdirs bins/, rs-pair/, ab/, camp/ and board-*work/ are
-#    deleted; logs, times.txt, state.json, *.toml and results files stay. A run whose batch any
+#    deleted; logs, times.txt, state.json, *.toml and results files stay (after 14 days only the small text files: cleanup.py). A run whose batch any
 #    queued, held or running job names (every *.cmd under each queue root, done/ excepted) is never
 #    touched. Queue roots: $DISK_SWEEP_QUEUES (colon-separated), else $GATE_QUEUE_DIR, else
 #    ~/Repos/gate-state/queue and ~/gate-queue; each is resolved through symlinks and read once.
@@ -353,6 +353,41 @@ elif [ -n "$STORE_REAL" ] && [ -d "$STORE_REAL/runs" ]; then
       [ -d "$sub" ] && delete gate-run "$sub" "$run"
     done
   done
+fi
+
+# --- the budget: build folders together, old gate runs, saved baselines, job logs (scripts/gate/cleanup.py) -----------
+CLEANUP="$HERE/cleanup.py"; [ -f "$CLEANUP" ] || CLEANUP="$HERE/../gate/cleanup.py"
+if [ -n "${DISK_SWEEP_NO_BUDGET:-}" ] || [ ! -f "$CLEANUP" ] || [ "$QROOTS_NL" = "
+" ] || [ ! -d "$HOME/repos/gate-state/queue" ]; then log "budget sweep skipped (no cleanup.py, or no job queue on this machine)"
+else   # its paths come from this HOME alone: a caller's GATE_* (a gate running these tests) must not point it elsewhere
+  DRY_ARG=""; [ $DRY = 1 ] && DRY_ARG=--dry-run
+  env -u GATE_QUEUE_DIR -u GATE_ARTIFACT_DIR -u CLEANUP_ROOTS GATE_STATE_DIR="$HOME/repos/gate-state" HIWAVE_GATE_STORE="$STORE" \
+    python3 "$CLEANUP" sweep $DRY_ARG > "$LOGDIR/disk-sweep.budget.out" 2>&1; BUDGET_RC=$?
+  while IFS= read -r l; do log "budget: $l"; done < "$LOGDIR/disk-sweep.budget.out"
+  [ $BUDGET_RC = 0 ] || log "BUDGET SWEEP FAILED (exit $BUDGET_RC); the nightly report says so too"
+fi
+
+# --- 3b. sg-bench / sg-* retention (7 days default, config-receipt path) -------------------------
+SG_BENCH_DIR=${DISK_SWEEP_SG_BENCH_DIR:-$HOME/Repos/gate-state/sg-bench}
+SG_RETENTION_DAYS=${DISK_SWEEP_SG_RETENTION_DAYS:-7}
+case "$SG_RETENTION_DAYS" in ''|*[!0-9]*) die "DISK_SWEEP_SG_RETENTION_DAYS is not a number: $SG_RETENTION_DAYS" ;; esac
+SG_RETENTION_MIN=$((SG_RETENTION_DAYS * 1440))
+if [ -d "$SG_BENCH_DIR" ] && [ ! -L "$SG_BENCH_DIR" ]; then
+  cd "$SG_BENCH_DIR" || die "cannot enter $SG_BENCH_DIR"
+  SG_REAL=$(pwd -P)
+  cd / || exit 2
+  if [ -n "$SG_REAL" ] && [ "$SG_REAL" != "/" ] && [ "$SG_REAL" != "$HOME_REAL" ]; then
+    for sg_entry in "$SG_REAL"/sg-*; do
+      [ -e "$sg_entry" ] || continue
+      if [ -L "$sg_entry" ]; then log "SKIP (symlink) $sg_entry"; continue; fi
+      older_than "$sg_entry" "$SG_RETENTION_MIN" || continue
+      if [ $DRY = 1 ]; then
+        log "WOULD-DELETE sg-bench $sg_entry"
+      else
+        rm -rf "$sg_entry" && log "DELETED sg-bench $sg_entry"
+      fi
+    done
+  fi
 fi
 
 # --- 4. free space ------------------------------------------------------------------------------

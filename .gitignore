@@ -122,6 +122,8 @@ __pycache__/
 multisurface-captures/
 builtins-captures/*.layout.json
 websuite/captures/*.ppm
+# Per-session agent scratch directories. Put anything worth keeping in
+# trench/forensics or docs/ instead.
 /scratch_*/
 # Batch/agent scratch inside a checkout (batch 24 landed 452 of these by accident).
 /scratch/
