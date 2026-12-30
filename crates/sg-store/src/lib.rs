@@ -19,7 +19,7 @@ use sg_object::{object, table, Attributes, PropertyKey, Root, Seed, ShapeTable};
 use sg_value::Value;
 use sg_vm::{
     intrinsic, is_agent_register, names, Attrs, BytesInfo, Callable, Class, Cursor, Key, Kind, OutOfMemory, Own,
-    PropIc, Put, Room, Store, Word, MOST_BYTES,
+    PlainDescriptor, PropIc, Put, Room, Store, Word, MOST_BYTES,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -1158,4 +1158,39 @@ impl Store for HeapStore {
     fn string_key(&self, string: &Cell<Value>) -> Result<Key, OutOfMemory> { self.string_key_impl(string) }
     #[inline(always)]
     fn script_function_tag(&self, realm: u32) -> u32 { self.script_function_tag_impl(realm) }
+    #[inline(always)]
+    fn fast_shape_bits(&self, object: Value) -> u32 { self.fast_shape_bits_impl(object) }
+    #[inline]
+    fn new_atom_array(&self, proto: &Cell<Value>, atoms: &[u32]) -> Result<Option<Value>, OutOfMemory> {
+        self.new_atom_array_impl(proto, atoms)
+    }
+    #[inline]
+    fn new_dense_array_from_slots(
+        &self,
+        proto: &Cell<Value>,
+        source: Value,
+        slots: &[u32],
+    ) -> Result<Option<Value>, OutOfMemory> {
+        self.new_dense_array_from_slots_impl(proto, source, slots)
+    }
+    #[inline]
+    fn fast_for_in_atoms(&self, object: Value, out_atoms: &mut Vec<u32>) -> Option<u32> {
+        self.fast_for_in_atoms_impl(object, out_atoms)
+    }
+    #[inline]
+    fn fast_own_enum_atoms(&self, object: Value, out_atoms: &mut Vec<u32>) -> bool {
+        self.fast_own_enum_atoms_impl(object, out_atoms)
+    }
+    #[inline]
+    fn fast_plain_data_props(&self, object: Value, out: &mut Vec<(Key, u32)>) -> Option<u32> {
+        self.fast_plain_data_props_impl(object, out)
+    }
+    #[inline(always)]
+    fn fast_read_slot(&self, object: Value, encoded_slot: u32) -> Option<Value> {
+        self.fast_read_slot_impl(object, encoded_slot)
+    }
+    #[inline]
+    fn fast_plain_descriptor(&self, object: Value, obj_proto: Value) -> Option<PlainDescriptor<Value>> {
+        self.fast_plain_descriptor_impl(object, obj_proto)
+    }
 }

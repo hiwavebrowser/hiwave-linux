@@ -6,7 +6,7 @@
 use crate::host::{Side, TagForm, Zone};
 use crate::interp::{intrinsic, utf16, Failure, Halt, Hint, NativeFn, Vm, FUEL, RESERVE};
 use crate::runtime::Descriptor;
-use crate::store::{Attrs, BytesInfo, Callable, Class, Cursor, ErrorKind, Key, Kind, OutOfMemory, Put, Store, Word};
+use crate::store::{Attrs, BytesInfo, Callable, Class, Cursor, ErrorKind, Key, Kind, OutOfMemory, PlainDescriptor, Put, Store, Word};
 use crate::typed::View;
 use sg_bigint::{BigInt, Error, Meter, Ref};
 use std::cell::Cell;
@@ -1253,5 +1253,89 @@ impl<'v, S: Store> Scope<'v, S> {
     /// The exception a call just failed with (`Err(Halt::Throw)`), taken so that the native code can go on.
     pub fn caught(&self) -> R<Local<'_>> {
         self.root(self.store().take_pending())
+    }
+
+    // ---- shape-guarded enumeration and descriptor fast paths ----
+
+    /// Single-pass plain-object descriptor extraction, rooting all returned fields immediately.
+    pub fn fast_plain_descriptor(&self, object: Local) -> R<Option<PlainDescriptor<Local<'_>>>> {
+        let Some(plain) = self.store().fast_plain_descriptor(self.peek(object), self.peek(self.at(intrinsic::OBJECT_PROTO))) else {
+            return Ok(None);
+        };
+        Ok(Some(PlainDescriptor {
+            enumerable: match plain.enumerable {
+                Some(v) => Some(self.root(v)?),
+                None => None,
+            },
+            configurable: match plain.configurable {
+                Some(v) => Some(self.root(v)?),
+                None => None,
+            },
+            value: match plain.value {
+                Some(v) => Some(self.root(v)?),
+                None => None,
+            },
+            writable: match plain.writable {
+                Some(v) => Some(self.root(v)?),
+                None => None,
+            },
+            getter: match plain.getter {
+                Some(v) => Some(self.root(v)?),
+                None => None,
+            },
+            setter: match plain.setter {
+                Some(v) => Some(self.root(v)?),
+                None => None,
+            },
+        }))
+    }
+
+    /// Fast `Object.keys(object)` for ordinary non-dictionary objects with no dense elements.
+    /// Returns `Ok(Some((array, count)))` on success, or `Ok(None)` to fall back to the generic path.
+    pub fn fast_own_enum_keys_array(&self, object: Local) -> R<Option<(Local<'_>, usize)>> {
+        let mut atoms = Vec::new();
+        if !self.store().fast_own_enum_atoms(self.peek(object), &mut atoms) {
+            return Ok(None);
+        }
+        let array_proto = self.cell(self.at(intrinsic::ARRAY_PROTO))?;
+        let Some(arr) = self.store().new_atom_array(array_proto, &atoms).map_err(Failure::halt)? else {
+            return Ok(None);
+        };
+        let rooted = self.root(arr)?;
+        Ok(Some((rooted, atoms.len())))
+    }
+
+    /// Fast `Object.values(object)` for ordinary plain-data objects with no dense elements.
+    /// Returns `Ok(Some((array, count)))` on success, or `Ok(None)` to fall back to the generic path.
+    pub fn fast_own_enum_values_array(&self, object: Local) -> R<Option<(Local<'_>, usize)>> {
+        let mut props = Vec::new();
+        if self.store().fast_plain_data_props(self.peek(object), &mut props).is_none() {
+            return Ok(None);
+        }
+        let slots: Vec<u32> = props.iter().map(|&(_, s)| s).collect();
+        let array_proto = self.cell(self.at(intrinsic::ARRAY_PROTO))?;
+        let Some(arr) = self.store().new_dense_array_from_slots(array_proto, self.peek(object), &slots).map_err(Failure::halt)? else {
+            return Ok(None);
+        };
+        let rooted = self.root(arr)?;
+        Ok(Some((rooted, props.len())))
+    }
+
+    /// Shape-guarded own enumerable plain-data `(Key, encoded_slot)` list. Returns the object's shape guard token.
+    pub fn fast_plain_data_props(&self, object: Local, out: &mut Vec<(Key, u32)>) -> Option<u32> {
+        self.store().fast_plain_data_props(self.peek(object), out)
+    }
+
+    /// Opaque shape token for guarding subsequent [`Scope::fast_read_slot`] calls.
+    pub fn fast_shape_bits(&self, object: Local) -> u32 {
+        self.store().fast_shape_bits(self.peek(object))
+    }
+
+    /// Reads a property slot directly (after verifying [`Scope::fast_shape_bits`] still matches) and roots the value.
+    pub fn fast_read_slot(&self, object: Local, encoded_slot: u32) -> R<Option<Local<'_>>> {
+        match self.store().fast_read_slot(self.peek(object), encoded_slot) {
+            Some(raw) => Ok(Some(self.root(raw)?)),
+            None => Ok(None),
+        }
     }
 }

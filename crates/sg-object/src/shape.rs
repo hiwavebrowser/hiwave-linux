@@ -270,6 +270,10 @@ struct Shape {
     root: Root,
     extensible: bool,
     count: u32,
+    /// Number of enumerable, non-symbol, non-private keys in `keys.list[..count]` (shared shapes only).
+    enum_strings: u16,
+    /// True when every key in `keys.list[..count]` is an enumerable, non-symbol, non-private data property.
+    plain_data_strings: bool,
     keys: Rc<RefCell<Keys>>,
     /// In place of `count` and `keys`, which then stay empty.
     dictionary: Option<Box<Dictionary>>,
@@ -320,6 +324,8 @@ impl ShapeTable {
             root,
             extensible: true,
             count: 0,
+            enum_strings: 0,
+            plain_data_strings: true,
             keys: Rc::default(),
             dictionary: None,
             made: None,
@@ -392,6 +398,8 @@ impl ShapeTable {
             root,
             extensible,
             count: 0,
+            enum_strings: 0,
+            plain_data_strings: false,
             keys: Rc::default(),
             dictionary: Some(dictionary),
             made: None,
@@ -404,6 +412,73 @@ impl ShapeTable {
         let shape = self.get(id);
         let places = shape.dictionary.as_ref().map_or(shape.count, |dictionary| dictionary.places);
         shape.root.overflow_capacity(places)
+    }
+
+    /// Exact count of enumerable, non-symbol, non-private keys for a shared (non-dictionary) shape,
+    /// or `None` if `id` is a dictionary shape.
+    #[inline]
+    pub fn enumerable_string_count(&self, id: ShapeId) -> Option<u32> {
+        let shape = self.get(id);
+        shape.dictionary.is_none().then_some(u32::from(shape.enum_strings))
+    }
+
+    /// True when `id` is a non-dictionary shape whose keys are all enumerable, non-symbol, non-private
+    /// data (non-accessor) properties.
+    #[inline]
+    pub fn is_plain_data_strings(&self, id: ShapeId) -> bool {
+        let shape = self.get(id);
+        shape.dictionary.is_none() && shape.plain_data_strings
+    }
+
+    /// Visits every enumerable string (non-symbol, non-private) key of a non-dictionary shape in insertion
+    /// order, passing `(atom_id, slot)`. Returns `false` if `id` is a dictionary shape.
+    #[inline]
+    pub fn visit_enumerable_string_atoms(&self, id: ShapeId, mut f: impl FnMut(u32, SlotIndex)) -> bool {
+        let shape = self.get(id);
+        if shape.dictionary.is_some() {
+            return false;
+        }
+        if shape.enum_strings == 0 {
+            return true;
+        }
+        let keys = shape.keys.borrow();
+        let root = shape.root;
+        if shape.plain_data_strings {
+            for (place, &(key, _)) in keys.list[..shape.count as usize].iter().enumerate() {
+                if let Some(atom) = key.as_atom() {
+                    f(atom, root.slot(place as u32));
+                }
+            }
+        } else {
+            for (place, &(key, attrs)) in keys.list[..shape.count as usize].iter().enumerate() {
+                if attrs.contains(Attributes::ENUMERABLE) && !key.is_symbol() && !key.is_private() {
+                    if let Some(atom) = key.as_atom() {
+                        f(atom, root.slot(place as u32));
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Visits every `(key, slot, attributes)` entry of a non-dictionary shape in insertion order.
+    /// Returns `false` if `id` is a dictionary shape.
+    #[inline]
+    pub fn visit_non_dict_entries(
+        &self,
+        id: ShapeId,
+        mut f: impl FnMut(PropertyKey, SlotIndex, Attributes),
+    ) -> bool {
+        let shape = self.get(id);
+        if shape.dictionary.is_some() {
+            return false;
+        }
+        let keys = shape.keys.borrow();
+        let root = shape.root;
+        for (place, &(key, attrs)) in keys.list[..shape.count as usize].iter().enumerate() {
+            f(key, root.slot(place as u32), attrs);
+        }
+        true
     }
 
     #[inline]
@@ -456,7 +531,15 @@ impl ShapeTable {
             // Looked up only when the step is new: a step that is there was checked when it was made, and
             // following one is what an object literal does every time it runs.
             assert!(parent.keys.borrow().find(key, parent.count).is_none(), "the shape has this key");
-            Shape { count: count + 1, keys: parent.keys_with(key, attributes), ..parent.copy() }
+            let is_str_enum = !key.is_symbol() && !key.is_private() && attributes.contains(Attributes::ENUMERABLE);
+            let is_plain_data = is_str_enum && !attributes.contains(Attributes::ACCESSOR);
+            Shape {
+                count: count + 1,
+                enum_strings: parent.enum_strings + u16::from(is_str_enum),
+                plain_data_strings: parent.plain_data_strings && is_plain_data,
+                keys: parent.keys_with(key, attributes),
+                ..parent.copy()
+            }
         });
         let grows = root.overflow_capacity(count) != root.overflow_capacity(count + 1);
         Some(Added { to, slot: root.slot(count), grows })
@@ -485,7 +568,23 @@ impl ShapeTable {
         self.child(id, Step::Reconfigure(key, attributes), |parent| {
             let mut keys = parent.keys.borrow().first(parent.count);
             keys.list[place].1 = attributes;
-            Shape { keys: Rc::new(RefCell::new(keys)), ..parent.copy() }
+            let mut enum_strings = 0u16;
+            let mut plain_data_strings = true;
+            for &(k, a) in &keys.list[..parent.count as usize] {
+                let is_str_enum = !k.is_symbol() && !k.is_private() && a.contains(Attributes::ENUMERABLE);
+                if is_str_enum {
+                    enum_strings += 1;
+                }
+                if !is_str_enum || a.contains(Attributes::ACCESSOR) {
+                    plain_data_strings = false;
+                }
+            }
+            Shape {
+                enum_strings,
+                plain_data_strings,
+                keys: Rc::new(RefCell::new(keys)),
+                ..parent.copy()
+            }
         })
     }
 
@@ -618,6 +717,8 @@ impl Shape {
             root: self.root,
             extensible: self.extensible,
             count: self.count,
+            enum_strings: self.enum_strings,
+            plain_data_strings: self.plain_data_strings,
             keys: Rc::clone(&self.keys),
             dictionary: None,
             made: None,

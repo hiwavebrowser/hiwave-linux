@@ -22,6 +22,8 @@ pub(crate) struct CachedShapes {
     pub(crate) fn_proto: Cell<u64>,
     pub(crate) arguments_mapped: Cell<u64>,
     pub(crate) arguments_unmapped: Cell<u64>,
+    /// `ShapeId` bits of an `Object.prototype` verified to contain none of the 6 descriptor keys.
+    pub(crate) desc_clean_proto: Cell<u32>,
 }
 
 impl CachedShapes {
@@ -34,6 +36,7 @@ impl CachedShapes {
         self.fn_proto.set(0);
         self.arguments_mapped.set(0);
         self.arguments_unmapped.set(0);
+        self.desc_clean_proto.set(0);
     }
 }
 
