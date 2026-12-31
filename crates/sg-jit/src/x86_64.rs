@@ -664,7 +664,7 @@ mod tests {
         let mut arena = JitArena::new();
         let entry = arena.emit_bytes(&code).expect("maps W^X");
         // SAFETY: `entry` is valid x86-64 System V AMD64 code taking (i64, i64) -> i64.
-        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(entry) };
+        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(entry.start()) };
         assert_eq!(f(4, 10), 42);
         assert_eq!(f(10, 4), 6);
     }
@@ -683,7 +683,7 @@ mod tests {
         let mut arena = JitArena::new();
         let entry = arena.emit_bytes(&code).expect("maps W^X");
         // SAFETY: valid System V AMD64 function taking (u64, u64) -> u64.
-        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry.start()) };
         assert_eq!(f64::from_bits(f(1.5f64.to_bits(), 2.25f64.to_bits())), 3.75);
 
         let mut b = Asm::new();
@@ -698,7 +698,7 @@ mod tests {
         let code2 = b.finish().expect("assembles");
         let entry2 = arena.emit_bytes(&code2).expect("maps W^X");
         // SAFETY: valid System V AMD64 function taking u64 -> u64.
-        let f2: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(entry2) };
+        let f2: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(entry2.start()) };
         assert_eq!(f64::from_bits(f2(3_000_000_000.75f64.to_bits())), 3_000_000_000.0);
     }
 
@@ -727,7 +727,7 @@ mod tests {
         let mut arena = JitArena::new();
         let entry = arena.emit_bytes(&code).expect("maps W^X");
         // SAFETY: valid System V AMD64 function operating on our 4-element array.
-        let f: extern "C" fn(*mut u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        let f: extern "C" fn(*mut u64, u64) -> u64 = unsafe { std::mem::transmute(entry.start()) };
         let mut arr = [10u64, 20, 30, 0];
         assert_eq!(f(arr.as_mut_ptr(), 2), 40);
         assert_eq!(arr[3], 40);

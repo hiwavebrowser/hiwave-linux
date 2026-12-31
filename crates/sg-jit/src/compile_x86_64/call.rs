@@ -1,16 +1,17 @@
 //! Direct 4-way polymorphic `CallIcSlot`, slow `Call`/`Construct`, and `Return` codegen for x86-64 JIT.
 
 use super::{
-    emit_check_int32, emit_sync_fuel_and_call, emit_unbox_object, OFF_BOUNDED, OFF_CALLS,
-    OFF_CALL_IC_PTR, OFF_CONSTRUCTING, OFF_DEPTH, OFF_EXIT_KIND, OFF_EXIT_PC, OFF_EXPECTED_FN_TAG,
-    OFF_FRAME_BASE, OFF_FRAME_TOP, OFF_FUEL, OFF_IC_PTR, OFF_LOADED_ID, OFF_REFUELS, OFF_REGS_LEN,
-    OFF_RETURN_VALUE,
+    emit_check_int32, emit_sync_fuel_and_call, emit_unbox_object, OFF_CALLS, OFF_CALL_IC_PTR,
+    OFF_CONSTRUCTING, OFF_DEPTH, OFF_DEPTH_LIMIT, OFF_EXIT_KIND, OFF_EXIT_PC, OFF_EXPECTED_FN_TAG,
+    OFF_FRAME_BASE, OFF_FRAME_TOP, OFF_FUEL, OFF_IC_PTR, OFF_LOADED_ID, OFF_LOOP_LIMIT, OFF_REFUELS,
+    OFF_REGS_LEN, OFF_REMAINING, OFF_RETURN_VALUE,
 };
-use crate::compile::{FUEL_RELOAD, MAX_FRAMES, OBJECT_KIND, OFF_FN_CODE, OFF_TAG, RESERVE, T_UNDEFINED};
+use crate::compile::{FUEL_RELOAD, OBJECT_KIND, OFF_FN_CODE, OFF_TAG, RESERVE, T_UNDEFINED};
+use crate::frames::SaveArea;
 use crate::x86_64::*;
 use crate::{CallIc, CallIcSlot, JitHelpers, CALL_IC_LEXICAL, CALL_IC_WAYS, EXIT_RETURN};
 use sg_bytecode::{Function, Op};
-use std::mem::offset_of;
+use std::mem::{offset_of, size_of};
 
 const CALL_IC_SIZE: i32 = std::mem::size_of::<CallIc>() as i32;
 const CALL_IC_SLOT_SIZE: i32 = std::mem::size_of::<CallIcSlot>() as i32;
@@ -143,12 +144,6 @@ fn emit_direct_call_fast(
     done: Label,
     epilogue: Label,
 ) {
-    // Bounded loop-iteration frames each receive their own fresh budget; defer to `call_op`
-    // so the VM initializes the callee's loop limit and preserves the caller's `remaining`.
-    a.load32(RAX, RBX, OFF_BOUNDED);
-    a.test32(RAX, RAX);
-    a.jcc(Cond::Ne, slow_call);
-
     // Check callee in `r[w]` is an Object with `OBJECT_KIND`.
     a.load64(RAX, RBP, i32::from(w) * 8);
     emit_unbox_object(a, RAX, R9, slow_call);
@@ -190,9 +185,10 @@ fn emit_direct_call_fast(
     a.jcc(Cond::Ne, slow_call);
     a.bind(this_ok);
 
-    // Depth check: `ctx.depth < MAX_FRAMES`.
+    // Too many frames, or past the VM's share of the native stack: the host makes the call, which ends in a RangeError.
     a.load32(RCX, RBX, OFF_DEPTH);
-    a.cmp32_imm(RCX, MAX_FRAMES as i32);
+    a.load32(RAX, RBX, OFF_DEPTH_LIMIT);
+    a.cmp32(RCX, RAX);
     a.jcc(Cond::Ae, slow_call);
 
     // Register stack capacity check: `max(new_base + frame_size, new_base + 256) + RESERVE <= regs_len`.
@@ -247,21 +243,26 @@ fn emit_direct_call_fast(
     a.jmp(fill_loop);
     a.bind(fill_done);
 
-    // Save caller metadata on stack (64 bytes keeps RSP 16-byte aligned).
-    a.sub64_imm(RSP, 64);
+    // Save caller metadata on stack in the exact `SaveArea` layout (48 bytes = 16-byte aligned)
+    // so `frames::Stack` can walk compiled callers from `ctx.entry_sp`. Caller's `remaining` is
+    // stored in `SaveArea`'s final 8-byte slot (`offset 40`, unused by `frames::Stack`).
+    a.sub64_imm(RSP, size_of::<SaveArea>() as i32);
     a.load32(RDI, RBX, OFF_DEPTH);
     a.load32(RAX, RBX, OFF_FRAME_BASE);
     a.load32(RCX, RBX, OFF_FRAME_TOP);
     a.load32(RDX, RBX, OFF_LOADED_ID);
     a.load32(R10, RBX, OFF_CONSTRUCTING);
-    a.store32(RSP, 0, RAX);
-    a.store32(RSP, 4, RCX);
-    a.store32(RSP, 8, RDX);
-    a.store32(RSP, 12, R10);
-    a.store64(RSP, 16, R14);
+    a.store32(RSP, offset_of!(SaveArea, base) as i32, RAX);
+    a.store32(RSP, offset_of!(SaveArea, top) as i32, RCX);
+    a.store32(RSP, offset_of!(SaveArea, loaded_id) as i32, RDX);
+    a.store32(RSP, offset_of!(SaveArea, constructing) as i32, R10);
+    a.store64(RSP, offset_of!(SaveArea, ic_ptr) as i32, R14);
     a.load64(RAX, RBX, OFF_CALL_IC_PTR);
-    a.store64(RSP, 24, RAX);
-    a.store32(RSP, 32, RDI); // old depth
+    a.store64(RSP, offset_of!(SaveArea, call_ic_ptr) as i32, RAX);
+    a.store32(RSP, offset_of!(SaveArea, depth) as i32, RDI);
+    a.store32_imm(RSP, offset_of!(SaveArea, pc) as i32, pc as u32);
+    a.load64(RAX, RBX, OFF_REMAINING);
+    a.store64(RSP, 40, RAX);
 
     // Install callee metadata into `ctx`.
     let top_ok = a.label();
@@ -281,6 +282,9 @@ fn emit_direct_call_fast(
     a.load64(RAX, R8, OFF_CIC_CALL_IC_PTR);
     a.store64(RBX, OFF_CALL_IC_PTR, RAX);
     a.store32(RBX, OFF_FUEL, R15);
+    // Every frame counts its loops from `loop_limit`; caller's `remaining` is saved at `[RSP + 40]`.
+    a.load64(RAX, RBX, OFF_LOOP_LIMIT);
+    a.store64(RBX, OFF_REMAINING, RAX);
 
     // Direct native JIT-to-JIT call: `callee(ctx: RDI = RBX, entry_off: RSI = 0) -> EAX`.
     a.mov64(RDI, RBX);
@@ -289,14 +293,15 @@ fn emit_direct_call_fast(
 
     // Reload fuel and restore caller metadata (preserving callee's `EAX` status).
     a.load32(R15, RBX, OFF_FUEL);
-    a.load32(RCX, RSP, 0);
-    a.load32(RDX, RSP, 4);
-    a.load32(R8, RSP, 8);
-    a.load32(R9, RSP, 12);
-    a.load64(R14, RSP, 16);
-    a.load64(R10, RSP, 24);
-    a.load32(R11, RSP, 32);
-    a.add64_imm(RSP, 64);
+    a.load32(RCX, RSP, offset_of!(SaveArea, base) as i32);
+    a.load32(RDX, RSP, offset_of!(SaveArea, top) as i32);
+    a.load32(R8, RSP, offset_of!(SaveArea, loaded_id) as i32);
+    a.load32(R9, RSP, offset_of!(SaveArea, constructing) as i32);
+    a.load64(R14, RSP, offset_of!(SaveArea, ic_ptr) as i32);
+    a.load64(R10, RSP, offset_of!(SaveArea, call_ic_ptr) as i32);
+    a.load32(R11, RSP, offset_of!(SaveArea, depth) as i32);
+    a.load64(RSI, RSP, 40);
+    a.add64_imm(RSP, size_of::<SaveArea>() as i32);
 
     a.store32(RBX, OFF_FRAME_BASE, RCX);
     a.store32(RBX, OFF_FRAME_TOP, RDX);
@@ -305,6 +310,7 @@ fn emit_direct_call_fast(
     a.store64(RBX, OFF_IC_PTR, R14);
     a.store64(RBX, OFF_CALL_IC_PTR, R10);
     a.store32(RBX, OFF_DEPTH, R11);
+    a.store64(RBX, OFF_REMAINING, RSI);
 
     let call_ok = a.label();
     a.test32(RAX, RAX);

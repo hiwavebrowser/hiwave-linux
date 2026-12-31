@@ -7,8 +7,8 @@ be a faked API, and a parsed property missing from it makes libraries take their
 found no transform property on github.com, and every tween threw).
 
 "Parsed" is what the CSS census means by it (trench/devtools/tools/css_census, `extract_arms`): an arm in
-`apply_style_property(_with_weight)` or `logical_to_physical`, including the names a `_ if f(property)`
-guard arm accepts, plus the SVG paint properties (`SVG_PAINT_PROPERTIES`, drawn by svg_layout.rs), kept to the names the pinned Chromium has as CSS properties (value keywords such as
+`apply_style_property(_with_weight)` or `logical_to_physical`, including the names a guard arm
+(`_ if f(property)`, `property if f(property)`) accepts, plus the SVG paint properties (`SVG_PAINT_PROPERTIES`, drawn by svg_layout.rs), kept to the names the pinned Chromium has as CSS properties (value keywords such as
 `inherit` are arms too). Chromium's names are in tools/parity_oracle/style_in_cases.json
 (style_in_log.mjs --write).
 
@@ -37,7 +37,6 @@ NOT_DRAWN = {
     "content-visibility", "view-transition-name",  # a stacking context only
     "writing-mode", "-webkit-writing-mode",  # a flag only; no vertical text
     "columns", "column-width",  # a flag only; no multi-column layout
-    "background-position-x", "background-position-y",  # recorded in BackgroundLonghands, not yet in PARSED_LIST / style_in_cases.json
 }
 # CSS.supports' hand list before STYLE-IN (develop 21eb4b104). None may turn false: a site that saw yes
 # and drew with it would switch to its fallback. (column-count is on it and only sets a flag: CSS audit.)

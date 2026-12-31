@@ -40,7 +40,7 @@ pub use interp::{
 pub use jobs::{Promises, Resume};
 pub use proxy::Refusal;
 pub use registers::{intrinsic, is_agent_register, kept};
-pub use scope::{Args, Local, Property, Scope};
+pub use scope::{Args, Frames, Local, Property, Scope, ScriptFrame};
 pub use store::{
     index_of, names, Attrs, BytesInfo, CallIc, CallIcSlot, Callable, Class, Cursor, ErrorKind, Key, Kind, OutOfMemory,
     Own, PlainDescriptor, PropIc, PropIcSlot, Put, Room, Store, Word, CALL_IC_LEXICAL, CALL_IC_NEEDS_THIS_OBJ,

@@ -29,6 +29,10 @@ use std::mem::offset_of;
 
 /// Maximum bytecode instructions in a single function eligible for JIT compilation.
 const MAX_CODE_LEN: usize = 16_384;
+/// What a compiled x86-64 function takes on the native stack: 8-byte return address pushed by
+/// `call` + 6 callee-saved pushes (48 bytes) + `sub rsp, 24` = 80 bytes (`80 % 16 == 0`).
+/// Nothing else moves `RSP` except the `SaveArea` of a direct call (`crate::frames`).
+pub(crate) const FRAME_BYTES: usize = 80;
 
 pub(super) const OFF_REGS_BASE: i32 = offset_of!(JitCtx, regs_base) as i32;
 pub(super) const OFF_REGS_LEN: i32 = offset_of!(JitCtx, regs_len) as i32;
@@ -36,10 +40,14 @@ pub(super) const OFF_HELPERS: i32 = offset_of!(JitCtx, helpers) as i32;
 pub(super) const OFF_IC_PTR: i32 = offset_of!(JitCtx, ic_ptr) as i32;
 pub(super) const OFF_CALL_IC_PTR: i32 = offset_of!(JitCtx, call_ic_ptr) as i32;
 pub(super) const OFF_LOADED_ID: i32 = offset_of!(JitCtx, loaded_id) as i32;
+pub(super) const OFF_CONSTRUCTING: i32 = offset_of!(JitCtx, constructing) as i32;
 pub(super) const OFF_FUEL: i32 = offset_of!(JitCtx, fuel) as i32;
-pub(super) const OFF_BOUNDED: i32 = offset_of!(JitCtx, bounded) as i32;
+pub(super) const OFF_EXPECTED_FN_TAG: i32 = offset_of!(JitCtx, expected_fn_tag) as i32;
 pub(super) const OFF_DEPTH: i32 = offset_of!(JitCtx, depth) as i32;
+pub(super) const OFF_DEPTH_LIMIT: i32 = offset_of!(JitCtx, depth_limit) as i32;
+pub(super) const OFF_ENTRY_SP: i32 = offset_of!(JitCtx, entry_sp) as i32;
 pub(super) const OFF_REMAINING: i32 = offset_of!(JitCtx, remaining) as i32;
+pub(super) const OFF_LOOP_LIMIT: i32 = offset_of!(JitCtx, loop_limit) as i32;
 pub(super) const OFF_REFUELS: i32 = offset_of!(JitCtx, refuels) as i32;
 pub(super) const OFF_CALLS: i32 = offset_of!(JitCtx, calls) as i32;
 pub(super) const OFF_NURSERY_START: i32 = offset_of!(JitCtx, nursery_start) as i32;
@@ -49,8 +57,6 @@ pub(super) const OFF_EXIT_PC: i32 = offset_of!(JitCtx, exit_pc) as i32;
 pub(super) const OFF_RETURN_VALUE: i32 = offset_of!(JitCtx, return_value) as i32;
 pub(super) const OFF_FRAME_BASE: i32 = offset_of!(JitCtx, frame_base) as i32;
 pub(super) const OFF_FRAME_TOP: i32 = offset_of!(JitCtx, frame_top) as i32;
-pub(super) const OFF_CONSTRUCTING: i32 = offset_of!(JitCtx, constructing) as i32;
-pub(super) const OFF_EXPECTED_FN_TAG: i32 = offset_of!(JitCtx, expected_fn_tag) as i32;
 
 pub fn is_eligible(func: &Function) -> bool {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -73,6 +79,13 @@ pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<Compile
     let mut a = Asm::new();
     let pc_labels: Vec<Label> = (0..n).map(|_| a.label()).collect();
     let epilogue = a.label();
+
+    // `execute` enters here (with 8-byte return address pushed by `call`), recording the 16-byte-aligned
+    // pre-call stack pointer `RSP + 8` into `ctx.entry_sp` so `frames::Stack` can walk `SaveArea`s at
+    // `entry_sp - k * (FRAME_BYTES + size_of::<SaveArea>())`. Direct JIT-to-JIT calls enter at `direct_entry`.
+    a.lea_mem(RAX, RSP, 8);
+    a.store64(RDI, OFF_ENTRY_SP, RAX);
+    let direct_entry = a.byte_pos();
 
     // ---- Prologue (System V AMD64: RDI = ctx, RSI = entry_off_bytes) ----
     a.push(RBX);
@@ -128,7 +141,8 @@ pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<Compile
         a.lea_mem(RSI, RAX, -1);
         a.jmp(osr_dispatch);
         a.bind(uncaught);
-        a.mov_imm32(RAX, EXIT_THROW);
+        // Still EXIT_THROW, or EXIT_PANIC if the look-up itself panicked.
+        a.load32(RAX, RBX, OFF_EXIT_KIND);
         a.bind(real_epilogue);
     }
     a.store32(RBX, OFF_FUEL, R15);
@@ -141,12 +155,15 @@ pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<Compile
     a.pop(RBX);
     a.ret();
 
-    let code = a.finish().ok()?;
-    let entry = arena.emit_bytes(&code).ok()?;
+    let code_bytes = a.finish().ok()?;
+    let code = arena.emit_bytes(&code_bytes).ok()?;
     Some(CompiledFn {
-        entry,
+        entry: code.start().wrapping_add(direct_entry),
+        code,
+        feedback: usize::from(func.feedback),
         pc_offsets: pc_offsets.into_boxed_slice(),
         fast_callable: is_fast_callable(func),
+        has_finally: func.handlers.iter().any(|h| h.is_finally),
         needs_this_obj: func.flags.this && !func.flags.strict && !func.flags.arrow,
         params: u16::from(func.params),
         frame_size: func.frame_size() as u16,
@@ -284,7 +301,7 @@ pub(super) fn emit_as_f64(a: &mut Asm, src: Reg, dst: Xmm, not_num: Label) {
 /// - `RAX`: slot index (`u32`, zero-extended)
 /// - `RCX`: NaN-boxed `Value` being stored
 /// Clobbers `RDI, RSI, RDX, R10, R11` (and caller-saved regs if barrier fires).
-pub(super) fn emit_store_slot_with_wb(a: &mut Asm) {
+pub(super) fn emit_store_slot_with_wb(a: &mut Asm, epilogue: Label) {
     let do_direct = a.label();
     let call_wb = a.label();
     let done = a.label();
@@ -318,20 +335,22 @@ pub(super) fn emit_store_slot_with_wb(a: &mut Asm) {
     a.jmp(done);
 
     a.bind(call_wb);
-    // write_barrier(ctx: RDI, obj_bits: RSI, slot: EDX, val_bits: RCX)
+    // write_barrier(ctx: RDI, obj_bits: RSI, slot: EDX, val_bits: RCX) -> u32 (0 or EXIT_PANIC)
     a.mov64(RDI, RBX);
     a.mov64(RSI, R8);
     a.mov32(RDX, RAX);
     // RCX already holds `val_bits`.
     a.load64(RAX, RBX, OFF_HELPERS);
     a.call_mem(RAX, offset_of!(JitHelpers, write_barrier) as i32);
+    a.test32(RAX, RAX);
+    a.jcc(Cond::Ne, epilogue);
 
     a.bind(done);
 }
 
 /// Evaluates JS `ToBoolean(val)` where `val` is in `RAX`, branching to `on_true` or `on_false`.
 /// Clobbers `RAX, RCX, RDX, RDI, RSI, R8, R9, R10, R11, XMM0, XMM1`.
-pub(super) fn emit_branch_truthy(a: &mut Asm, on_true: Label, on_false: Label) {
+pub(super) fn emit_branch_truthy(a: &mut Asm, on_true: Label, on_false: Label, epilogue: Label) {
     let check_int = a.label();
     let check_bool = a.label();
     let check_nullish = a.label();
@@ -401,6 +420,14 @@ pub(super) fn emit_branch_truthy(a: &mut Asm, on_true: Label, on_false: Label) {
     a.load64(RAX, RBX, OFF_HELPERS);
     a.call_mem(RAX, offset_of!(JitHelpers, truthy) as i32);
     a.test32(RAX, RAX);
-    a.jcc(Cond::Ne, on_true);
-    a.jmp(on_false);
+    a.jcc(Cond::E, on_false);
+    a.cmp32_imm(RAX, 1);
+    a.jcc(Cond::E, on_true);
+    emit_exit_kind(a, epilogue);
+}
+
+/// Leaves the frame for the reason a helper wrote into the context.
+pub(super) fn emit_exit_kind(a: &mut Asm, epilogue: Label) {
+    a.load32(RAX, RBX, OFF_EXIT_KIND);
+    a.jmp(epilogue);
 }

@@ -4,6 +4,23 @@ use crate::registers::kept;
 use sg_bytecode::{compile_direct_eval, CompileError};
 
 impl<S: Store> Vm<S> {
+    /// Runs `compile` with the native stack it may use: what is left here of the budget that [`Vm::set_native_stack`]
+    /// sets for a whole run, or all of it when nothing runs. With nothing left the text is not looked at.
+    ///
+    /// A parse uses at most the number it gets, and the passes over an unfinished tree at most as much again on top of
+    /// it. With `used` of a budget `b` that is `used + 2 * (b - used)`, so `2 * b - used`: within a stack of `2 * b`, the
+    /// least a thread has for its budget (`native_stack_budget_for` in rustkit-js).
+    pub fn compile_text<T>(&self, compile: impl FnOnce(usize) -> Result<T, CompileError>) -> Result<T, CompileError> {
+        let used = match self.stack.get() {
+            0 => 0,
+            origin => origin.abs_diff(stack_address()),
+        };
+        match self.native_stack.saturating_sub(used) {
+            0 => Err(CompileError::TooDeep),
+            left => compile(left),
+        }
+    }
+
     #[cold]
     pub(super) fn eval_op(&self, op: &Op, r: &[Cell<S::V>; NEAR], at: &Loaded) -> Result<(), Halt> {
         match *op {
@@ -20,8 +37,8 @@ impl<S: Store> Vm<S> {
     #[cold]
     pub(super) fn prepare_direct_eval(&self, op: &Op, base: usize, top: usize, at: &Loaded) -> Result<Option<(u32, usize)>, Halt> {
         match *op {
-            Op::DirectEval { d, w, argc, env, site } => self.direct_eval(base, top, at, d, w, argc, env, site),
-            Op::DirectEvalList { d, f, list, env, site } => self.direct_eval_list(base, top, at, d, f, list, env, site),
+            Op::DirectEval { d, w, argc, env, site } => self.direct_eval(op, base, top, at, d, w, argc, env, site),
+            Op::DirectEvalList { d, f, list, env, site } => self.direct_eval_list(op, base, top, at, d, f, list, env, site),
             _ => unreachable!("not a direct eval op"),
         }
     }
@@ -75,11 +92,12 @@ impl<S: Store> Vm<S> {
     /// Prepares `Op::DirectEval { d, w, argc, env, site }`: returns `Some((loaded_id, eval_base))` to push an eval frame.
     #[cold]
     #[allow(clippy::too_many_arguments)]
-    fn direct_eval(&self, base: usize, top: usize, at: &Loaded, d: u8, w: u8, argc: u8, env: u8, site: u16) -> Result<Option<(u32, usize)>, Halt> {
+    fn direct_eval(&self, op: &Op, base: usize, top: usize, at: &Loaded, d: u8, w: u8, argc: u8, env: u8, site: u16) -> Result<Option<(u32, usize)>, Halt> {
         let registers = self.store.registers();
         let callee = registers[base + usize::from(w)].get();
         let intrinsic_eval = registers[kept::EVAL].get();
         if intrinsic_eval.is_undefined() || callee.bits() != intrinsic_eval.bits() {
+            let _frame = self.accessor_frame(at, op);
             let value = self.call_window(base + usize::from(w), usize::from(argc), false)?;
             self.store.registers()[base + usize::from(d)].set(value);
             return Ok(None);
@@ -95,11 +113,12 @@ impl<S: Store> Vm<S> {
     /// Prepares `Op::DirectEvalList { d, f, list, env, site }` (`eval(...args)`).
     #[cold]
     #[allow(clippy::too_many_arguments)]
-    fn direct_eval_list(&self, base: usize, top: usize, at: &Loaded, d: u8, f: u8, list: u8, env: u8, site: u16) -> Result<Option<(u32, usize)>, Halt> {
+    fn direct_eval_list(&self, op: &Op, base: usize, top: usize, at: &Loaded, d: u8, f: u8, list: u8, env: u8, site: u16) -> Result<Option<(u32, usize)>, Halt> {
         let registers = self.store.registers();
         let callee = registers[base + usize::from(f)].get();
         let intrinsic_eval = registers[kept::EVAL].get();
         if intrinsic_eval.is_undefined() || callee.bits() != intrinsic_eval.bits() {
+            let _frame = self.accessor_frame(at, op);
             let value = self.call_list(
                 &registers[base + usize::from(f)],
                 &registers[base + usize::from(f) + 1],
@@ -127,7 +146,7 @@ impl<S: Store> Vm<S> {
         }
         let source = self.store.with_string(arg0, |units| String::from_utf16_lossy(units));
         let eval_site = &at.f.eval_sites[usize::from(site)];
-        let func = compile_direct_eval(&source, eval_site, self.native_stack).map_err(|e| match e {
+        let func = self.compile_text(|stack| compile_direct_eval(&source, eval_site, stack)).map_err(|e| match e {
             CompileError::Syntax(msg) => self.error(ErrorKind::Syntax, &msg),
             CompileError::TooDeep => self.error(ErrorKind::Range, "Maximum call stack size exceeded"),
             CompileError::TooLarge => self.error(ErrorKind::Range, "Script too large"),

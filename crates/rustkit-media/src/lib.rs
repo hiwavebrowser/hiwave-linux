@@ -878,6 +878,7 @@ mod tests {
     #[test]
     fn the_avf_source_has_what_the_engine_calls_on_every_platform() {
         let source = avf::MediaSource::new();
+        source.set_on_want(std::sync::Arc::new(|| {}));
         source.set_info(None, 0);
         source.add(0, bytes::Bytes::new());
         source.evict_to(0);

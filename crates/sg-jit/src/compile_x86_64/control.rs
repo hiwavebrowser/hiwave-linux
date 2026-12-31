@@ -1,7 +1,7 @@
 //! Comparisons, jumps, loop back-edges, and fused compare-and-branch codegen for x86-64 JIT.
 
 use super::{
-    emit_as_f64, emit_branch_truthy, emit_check_both_int32, emit_exec_op_fallback,
+    emit_as_f64, emit_branch_truthy, emit_check_both_int32, emit_exec_op_fallback, emit_exit_kind,
     emit_sync_fuel_and_call, OFF_EXIT_KIND, OFF_EXIT_PC, OFF_REFUELS, OFF_REMAINING,
 };
 use crate::compile::{FUEL_RELOAD, T_BOOL_FALSE, T_BOOL_TRUE, T_NULL, T_UNDEFINED};
@@ -207,13 +207,13 @@ fn try_emit_jump(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], epilogue: 
         Op::JumpTrue { a: ra, to } => {
             let fallthrough = a.label();
             a.load64(RAX, RBP, i32::from(ra) * 8);
-            emit_branch_truthy(a, pc_labels[to as usize], fallthrough);
+            emit_branch_truthy(a, pc_labels[to as usize], fallthrough, epilogue);
             a.bind(fallthrough);
         }
         Op::JumpFalse { a: ra, to } => {
             let fallthrough = a.label();
             a.load64(RAX, RBP, i32::from(ra) * 8);
-            emit_branch_truthy(a, fallthrough, pc_labels[to as usize]);
+            emit_branch_truthy(a, fallthrough, pc_labels[to as usize], epilogue);
             a.bind(fallthrough);
         }
         Op::JumpNullish { a: ra, to } => {
@@ -338,9 +338,4 @@ fn emit_private_helper_status(a: &mut Asm, done: Label, epilogue: Label) {
     a.bind(ok);
     a.test32(RAX, RAX);
     a.jcc(Cond::Ne, done);
-}
-
-fn emit_exit_kind(a: &mut Asm, epilogue: Label) {
-    a.load32(RAX, RBX, OFF_EXIT_KIND);
-    a.jmp(epilogue);
 }

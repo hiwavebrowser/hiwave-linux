@@ -1,15 +1,21 @@
 //! Comparisons, jumps, loop back-edges, and fused compare-and-branch codegen.
 
 use super::{
-    emit_as_f64, emit_branch_truthy, emit_check_both_int32, emit_exec_op_fallback, emit_sync_fuel_and_call,
-    FUEL_RELOAD, T_NULL, T_UNDEFINED,
+    emit_as_f64, emit_branch_truthy, emit_check_both_int32, emit_exec_op_fallback, emit_exit_kind,
+    emit_sync_fuel_and_call, FUEL_RELOAD, T_NULL, T_UNDEFINED,
 };
 use crate::arm64::*;
 use crate::{JitCtx, JitHelpers, EXIT_INTERRUPTED};
 use sg_bytecode::Op;
 use std::mem::offset_of;
 
-pub(super) fn try_emit(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], epilogue: Label) -> bool {
+pub(super) fn try_emit(
+    a: &mut Asm,
+    pc: usize,
+    op: Op,
+    pc_labels: &[Label],
+    epilogue: Label,
+) -> bool {
     if try_emit_compare(a, pc, op, epilogue) {
         return true;
     }
@@ -135,13 +141,13 @@ fn try_emit_jump(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], epilogue: 
         Op::JumpTrue { a: ra, to } => {
             let fallthrough = a.label();
             a.ldr_x(X0, X19, u32::from(ra) * 8);
-            emit_branch_truthy(a, X0, pc_labels[to as usize], fallthrough);
+            emit_branch_truthy(a, X0, pc_labels[to as usize], fallthrough, epilogue);
             a.bind(fallthrough);
         }
         Op::JumpFalse { a: ra, to } => {
             let fallthrough = a.label();
             a.ldr_x(X0, X19, u32::from(ra) * 8);
-            emit_branch_truthy(a, X0, fallthrough, pc_labels[to as usize]);
+            emit_branch_truthy(a, X0, fallthrough, pc_labels[to as usize], epilogue);
             a.bind(fallthrough);
         }
         Op::JumpNullish { a: ra, to } => {
@@ -230,7 +236,11 @@ fn try_emit_jump_compare(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], ep
         a.b(if takes_if_equal { target } else { done });
         a.bind(not_same);
         if matches!(op, Op::JumpStrictEq { .. } | Op::JumpStrictNe { .. }) {
-            let distinct_target = if matches!(op, Op::JumpStrictNe { .. }) { target } else { done };
+            let distinct_target = if matches!(op, Op::JumpStrictNe { .. }) {
+                target
+            } else {
+                done
+            };
             emit_branch_if_identity_tagged(a, X0, distinct_target);
             emit_branch_if_identity_tagged(a, X1, distinct_target);
         }
@@ -266,9 +276,4 @@ fn emit_private_helper_status(a: &mut Asm, done: Label, epilogue: Label) {
     emit_exit_kind(a, epilogue);
     a.bind(ok);
     a.cbnz_w(W0, done);
-}
-
-fn emit_exit_kind(a: &mut Asm, epilogue: Label) {
-    a.ldr_w(W0, X20, offset_of!(JitCtx, exit_kind) as u32);
-    a.b(epilogue);
 }

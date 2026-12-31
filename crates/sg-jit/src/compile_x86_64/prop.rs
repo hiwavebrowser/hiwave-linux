@@ -78,8 +78,8 @@ pub(super) fn try_emit(a: &mut Asm, func: &Function, pc: usize, op: Op, epilogue
             a.mov_imm32(R8, u32::from(strict));
             emit_sync_fuel_and_call(a, offset_of!(JitHelpers, store_global), true, epilogue);
         }
-        Op::LoadEnv { d, env, depth, slot } => emit_load_env(a, d, env, depth, slot),
-        Op::StoreEnv { env, depth, slot, a: ra } => emit_store_env(a, env, depth, slot, ra),
+        Op::LoadEnv { d, env, depth, slot } => emit_load_env(a, d, env, depth, slot, epilogue),
+        Op::StoreEnv { env, depth, slot, a: ra } => emit_store_env(a, env, depth, slot, ra, epilogue),
         _ => return false,
     }
     true
@@ -286,7 +286,7 @@ fn emit_set_prop(a: &mut Asm, pc: usize, o: u8, name: u16, ra: u8, fb: u16, stri
     a.load8(R11, RSI, OFF_IC_FLAGS);
     a.cmp32_imm(R11, i32::from(IC_FLAG_WRITABLE));
     a.jcc(Cond::Ne, slow);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(check_ov);
@@ -299,7 +299,7 @@ fn emit_set_prop(a: &mut Asm, pc: usize, o: u8, name: u16, ra: u8, fb: u16, stri
     a.mov64(R9, R8);
     a.shl64_imm(R9, 16);
     a.shr64_imm(R9, 16);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(check_trans);
@@ -332,7 +332,7 @@ fn emit_set_prop(a: &mut Asm, pc: usize, o: u8, name: u16, ra: u8, fb: u16, stri
     a.jcc(Cond::E, do_trans_ov);
     a.load32(RDX, RSI, OFF_IC_TO_SHAPE);
     a.store32(R9, OFF_SHAPE_ID as i32, RDX);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(do_trans_ov);
@@ -346,7 +346,7 @@ fn emit_set_prop(a: &mut Asm, pc: usize, o: u8, name: u16, ra: u8, fb: u16, stri
     a.store32(R9, OFF_SHAPE_ID as i32, R10);
     a.mov64(R8, R11);
     a.mov64(R9, RDX);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(check_setter);
@@ -409,7 +409,7 @@ fn emit_define_prop(a: &mut Asm, pc: usize, o: u8, name: u16, ra: u8, fb: u16, e
     a.jcc(Cond::Ne, slow);
     a.load32(RDX, RSI, OFF_IC_TO_SHAPE);
     a.store32(R9, OFF_SHAPE_ID as i32, RDX);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(check_trans);
@@ -417,7 +417,7 @@ fn emit_define_prop(a: &mut Asm, pc: usize, o: u8, name: u16, ra: u8, fb: u16, e
     a.jcc(Cond::E, do_trans_ov);
     a.cmp32_imm(RDI, i32::from(IC_OWN_INLINE));
     a.jcc(Cond::Ne, check_ov);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(check_ov);
@@ -427,7 +427,7 @@ fn emit_define_prop(a: &mut Asm, pc: usize, o: u8, name: u16, ra: u8, fb: u16, e
     a.mov64(R9, R8);
     a.shl64_imm(R9, 16);
     a.shr64_imm(R9, 16);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(do_trans_ov);
@@ -444,7 +444,7 @@ fn emit_define_prop(a: &mut Asm, pc: usize, o: u8, name: u16, ra: u8, fb: u16, e
     a.store32(R9, OFF_SHAPE_ID as i32, R10);
     a.mov64(R8, R11);
     a.mov64(R9, RDX);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(slow);
@@ -662,7 +662,7 @@ fn emit_set_elem(a: &mut Asm, pc: usize, o: u8, k: u8, ra: u8, fb: u16, strict: 
     // Slot index inside elements heap object is `index + 2`.
     a.add32_imm(RAX, 2);
     a.load64(RCX, RBP, i32::from(ra) * 8);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     // Fast path 2: String key overwriting an existing writable own data property.
@@ -703,7 +703,7 @@ fn emit_set_elem(a: &mut Asm, pc: usize, o: u8, k: u8, ra: u8, fb: u16, strict: 
     a.load64(RCX, RBP, i32::from(ra) * 8);
     a.cmp32_imm(R10, i32::from(IC_KEYED_OWN_INLINE));
     a.jcc(Cond::Ne, str_set_ov);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(str_set_ov);
@@ -713,7 +713,7 @@ fn emit_set_elem(a: &mut Asm, pc: usize, o: u8, k: u8, ra: u8, fb: u16, strict: 
     a.mov64(R9, R8);
     a.shl64_imm(R9, 16);
     a.shr64_imm(R9, 16);
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(slow);
@@ -751,7 +751,7 @@ fn emit_walk_env(a: &mut Asm, env: u8, depth: u8, slow: Label) {
     }
 }
 
-fn emit_load_env(a: &mut Asm, d: u8, env: u8, depth: u8, slot: u16) {
+fn emit_load_env(a: &mut Asm, d: u8, env: u8, depth: u8, slot: u16, epilogue: Label) {
     let slow = a.label();
     let done = a.label();
     emit_walk_env(a, env, depth, slow);
@@ -768,16 +768,18 @@ fn emit_load_env(a: &mut Asm, d: u8, env: u8, depth: u8, slot: u16) {
     a.mov_imm32(R8, u32::from(slot));
     a.load64(RAX, RBX, OFF_HELPERS);
     a.call_mem(RAX, offset_of!(JitHelpers, load_env) as i32);
+    a.test32(RAX, RAX);
+    a.jcc(Cond::Ne, epilogue);
     a.bind(done);
 }
 
-fn emit_store_env(a: &mut Asm, env: u8, depth: u8, slot: u16, ra: u8) {
+fn emit_store_env(a: &mut Asm, env: u8, depth: u8, slot: u16, ra: u8, epilogue: Label) {
     let slow = a.label();
     let done = a.label();
     emit_walk_env(a, env, depth, slow);
     a.load64(RCX, RBP, i32::from(ra) * 8);
     a.mov_imm32(RAX, 1 + u32::from(slot));
-    emit_store_slot_with_wb(a);
+    emit_store_slot_with_wb(a, epilogue);
     a.jmp(done);
 
     a.bind(slow);
@@ -788,5 +790,7 @@ fn emit_store_env(a: &mut Asm, env: u8, depth: u8, slot: u16, ra: u8) {
     a.mov_imm32(R8, u32::from(ra));
     a.load64(RAX, RBX, OFF_HELPERS);
     a.call_mem(RAX, offset_of!(JitHelpers, store_env) as i32);
+    a.test32(RAX, RAX);
+    a.jcc(Cond::Ne, epilogue);
     a.bind(done);
 }

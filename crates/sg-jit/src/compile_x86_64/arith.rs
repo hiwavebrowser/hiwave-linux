@@ -2,7 +2,7 @@
 
 use super::{
     emit_as_f64, emit_branch_truthy, emit_check_both_int32, emit_check_int32, emit_exec_op_fallback,
-    OFF_HELPERS,
+    emit_exit_kind, OFF_HELPERS,
 };
 use crate::compile::{CANON_NAN, T_BOOL_FALSE, T_BOOL_TRUE, T_HOLE, T_NULL, T_UNDEFINED};
 use crate::x86_64::*;
@@ -12,7 +12,7 @@ use sg_value::Value;
 use std::mem::offset_of;
 
 pub(super) fn try_emit(a: &mut Asm, func: &Function, pc: usize, op: Op, epilogue: Label) -> bool {
-    if try_emit_moves(a, func, op) {
+    if try_emit_moves(a, func, op, epilogue) {
         return true;
     }
     if try_emit_binary_arith(a, pc, op, epilogue) {
@@ -61,7 +61,7 @@ fn emit_store_f64(a: &mut Asm, d: u8) {
     a.store64(RBP, i32::from(d) * 8, RAX);
 }
 
-fn try_emit_moves(a: &mut Asm, func: &Function, op: Op) -> bool {
+fn try_emit_moves(a: &mut Asm, func: &Function, op: Op, epilogue: Label) -> bool {
     match op {
         Op::LoadInt { d, i } => {
             a.mov_imm64(RAX, Value::int32(i).bits());
@@ -88,6 +88,11 @@ fn try_emit_moves(a: &mut Asm, func: &Function, op: Op) -> bool {
                 a.mov_imm32(RSI, u32::from(k));
                 a.load64(RAX, RBX, OFF_HELPERS);
                 a.call_mem(RAX, offset_of!(JitHelpers, load_const_atom) as i32);
+                let ok = a.label();
+                a.test64(RAX, RAX);
+                a.jcc(Cond::Ne, ok);
+                emit_exit_kind(a, epilogue);
+                a.bind(ok);
                 a.store64(RBP, i32::from(d) * 8, RAX);
             }
         },
@@ -322,7 +327,7 @@ fn try_emit_imm_and_unary(a: &mut Asm, pc: usize, op: Op, epilogue: Label) -> bo
             let is_false = a.label();
             let done = a.label();
             a.load64(RAX, RBP, i32::from(ra) * 8);
-            emit_branch_truthy(a, is_true, is_false);
+            emit_branch_truthy(a, is_true, is_false, epilogue);
             a.bind(is_true);
             a.mov_imm64(RAX, T_BOOL_FALSE);
             a.store64(RBP, i32::from(d) * 8, RAX);
