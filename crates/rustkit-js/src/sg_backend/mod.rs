@@ -14,12 +14,12 @@ pub(crate) use self::convert::JobBudget;
 use self::convert::{format_halt, from_sg_value, map_compile_err, to_sg_value, Blobs, Stash, SystemClock};
 use self::events::{describe_value, format_error_with_frames, notify_rejections, SgDiag, Uncaught};
 use self::host::{
-    attach_global_callback, create_host_object, html_dda_native, install_console, make_callback_sym,
+    attach_global_callback, create_host_object, html_dda_native, install_console,
     reentry_probe_native, script_runner_native, Callback, SgHostState,
 };
 use crate::limits::{page_text, stopped_text, ExecutionDeadline, STOPPED};
 use crate::types::{
-    ConsoleHandler, ConsoleLive, ErrorReport, GroupFunction, HandleFunction, HostFunctionWithCaller,
+    ConsoleHandler, ConsoleLive, ErrorReport, GroupFunction, HandleFunction, HostFunction, HostFunctionWithCaller,
     HostFunctionWithStack, JsError, JsValue, KeptFunction, RealmId, ScriptPosition,
 };
 use crate::module_rules::{FetchedModule, ModuleHandle, ModuleState, WantedModule};
@@ -150,10 +150,7 @@ impl SgRuntime {
         let modules = Rc::new(RefCell::new(module::SgModuleHost::default()));
         vm.set_dynamic_import(module::sg_dynamic_import);
         vm.set_module_stop(module::stopped_by_embedder);
-        let callback_sym = make_callback_sym(&vm.scope())
-            .map_err(|h| JsError::ExecutionError(format_halt(&vm, h)))?;
         vm.set_host_state(SgHostState {
-            callback_sym,
             host_reentry_limit: Cell::new(1024),
             host_reentry_depth: Cell::new(0),
             console_state: console::SgConsoleState::default(),
@@ -955,14 +952,26 @@ impl SgRuntime {
         let _ = self.define_global_native("__rk_reenter", 1, reentry_probe_native);
     }
 
-    pub(crate) fn register_plain(
+    pub(crate) fn register_simple(
+        &mut self,
+        name: &str,
+        length: usize,
+        func: HostFunction,
+        timing_slot: usize,
+        op_arg: Option<usize>,
+    ) -> Result<(), JsError> {
+        self.define_global_callback(name, length, Callback::Simple { func, timing_slot, op_arg })
+    }
+
+    pub(crate) fn register_caller(
         &mut self,
         name: &str,
         length: usize,
         func: HostFunctionWithCaller,
-        with_caller: bool,
+        timing_slot: usize,
+        op_arg: Option<usize>,
     ) -> Result<(), JsError> {
-        self.define_global_callback(name, length, if with_caller { Callback::Caller { func } } else { Callback::Plain { func } })
+        self.define_global_callback(name, length, Callback::Caller { func, timing_slot, op_arg })
     }
 
     pub(crate) fn register_stack(

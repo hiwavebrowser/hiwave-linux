@@ -4,9 +4,11 @@
 use super::convert::{from_sg_value, to_sg_value, Blobs, PixelSlot, Stash};
 use super::events::{dynamic_eval_origin, page_frames, SgDiag};
 use super::module::SgModuleHost;
+use crate::host_calls;
 use crate::limits::ExecutionDeadline;
 use crate::types::{
-    GroupFunction, HandleFunction, HostFunctionWithCaller, HostFunctionWithStack, JsValue, LogLevel, ScriptPosition,
+    GroupFunction, HandleFunction, HostFunction, HostFunctionWithCaller, HostFunctionWithStack, JsValue, LogLevel,
+    ScriptPosition,
 };
 use crate::{filtered, outside_script, Modal, ScriptFilter, SyncNet};
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
@@ -14,7 +16,7 @@ use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
 use sg_bytecode::{compile_direct_eval, compile_script, EvalSite};
 use sg_store::HeapStore;
-use sg_vm::{intrinsic, Args, Attrs, Class, ErrorKind, Halt, Key, Local, Persistent, Scope, ScriptOrigin, ThrowSite};
+use sg_vm::{intrinsic, Args, Attrs, Class, ErrorKind, Halt, Key, Local, Scope, ScriptOrigin, ThrowSite};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -24,9 +26,17 @@ const B64_LOOSE: GeneralPurpose = GeneralPurpose::new(
 );
 
 pub(crate) enum Callback {
-    Plain { func: HostFunctionWithCaller },
-    /// As `Plain`, for a function that asks where the page called it from.
-    Caller { func: HostFunctionWithCaller },
+    Simple {
+        func: HostFunction,
+        timing_slot: usize,
+        op_arg: Option<usize>,
+    },
+    /// As `Simple`, for a function that asks where the page called it from.
+    Caller {
+        func: HostFunctionWithCaller,
+        timing_slot: usize,
+        op_arg: Option<usize>,
+    },
     Stack { func: HostFunctionWithStack },
     Handle { func: HandleFunction },
     Group { func: GroupFunction },
@@ -34,8 +44,6 @@ pub(crate) enum Callback {
 
 /// Shared embedder state stored on `Vm::set_host_state` so native callbacks reach Rust closures without thread-locals.
 pub(crate) struct SgHostState {
-    /// Private symbol attached to each registered native function, holding its GC-owned `Rc<Callback>`.
-    pub(crate) callback_sym: Persistent,
     pub(crate) host_reentry_limit: Cell<usize>,
     pub(crate) host_reentry_depth: Cell<usize>,
     pub(crate) console_state: super::console::SgConsoleState,
@@ -52,6 +60,7 @@ pub(crate) struct SgHostState {
     pub(crate) diag: Rc<SgDiag>,
 }
 
+#[inline]
 fn check_deadline(state: &SgHostState) -> Result<(), Halt> {
     if let Some(at) = state.deadline.at.get() {
         let now = std::time::Instant::now();
@@ -67,12 +76,6 @@ fn check_deadline(state: &SgHostState) -> Result<(), Halt> {
     Ok(())
 }
 
-pub(crate) fn make_callback_sym(cx: &Scope<'_, HeapStore>) -> Result<Persistent, Halt> {
-    let desc = cx.string("__rk_cb")?;
-    let sym = cx.private_symbol(desc)?;
-    Ok(cx.pin(sym))
-}
-
 pub(crate) fn attach_global_callback(
     cx: &Scope<'_, HeapStore>,
     name: &str,
@@ -80,14 +83,28 @@ pub(crate) fn attach_global_callback(
     cb: Rc<Callback>,
 ) -> Result<(), Halt> {
     let global = cx.at(intrinsic::GLOBAL);
-    let f = cx.function(name, length as u32, dispatch_registered)?;
-    let sym_handle = cx.host_state::<SgHostState>().expect("SgHostState installed").callback_sym;
-    let sym = cx.pinned(sym_handle)?;
-    let sym_key = cx.to_key(sym)?;
+    let f = cx.closure(name, length as u32, dispatch_registered, false, 1)?;
     let holder = cx.alloc_host(cx.null(), Class::Ordinary, 0, Box::new(cb))?;
-    cx.define(f, sym_key, holder, Attrs::NONE)?;
+    cx.set_slot(f, 0, holder);
     let key = cx.key(name)?;
     cx.define(global, key, f, Attrs::HIDDEN)
+}
+
+/// Converts `args` into a stack-allocated slice when `args.len() <= 8`, avoiding a heap `Vec` on the common path.
+#[inline]
+fn with_converted_args<R>(cx: &Scope<'_, HeapStore>, args: &Args<'_>, f: impl FnOnce(&[JsValue]) -> R) -> R {
+    const STACK_ARGS: usize = 8;
+    let n = args.len();
+    if n <= STACK_ARGS {
+        let mut buf = [const { JsValue::Undefined }; STACK_ARGS];
+        for (i, dst) in buf.iter_mut().enumerate().take(n) {
+            *dst = from_sg_value(cx, args.get(i));
+        }
+        f(&buf[..n])
+    } else {
+        let given: Vec<JsValue> = args.iter().map(|a| from_sg_value(cx, a)).collect();
+        f(&given)
+    }
 }
 
 /// Where the page's innermost code stands, if it is in a named script.
@@ -97,36 +114,57 @@ fn page_position(cx: &Scope<'_, HeapStore>) -> Option<ScriptPosition> {
 }
 
 /// Dispatches any registered `register_host_function` / `register_host_function_with_stack` / `register_handle_function`
-/// / `register_group_function` using the GC-owned `Rc<Callback>` attached to the callee under `callback_sym`.
+/// / `register_group_function` using the GC-owned `Rc<Callback>` stored directly in callee internal slot 0.
 pub(crate) fn dispatch_registered<'s>(cx: &'s Scope<'_, HeapStore>, args: Args<'s>) -> Result<Local<'s>, Halt> {
     let Some(state) = cx.host_state::<SgHostState>() else {
         return Ok(cx.undefined());
     };
     check_deadline(state)?;
-    let sym = cx.pinned(state.callback_sym)?;
-    let key = cx.to_key(sym)?;
-    let holder = cx.get(args.callee(), key)?;
     let Some(entry) = cx
-        .with_host_data(holder, |any| any.downcast_ref::<Rc<Callback>>().cloned())
+        .with_slot_host_data(args.callee(), 0, |any| any.downcast_ref::<Rc<Callback>>().cloned())
         .flatten()
     else {
         return Ok(cx.undefined());
     };
     match &*entry {
-        Callback::Plain { func } => {
-            let given: Vec<JsValue> = args.iter().map(|a| from_sg_value(cx, a)).collect();
-            let out = func(&given, None);
+        Callback::Simple { func, timing_slot, op_arg } => {
+            let mut call = host_calls::enter(*timing_slot);
+            let out = with_converted_args(cx, &args, |given| {
+                if call.timed() {
+                    if let Some(i) = *op_arg {
+                        let op = given.get(i).and_then(|v| match v {
+                            JsValue::String(s) => Some(s.as_str()),
+                            _ => None,
+                        });
+                        call.op(host_calls::op_key(op));
+                    }
+                }
+                func(given)
+            });
+            drop(call);
             to_sg_value(cx, out)
         }
-        Callback::Caller { func } => {
-            let given: Vec<JsValue> = args.iter().map(|a| from_sg_value(cx, a)).collect();
-            let out = func(&given, page_position(cx));
+        Callback::Caller { func, timing_slot, op_arg } => {
+            let mut call = host_calls::enter(*timing_slot);
+            let caller = page_position(cx);
+            let out = with_converted_args(cx, &args, |given| {
+                if call.timed() {
+                    if let Some(i) = *op_arg {
+                        let op = given.get(i).and_then(|v| match v {
+                            JsValue::String(s) => Some(s.as_str()),
+                            _ => None,
+                        });
+                        call.op(host_calls::op_key(op));
+                    }
+                }
+                func(given, caller)
+            });
+            drop(call);
             to_sg_value(cx, out)
         }
         Callback::Stack { func } => {
-            let given: Vec<JsValue> = args.iter().map(|a| from_sg_value(cx, a)).collect();
-            // The frames are walked here, for the functions that ask for them, and nowhere else.
-            let out = func(&given, page_frames(&cx.vm().current_frames(), true).0);
+            let frames = page_frames(&cx.vm().current_frames(), true).0;
+            let out = with_converted_args(cx, &args, |given| func(given, frames));
             to_sg_value(cx, out)
         }
         Callback::Handle { func } => {
@@ -136,8 +174,8 @@ pub(crate) fn dispatch_registered<'s>(cx: &'s Scope<'_, HeapStore>, args: Args<'
                 let last = args.get(args.len() - 1);
                 if cx.is_object(last) { last } else { cx.null() }
             };
-            let given: Vec<JsValue> = args.iter().map(|a| from_sg_value(cx, a)).collect();
-            match func(&given) {
+            let payload = with_converted_args(cx, &args, |given| func(given));
+            match payload {
                 Some(payload) => cx.alloc_host(proto, Class::Ordinary, 0, payload),
                 None => Ok(cx.null()),
             }

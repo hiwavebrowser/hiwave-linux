@@ -52,6 +52,16 @@ pub(crate) fn answers<C: 'static>(
     })
 }
 
+/// As [`answers`], for a plain [`crate::HostFunction`].
+pub(crate) fn plain_answers(name: &str, function: crate::HostFunction) -> crate::HostFunction {
+    let name = name.to_owned();
+    Box::new(move |args| {
+        let value = function(args);
+        note(|| Entry::Answer { name: name.clone(), args: args.to_vec(), value: value.clone() });
+        value
+    })
+}
+
 /// As [`answers`], for a function that makes a handle.
 pub(crate) fn handle_answers(name: &str, function: HandleFunction) -> HandleFunction {
     let name = name.to_owned();

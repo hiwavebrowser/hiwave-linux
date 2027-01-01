@@ -279,6 +279,24 @@ impl<'v, S: Store> Scope<'v, S> {
     }
 
     pub fn string(&self, s: &str) -> R<Local<'_>> {
+        const STACK_CAP: usize = 128;
+        if s.len() <= STACK_CAP {
+            let mut buf = [0u16; STACK_CAP];
+            let len = if s.is_ascii() {
+                for (dst, &b) in buf.iter_mut().zip(s.as_bytes()) {
+                    *dst = u16::from(b);
+                }
+                s.len()
+            } else {
+                let mut n = 0;
+                for u in s.encode_utf16() {
+                    buf[n] = u;
+                    n += 1;
+                }
+                n
+            };
+            return self.string_units(&buf[..len]);
+        }
         self.string_units(&utf16(s))
     }
 
@@ -287,8 +305,45 @@ impl<'v, S: Store> Scope<'v, S> {
         self.root(v)
     }
 
+    #[inline]
     pub fn kind(&self, local: Local) -> Kind {
         self.peek(local).kind()
+    }
+
+    #[inline]
+    pub fn as_bool(&self, local: Local) -> Option<bool> {
+        self.peek(local).as_bool()
+    }
+
+    #[inline]
+    pub fn as_int32(&self, local: Local) -> Option<i32> {
+        self.peek(local).as_int32()
+    }
+
+    #[inline]
+    pub fn as_f64(&self, local: Local) -> Option<f64> {
+        self.peek(local).as_f64()
+    }
+
+    /// Borrows a string's UTF-16 code units without copying them to a `Vec`. Panics if not a string.
+    #[inline]
+    pub fn with_string<T>(&self, string: Local, f: impl FnOnce(&[u16]) -> T) -> T {
+        self.store().with_string(self.peek(string), f)
+    }
+
+    /// Decodes a JS string directly to UTF-8 without an intermediate `Vec<u16>`. Panics if not a string.
+    pub fn string_to_utf8(&self, string: Local) -> String {
+        self.store().with_string(self.peek(string), |units| {
+            if units.iter().all(|&u| u < 0x80) {
+                let mut out = String::with_capacity(units.len());
+                for &u in units {
+                    out.push(char::from(u as u8));
+                }
+                out
+            } else {
+                String::from_utf16_lossy(units)
+            }
+        })
     }
 
     pub fn is_object(&self, local: Local) -> bool {
