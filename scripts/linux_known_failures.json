@@ -14,8 +14,8 @@
       "reason": "The test sets Menlo 20px and expects a 10px advance; Menlo does not exist on Linux and the fallback face's advance differs."
     },
     {
-      "test": "rustkit_renderer::layer_cost_tests::a_frame_past_the_glyph_atlas_matches_the_submit_per_pass_path",
-      "reason": "macOS #992: the test fills the glyph atlas with CJK ideographs (U+4E00..) and asserts the atlas reset at least once. The hosted runner installs only fonts-dejavu-core and fonts-liberation, which have no ideographs, so no glyph ink is produced and the atlas never fills ('resets 0'). Passes where a CJK font is installed (a developer machine with Noto CJK). Fix options: install fonts-noto-cjk in the workflow, or make the test skip loudly without a CJK face."
+      "test": "rustkit_renderer::layer_cost_tests::a_frame_past_the_glyph_atlas_draws_every_glyph",
+      "reason": "macOS #992: the test fills the glyph atlas with CJK ideographs (U+4E00..) and asserts the atlas reset at least once. The hosted runner installs only fonts-dejavu-core and fonts-liberation, which have no ideographs, so no glyph ink is produced and the atlas never fills ('resets 0'). Passes where a CJK font is installed (a developer machine with Noto CJK). Fix options: install fonts-noto-cjk in the workflow, or make the test skip loudly without a CJK face. S41: upstream renamed the test (was a_frame_past_the_glyph_atlas_matches_the_submit_per_pass_path); it fails the same way at every Linux commit from S39 on (\"the case must fill the atlas\")."
     },
     {
       "test": "rustkit_engine::paint_only_web_font_tests::static_text_keeps_its_web_font_across_paint_only_frames_when_another_view_paints",
