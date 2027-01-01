@@ -1042,6 +1042,54 @@ impl Engine {
 }
 
 impl layout_ctx::LayoutCtx {
+    /// Intrinsic `(view_box, natural_width, natural_height)` derivable directly
+    /// from an inline `<svg>` element's own `viewBox` / `width` / `height`
+    /// attributes without serializing or parsing its subtree. Returns `None` if
+    /// `<svg>` lacks both a valid `viewBox` and explicit numeric `width`+`height`
+    /// (e.g., an unsized `<svg><use href="#icon"/></svg>` whose `viewBox` may
+    /// come from a referenced `<symbol>`).
+    pub(crate) fn deferred_inline_svg_size(
+        attributes: &rustkit_dom::AttrMap,
+    ) -> Option<(Option<rustkit_svg::ViewBox>, f32, f32)> {
+        let attr_px = |name: &str| {
+            attributes
+                .get(name)
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        };
+        let ratio = attributes
+            .get("viewbox")
+            .and_then(|v| rustkit_svg::ViewBox::parse(v))
+            .filter(|vb| vb.width > 0.0 && vb.height > 0.0);
+        if let Some(vb) = ratio {
+            return Some((Some(vb), vb.width, vb.height));
+        }
+        let (Some(w), Some(h)) = (attr_px("width"), attr_px("height")) else {
+            return None;
+        };
+        Some((None, w, h))
+    }
+
+    /// Parse a single inline `<svg>` subtree on demand into `svg_cache`.
+    pub(crate) fn cache_inline_svg_one(&self, svg_el: &Rc<Node>) {
+        let key = self.inline_svg_key_for(svg_el);
+        if self.svg_cache.borrow().contains_key(&key) || self.svg_prepass.borrow().failed.contains(&key) {
+            return;
+        }
+        let paint = self.svg_paint_styles.borrow().clone();
+        let parts = self.svg_prepass.borrow_mut().parts(svg_el);
+        let xml = Engine::inline_svg_markup_from_parts(&parts, &paint);
+        match rustkit_svg::SvgDocument::parse(&xml) {
+            Ok(doc) => {
+                self.svg_cache.borrow_mut().insert(key, doc);
+            }
+            Err(e) => {
+                debug!(?e, "Inline SVG failed to parse; box stays unpainted");
+                self.svg_prepass.borrow_mut().failed.insert(key);
+            }
+        }
+    }
+
     /// Parse every inline `<svg>` subtree in the document into svg_cache so
     /// the box build (which runs with `&self`) can size them and the
     /// display-list splice can paint them. Runs per relayout; already-cached

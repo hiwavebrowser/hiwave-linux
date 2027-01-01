@@ -596,6 +596,14 @@ impl<'v, S: Store> Scope<'v, S> {
         }
     }
 
+    /// Fast sequential dense `CreateDataProperty` at `index` on a freshly constructed plain `Array`.
+    #[inline]
+    pub fn define_own_dense_element(&self, object: Local, index: u32, value: Local) -> R<bool> {
+        self.store()
+            .define_own_dense_element(self.cell(object)?, index, self.cell(value)?)
+            .map_err(OutOfMemory::halt)
+    }
+
     /// Makes `key` an own data property with these attributes, replacing what was there. For objects the library
     /// builds: nothing is checked.
     pub fn define(&self, object: Local, key: Key, value: Local, attrs: Attrs) -> R<()> {

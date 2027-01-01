@@ -394,3 +394,103 @@ fn inflow_sibling_resize_falls_back_cleanly_under_abspos_patch() {
     assert_eq!(out, "20,60");
     assert_eq!(mismatches, 0);
 }
+
+#[test]
+fn inline_svg_mutations_defer_svg_parse_during_forced_reads_and_paint_identically() {
+    let mut paths = String::new();
+    for i in 0..80 {
+        paths.push_str(&format!("<path id='p{i}' d='M0 {i} L100 {i}' stroke='black'/>"));
+    }
+    let page = format!(
+        "<!doctype html><body style='margin:0'>\
+         <div id='wrap'><svg id='chart' width='400' height='200'>{paths}</svg></div>\
+         <div id='after' style='height:20px'>ok</div></body>"
+    );
+    let script = r#"
+        var p = document.getElementById('p0');
+        var chart = document.getElementById('chart');
+        var wrap = document.getElementById('wrap');
+        var out = [];
+        for (var i = 0; i < 12; i++) {
+            p.setAttribute('d', 'M' + i + ' 0 L100 ' + i);
+            var r = chart.getBoundingClientRect();
+            var c = getComputedStyle(wrap).display;
+            out.push(Math.round(r.width) + 'x' + Math.round(r.height) + ':' + c);
+        }
+        window.__w = out[0] + '|' + out[11];
+    "#;
+
+    // 1) Verify under BoxesVerify + forced_reuse::Verify: zero mismatches.
+    set_retained_styles_for_test(Some(RetainedStyles::BoxesVerify));
+    forced_reuse::set_mode_for_test(Some(forced_reuse::Mode::Verify));
+    let mismatches_before = splice_mismatches_for_test();
+    let forced_diffs_before = forced_reuse::differences();
+    let mut engine = Engine::new(EngineConfig::default()).expect("engine");
+    let view = engine
+        .create_headless_view(Bounds { x: 0, y: 0, width: 600, height: 400 })
+        .expect("view");
+    engine.load_html(view, &page).expect("load_html");
+    engine.execute_script(view, script).unwrap();
+    let _ = engine.relayout(view);
+    let out_v = read(&mut engine, view, "window.__w");
+    let mismatches = splice_mismatches_for_test() - mismatches_before;
+    let forced_diffs = forced_reuse::differences() - forced_diffs_before;
+    forced_reuse::set_mode_for_test(None);
+    set_retained_styles_for_test(None);
+    assert_eq!(out_v, "400x200:block|400x200:block");
+    assert_eq!(mismatches, 0, "deferred inline SVG forced reads mismatched full build");
+    assert_eq!(forced_diffs, 0, "deferred inline SVG forced reuse mismatched full build");
+
+    // 2) Under Boxes mode, svg_cache must NOT parse all 12 intermediate SVG mutations during the task.
+    set_retained_styles_for_test(Some(RetainedStyles::Boxes));
+    let mut engine = Engine::new(EngineConfig::default()).expect("engine");
+    let view = engine
+        .create_headless_view(Bounds { x: 0, y: 0, width: 600, height: 400 })
+        .expect("view");
+    engine.load_html(view, &page).expect("load_html");
+    let cache_before = engine.lctx.svg_cache.borrow().len();
+    engine.execute_script(view, script).unwrap();
+    let cache_after_script = engine.lctx.svg_cache.borrow().len();
+    let actual = read(&mut engine, view, "window.__w");
+    set_retained_styles_for_test(None);
+    assert_eq!(actual, out_v);
+    // `execute_script` flushes once at end of task, so all 12 intermediate forced reads
+    // must parse 0 SVGs and the final end-of-task frame parses exactly 1 SVG (total +1, not +12).
+    assert_eq!(
+        cache_after_script,
+        cache_before + 1,
+        "forced reads should defer SVG parsing until end-of-task paint (before={cache_before}, after={cache_after_script})"
+    );
+}
+
+/// Negative control: an `<svg><use href="#sym"/></svg>` with no width/height/viewBox attributes
+/// and a `<svg viewBox="0 0 40 20">` without width/height both match full layout under `BoxesVerify`.
+#[test]
+fn unsized_use_svg_still_measures_from_symbol_viewbox_on_forced_read() {
+    let page = r##"<!doctype html><body style="margin:0">
+      <svg style="display:none"><symbol id="sym" viewBox="0 0 40 20"><rect width="40" height="20"/></symbol></svg>
+      <div style="width:100px"><svg id="vb" viewBox="0 0 40 20"><rect width="40" height="20"/></svg><svg id="icon"><use href="#sym"/></svg></div>
+    </body>"##;
+    set_retained_styles_for_test(Some(RetainedStyles::BoxesVerify));
+    let mismatches_before = splice_mismatches_for_test();
+    let mut engine = Engine::new(EngineConfig::default()).expect("engine");
+    let view = engine
+        .create_headless_view(Bounds { x: 0, y: 0, width: 400, height: 300 })
+        .expect("view");
+    engine.load_html(view, page).expect("load_html");
+    engine
+        .execute_script(
+            view,
+            "var vb = document.getElementById('vb'), icon = document.getElementById('icon'); \
+             vb.setAttribute('data-t', '1'); icon.setAttribute('data-t', '1'); \
+             var rv = vb.getBoundingClientRect(); var ri = icon.getBoundingClientRect(); \
+             window.__w = Math.round(rv.width) + 'x' + Math.round(rv.height) + '|' + Math.round(ri.width) + 'x' + Math.round(ri.height);",
+        )
+        .unwrap();
+    let _ = engine.relayout(view);
+    let out = read(&mut engine, view, "window.__w");
+    let mismatches = splice_mismatches_for_test() - mismatches_before;
+    set_retained_styles_for_test(None);
+    assert_eq!(out, "100x50|300x150");
+    assert_eq!(mismatches, 0);
+}

@@ -680,23 +680,32 @@ impl layout_ctx::LayoutCtx {
     /// The kept tree's inline svgs (`Image` boxes keyed `inline-svg:`) whose key is not their
     /// styled markup's now (`inline_svg_key_for`, through the pre-pass memo).
     pub(crate) fn stale_inline_svgs(&self, tree: &LayoutBox, document: &Document) -> Vec<usize> {
-        fn walk(lctx: &layout_ctx::LayoutCtx, b: &LayoutBox, document: &Document, out: &mut Vec<usize>) {
-            if let (BoxType::Image { url, .. }, Some(raw)) = (&b.box_type, b.node_id) {
+        fn walk(lctx: &layout_ctx::LayoutCtx, b: &LayoutBox, document: &Document, deferred: bool, out: &mut Vec<usize>) {
+            if let (BoxType::Image { url, natural_width, natural_height }, Some(raw)) = (&b.box_type, b.node_id) {
                 if url.starts_with("inline-svg:") {
-                    let stale = document
-                        .get_node(rustkit_dom::NodeId::new(raw))
-                        .is_some_and(|svg| lctx.inline_svg_key_for(&svg) != *url);
+                    let stale = document.get_node(rustkit_dom::NodeId::new(raw)).is_some_and(|svg| {
+                        if deferred {
+                            if let NodeType::Element { attributes, .. } = &svg.node_type {
+                                if let Some((_, w, h)) = layout_ctx::LayoutCtx::deferred_inline_svg_size(attributes) {
+                                    return url != layout_ctx::DEFERRED_INLINE_SVG_KEY
+                                        || (*natural_width - w).abs() > 0.01
+                                        || (*natural_height - h).abs() > 0.01;
+                                }
+                            }
+                        }
+                        lctx.inline_svg_key_for(&svg) != *url
+                    });
                     if stale {
                         out.push(raw);
                     }
                 }
             }
             for child in &b.children {
-                walk(lctx, child, document, out);
+                walk(lctx, child, document, deferred, out);
             }
         }
         let mut out = Vec::new();
-        walk(self, tree, document, &mut out);
+        walk(self, tree, document, self.defer_inline_svg_parse.get(), &mut out);
         out
     }
 

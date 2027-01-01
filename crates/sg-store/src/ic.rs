@@ -1312,6 +1312,71 @@ impl HeapStore {
         Ok(None)
     }
 
+    /// Fast sequential dense `CreateDataProperty` at `index` on an unexposed plain `Class::Array`
+    /// (`Array.prototype.{map,filter,slice,concat,flat}`). Only handles `index == elems_len` so
+    /// sparse gaps fall back to generic `define_data`.
+    #[inline]
+    pub(crate) fn define_own_dense_element_impl(
+        &self,
+        object: &Cell<Value>,
+        index: u32,
+        value: &Cell<Value>,
+    ) -> Result<bool, OutOfMemory> {
+        let obj = object.get();
+        let val = value.get();
+        let Some(shape_word) = self.heap.shape_of(obj) else { return Ok(false) };
+        if class_of_word(shape_word) != Some(Class::Array)
+            || index >= (i32::MAX as u32) - 1
+            || !self.length_writable(obj)
+        {
+            return Ok(false);
+        }
+        if self
+            .heap
+            .append_dense_element(obj, ELEMENTS_SLOT, index, val, elem_len_of, elem_len_of, Value::int32)
+        {
+            if index >= self.length(obj) {
+                self.set_fixed(obj, A, Value::int32((index + 1) as i32));
+            }
+            return Ok(true);
+        }
+        let Some(id) = sg_object::ShapeId::from_bits(shape_word as u32) else { return Ok(false) };
+        {
+            let shapes = self.shapes.borrow();
+            if shapes.is_dictionary(id) || !shapes.is_extensible(id) {
+                return Ok(false);
+            }
+        }
+        // Only take the dense grow path when `index` is the exact next dense slot.
+        let dense_len = match self.heap.read_slot(obj, ELEMENTS_SLOT) {
+            Some(elems) if elems.kind() == sg_value::Kind::Object => {
+                match self.heap.read_slot(elems, 0).and_then(elem_len_of) {
+                    Some(n) => n,
+                    None => return Ok(false),
+                }
+            }
+            _ => 0,
+        };
+        if index != dense_len {
+            return Ok(false);
+        }
+        let added = {
+            let scope = self.heap.scope();
+            let target = handle(&scope, object.get());
+            let v = handle(&scope, value.get());
+            let shapes = self.shapes.borrow();
+            object::add_element(&scope, &shapes, target, index, v).map_err(oom)?
+        };
+        if added {
+            let live = object.get();
+            if index >= self.length(live) {
+                self.set_fixed(live, A, Value::int32((index + 1) as i32));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Fast `Array.prototype.pop` on a dense non-dictionary `Class::Array` with writable `length`.
     #[inline]
     pub(crate) fn pop_element_impl(&self, object: &Cell<Value>) -> Option<Value> {

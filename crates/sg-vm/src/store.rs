@@ -937,6 +937,17 @@ pub trait Store {
         None
     }
 
+    /// Fast `CreateDataProperty` sequential dense append at `index` on a freshly created
+    /// plain `Class::Array` (e.g. `Array.prototype.{map,filter,slice,concat,flat}`).
+    fn define_own_dense_element(
+        &self,
+        _object: &Cell<Self::V>,
+        _index: u32,
+        _value: &Cell<Self::V>,
+    ) -> Result<bool, OutOfMemory> {
+        Ok(false)
+    }
+
     /// Fast inline-cached property read on a primitive `String` (`IC_STRING_LENGTH` / `IC_STRING_PROTO_DATA`).
     fn ic_get_string(&self, _string: Self::V, _string_proto: Self::V, _ic: PropIc) -> Option<Self::V> {
         None

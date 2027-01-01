@@ -21,6 +21,11 @@ use rustkit_layout::FontLoader;
 
 use crate::{EngineViewId, StyleRecord};
 
+/// Placeholder `BoxType::Image` URL for an inline `<svg>` whose XML serialization
+/// and vector parse were deferred during a non-painting forced read. Starts with
+/// `"inline-svg:"` so painted frames automatically recognize and resolve it.
+pub(crate) const DEFERRED_INLINE_SVG_KEY: &str = "inline-svg:deferred";
+
 pub(crate) struct LayoutCtx {
     /// The decode threads every page's images share, with their counters. The images themselves are each
     /// page's own ([`crate::page_images`]).
@@ -82,6 +87,10 @@ pub(crate) struct LayoutCtx {
     /// `EngineConfig::nested_contexts`, for the build: an `<iframe>` is a
     /// replaced box with a 2px border only with it on.
     pub(crate) nested_contexts: std::cell::Cell<bool>,
+    /// True while running a non-painting forced style or forced layout build:
+    /// inline `<svg>` elements with self-contained `viewBox` or `width`+`height`
+    /// attributes skip XML serialization and `SvgDocument::parse` until a frame paints.
+    pub(crate) defer_inline_svg_parse: Cell<bool>,
 }
 
 impl Default for LayoutCtx {
@@ -101,6 +110,7 @@ impl Default for LayoutCtx {
             svg_paint_styles: RefCell::default(),
             svg_prepass: RefCell::default(),
             nested_contexts: std::cell::Cell::new(false),
+            defer_inline_svg_parse: Cell::new(false),
         }
     }
 }

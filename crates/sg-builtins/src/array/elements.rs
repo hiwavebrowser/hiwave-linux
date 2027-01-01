@@ -122,6 +122,11 @@ impl<'s> Answer<'s> {
         if !self.ours {
             return create_at(cx, self.object, index, value);
         }
+        if let Ok(i) = u32::try_from(index) {
+            if cx.define_own_dense_element(self.object, i, value)? {
+                return Ok(());
+            }
+        }
         let scope = cx.child();
         scope.define(self.object, element(&scope, index)?, value, Attrs::DATA)
     }

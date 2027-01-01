@@ -547,10 +547,18 @@ impl<S: Store> Vm<S> {
                     if let Some(compiled) = self.ensure_compiled(at) {
                         if compiled.fast_callable && this.is_some() == at.f.flags.arrow {
                             let registers = self.store.registers();
-                            let this_ok = !compiled.needs_this_obj || registers[base + 1].get().is_object();
+                            let coerce_global_this = compiled.needs_this_obj
+                                && this.is_none()
+                                && registers[base + 1].get().is_nullish();
+                            let this_ok = !compiled.needs_this_obj
+                                || registers[base + 1].get().is_object()
+                                || coerce_global_this;
                             let end = base + usize::from(compiled.frame_size);
                             let room = end.max(base + NEAR) + RESERVE <= registers.len() && bridge.frames() <= MAX_FRAMES;
                             if this_ok && room {
+                                if coerce_global_this {
+                                    registers[base + 1].set(registers[intrinsic::GLOBAL].get());
+                                }
                                 return self.run_compiled_window(at, compiled, val_regs, this, base, argc, end, bridge);
                             }
                         }

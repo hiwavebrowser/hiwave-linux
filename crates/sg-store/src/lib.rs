@@ -1159,6 +1159,10 @@ impl Store for HeapStore {
     #[inline]
     fn pop_element(&self, object: &Cell<Value>) -> Option<Value> { self.pop_element_impl(object) }
     #[inline]
+    fn define_own_dense_element(&self, object: &Cell<Value>, index: u32, value: &Cell<Value>) -> Result<bool, OutOfMemory> {
+        self.define_own_dense_element_impl(object, index, value)
+    }
+    #[inline]
     fn ic_get_string(&self, string: Value, string_proto: Value, ic: PropIc) -> Option<Value> { self.ic_get_string_impl(string, string_proto, ic) }
     fn ic_plan_string_get(&self, string_proto: Value, key: Key) -> Option<PropIc> { self.ic_plan_string_get_impl(string_proto, key) }
     #[inline]

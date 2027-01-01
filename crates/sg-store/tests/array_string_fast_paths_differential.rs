@@ -227,3 +227,64 @@ fn string_method_ic_hot_mutations_getters_and_gc_stress() {
         "#,
     );
 }
+
+#[test]
+fn array_higher_order_sloppy_this_and_dense_answer_differential() {
+    assert_same(
+        r#"
+        var globalTag = 7;
+        function sloppyCb(x, i) {
+            return (this === globalThis ? globalTag : (typeof this === "object" ? this.bias : -1)) + x + i;
+        }
+        function strictCb(x, i) {
+            "use strict";
+            return (this === undefined ? 100 : (this === null ? 200 : Number(this))) + x + i;
+        }
+        var data = [];
+        for (var i = 0; i < 60; i++) data.push(i);
+
+        // Warm up callbacks across JIT threshold with undefined, null, object, and primitive thisArg.
+        var mUndef = data.map(sloppyCb);
+        var mNull = data.map(sloppyCb, null);
+        var mObj = data.map(sloppyCb, { bias: 50 });
+        var mPrim = data.map(sloppyCb, 3);
+        var mStrict = data.map(strictCb);
+        var mStrictNull = data.map(strictCb, null);
+
+        var filtered = data.filter(function(x) { return (x & 1) === 0; });
+        var sliced = data.slice(10, 20);
+        var concated = sliced.concat([99, 100]);
+        var flat = [[1, 2], [3], [4, 5]].flat();
+        var flatMapped = [1, 2, 3].flatMap(function(x) { return [x, x * 10]; });
+
+        // Sparse array must preserve holes in map.
+        var sparse = new Array(5);
+        sparse[0] = 10;
+        sparse[3] = 30;
+        var mappedSparse = sparse.map(sloppyCb);
+
+        // Custom Symbol.species must bypass plain Answer fast path.
+        class SubArray extends Array {
+            static get [Symbol.species]() { return Array; }
+        }
+        var sub = new SubArray(1, 2, 3);
+        var subMapped = sub.map(function(x) { return x * 2; });
+
+        var sum = 0;
+        data.forEach(function(x) { sum += (this === globalThis ? x : 0); });
+
+        print([
+            mUndef[0], mUndef[59],
+            mNull[0], mNull[59],
+            mObj[0], mObj[59],
+            mPrim[0], mPrim[59],
+            mStrict[0], mStrictNull[0],
+            filtered.length, filtered[0], filtered[filtered.length - 1],
+            sliced.length, concated.length, concated[11],
+            flat.join(","), flatMapped.join(","),
+            mappedSparse.length, (1 in mappedSparse), mappedSparse[0], mappedSparse[3],
+            subMapped.join(","), sum
+        ].join("|"));
+        "#,
+    );
+}

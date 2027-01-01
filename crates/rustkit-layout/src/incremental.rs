@@ -1490,23 +1490,35 @@ fn own_build_inputs_compatible(
     }
 
     if !box_type_eq(box_type, &f.box_type) {
-        let same_control_size = matches!(
-            (box_type, &f.box_type),
+        let same_size_box = match (box_type, &f.box_type) {
             (
                 BoxType::FormControl(crate::FormControlType::Checkbox { .. }),
                 BoxType::FormControl(crate::FormControlType::Checkbox { .. }),
-            ) | (
-                BoxType::FormControl(crate::FormControlType::Radio { .. }),
-                BoxType::FormControl(crate::FormControlType::Radio { .. }),
-            )
-        ) && match (box_type, &f.box_type) {
+            ) => true,
             (
                 BoxType::FormControl(crate::FormControlType::Radio { name: a, .. }),
                 BoxType::FormControl(crate::FormControlType::Radio { name: b, .. }),
             ) => a == b,
-            _ => true,
+            (
+                BoxType::Image {
+                    url: u1,
+                    natural_width: w1,
+                    natural_height: h1,
+                },
+                BoxType::Image {
+                    url: u2,
+                    natural_width: w2,
+                    natural_height: h2,
+                },
+            ) => {
+                u1.starts_with("inline-svg:")
+                    && u2.starts_with("inline-svg:")
+                    && w1 == w2
+                    && h1 == h2
+            }
+            _ => false,
         };
-        if !same_control_size {
+        if !same_size_box {
             return Err("box_type");
         }
         summary.control_updates += 1;

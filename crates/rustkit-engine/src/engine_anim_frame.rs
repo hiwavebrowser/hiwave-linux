@@ -547,12 +547,56 @@ impl Engine {
         document: &Rc<Document>,
         bounds: (f32, f32),
     ) -> Option<forced_reuse::ForcedTree> {
-        let candidate = forced?;
+        let mut candidate = forced?;
         let building = self.build_view(id);
         let view = self.views.get(&id)?;
         let outcome = candidate.reuse_outcome(&self.lctx, &view.lay, document, &building, bounds);
-        forced_reuse::note(outcome);
-        (outcome == "hit").then_some(candidate)
+        if outcome != "hit" {
+            forced_reuse::note(outcome);
+            return None;
+        }
+        if candidate.svg_deferred && document.has_svg() {
+            let _svg = relayout_cause::time_stage(relayout_cause::Stage::Svg);
+            self.cache_svg_paint_styles(document, id, Some(bounds));
+            self.lctx.cache_inline_svgs(document, Some(&view.lay));
+            fn resolve(lctx: &layout_ctx::LayoutCtx, b: &mut LayoutBox, document: &Document) -> bool {
+                if let (BoxType::Image { url, natural_width, natural_height }, Some(raw)) = (&mut b.box_type, b.node_id) {
+                    if url == layout_ctx::DEFERRED_INLINE_SVG_KEY {
+                        let Some(svg_node) = document.get_node(NodeId::new(raw)) else {
+                            return false;
+                        };
+                        let key = lctx.inline_svg_key_for(&svg_node);
+                        let cache = lctx.svg_cache.borrow();
+                        let Some(svg_doc) = cache.get(&key) else {
+                            return false;
+                        };
+                        let (exp_w, exp_h) = match svg_doc.view_box.filter(|vb| vb.width > 0.0 && vb.height > 0.0) {
+                            Some(vb) => (vb.width, vb.height),
+                            None => {
+                                let attr_px = |name: &str| {
+                                    svg_node
+                                        .get_attribute(name)
+                                        .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                                };
+                                svg_doc.get_size(attr_px("width").unwrap_or(300.0), attr_px("height").unwrap_or(150.0))
+                            }
+                        };
+                        if (*natural_width - exp_w).abs() > 0.01 || (*natural_height - exp_h).abs() > 0.01 {
+                            return false;
+                        }
+                        *url = key;
+                    }
+                }
+                b.children.iter_mut().all(|c| resolve(lctx, c, document))
+            }
+            if !resolve(&self.lctx, Rc::make_mut(&mut candidate.tree), document) {
+                forced_reuse::note("miss:svg_deferred_mismatch");
+                return None;
+            }
+            candidate.svg_deferred = false;
+        }
+        forced_reuse::note("hit");
+        Some(candidate)
     }
 
     pub(crate) fn relayout_uncounted(&mut self, id: EngineViewId) -> Result<bool, EngineError> {
