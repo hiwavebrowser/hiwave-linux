@@ -60,6 +60,11 @@ impl Engine {
             None => PendingCauses::default(),
         };
         if causes.is_empty() {
+            // Explicit unattributed `Engine::relayout(id)` asks for a fresh full layout
+            // (e.g. layout-cost benchmarks/tests), not an abspos/paint patch of `last_laid`.
+            if let Some(view) = self.views.get(&id) {
+                view.lay.last_laid.borrow_mut().take();
+            }
             causes.note(RelayoutCause::Other("unattributed"));
         }
         rustkit_flight::fr_event!(RelayoutStart, id.0, causes.counts.iter().count(), causes.counts.iter().next().map_or("", |(kind, _)| kind));
