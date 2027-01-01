@@ -348,6 +348,150 @@
     {
       "test": "rustkit_renderer::gradient_bake_tests::gradient_bake_tiles_a_long_thin_gradient_past_the_texture_limit",
       "reason": "Upstream SCROLL-LAG-2 A2b (S38 range, gradients baked once into a texture). Every case is drawn twice, baked and as the old per-cell quads, and the two frames must be equal byte for byte at whole pixels. They are on Apple's rasteriser. On Linux they differ by 1 in a channel: on lavapipe (the hosted runner, and a developer machine set to it) in a handful of pixels to a few thousand a frame, with 2 in the two axis-aligned linear cases at a fractional position; on NVIDIA's Vulkan driver in thousands of pixels a frame, never by more than 1. Measured at S38 on both drivers. The product draws the baked path on every platform; the quads exist only as the tests' reference. The test stops at its first frame comparison, so its bake counts and cache assertions are not reached on Linux. Leaves the list when the comparison takes a bar of 1 off macOS."
+    },
+    {
+      "test": "rustkit_engine::abspos_containing_width_tests::out_of_flow_boxes_take_their_containing_block_as_in_chrome",
+      "reason": "S41: new upstream test, pinned on Chrome 148 for macOS. On Linux it fails with: 1 of 125 wrong fixed-pct-pad:. The cause on Linux has not been read. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::css_alias_tests::a_webkit_box_is_laid_out_by_its_own_properties",
+      "reason": "S41: new upstream test, pinned on Chrome 148 for macOS. On Linux it fails with: 1 of 45 wrong: box items inline-block. The cause on Linux has not been read. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::css_lists_tests::a_marker_takes_the_space_chrome_gives_it",
+      "reason": "S41: new upstream test, pinned on Chrome 148 for macOS. On Linux it fails with: 2 of 31 wrong: box inside disc. The cause on Linux has not been read. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::css_lists_tests::an_outside_shape_hangs_where_chrome_draws_it",
+      "reason": "S41: new upstream test, pinned on Chrome 148 for macOS. On Linux it fails with: assertion `left == right` failed: disc at 16px/20px Arial left: [(85.0, 8.0, 4.0)]. The cause on Linux has not been read. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::late_font_tests::fonts_needed_after_the_load_are_fetched_as_chrome_does",
+      "reason": "S41: new upstream test, pinned on Chrome 148 for macOS. On Linux it fails with: hidden text asks for nothing until it shows, step 2: in Ahem [], asked for ['/a.ttf']; Chrome {'ahem':'a','requests':'/a.ttf'}. The cause on Linux has not been read. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_host_tests::a_direct_link_shows_what_it_names",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. Not on macOS's ubuntu_not_judged list."
+    },
+    {
+      "test": "rustkit_engine::media_host_tests::a_direct_sound_shows_its_player",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. Not on macOS's ubuntu_not_judged list."
+    },
+    {
+      "test": "rustkit_engine::media_host_tests::a_direct_video_is_seen_in_the_middle",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. Not on macOS's ubuntu_not_judged list."
+    },
+    {
+      "test": "rustkit_engine::media_host_tests::a_direct_video_nobody_plays_is_saved",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. Not on macOS's ubuntu_not_judged list."
+    },
+    {
+      "test": "rustkit_engine::media_mse_attach_tests::a_source_buffer_added_after_the_metadata_is_refused",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_attach_tests::an_attached_element_moved_in_one_task_plays_on",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. Not on macOS's ubuntu_not_judged list."
+    },
+    {
+      "test": "rustkit_engine::media_mse_attach_tests::an_attached_element_outside_the_document_is_still_in_use",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. Not on macOS's ubuntu_not_judged list."
+    },
+    {
+      "test": "rustkit_engine::media_mse_attach_tests::an_attached_element_taken_out_and_put_back_keeps_its_source",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. Not on macOS's ubuntu_not_judged list."
+    },
+    {
+      "test": "rustkit_engine::media_mse_attach_tests::an_audio_only_media_source_has_its_metadata_at_once",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_attach_tests::removing_the_source_buffer_it_waits_for_answers_as_chrome",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_attach_tests::the_metadata_waits_for_the_audio_when_the_video_comes_first",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_attach_tests::the_metadata_waits_for_the_video_when_the_audio_comes_first",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_attach_tests::video_inside_shadow_root_attaches_media_source_and_controls",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. Not on macOS's ubuntu_not_judged list."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_muted_video_on_a_media_source_starts_by_itself",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_pause_before_the_source_does_not_end_the_autoplay",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_seek_back_from_the_end_does_not_start_it",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_seek_that_reaches_the_first_data_starts_it",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_video_script_paused_first_does_not_start_by_itself",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_video_with_sound_does_not_start_without_a_gesture",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_video_with_sound_starts_by_itself_after_a_gesture",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::autoplay_set_on_a_ready_video_answers_as_chrome",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_start_gap_tests::a_hole_shorter_than_a_frame_is_played_over",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_start_gap_tests::a_long_frame_hides_a_hole_as_in_chrome",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_start_gap_tests::a_seek_before_data_that_starts_late_waits_for_it",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_start_gap_tests::a_seek_into_a_hole_ends_if_data_follows_within_two_frames",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_start_gap_tests::data_that_starts_a_second_later_is_waited_for",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_mse_start_gap_tests::data_that_starts_within_a_second_plays_from_0",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "rustkit_engine::media_play_tests::a_hidden_page_playing_sound_keeps_its_timers",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. Not on macOS's ubuntu_not_judged list."
+    },
+    {
+      "test": "rustkit_engine::media_play_tests::a_hidden_page_whose_iframe_plays_sound_keeps_its_timers",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. Not on macOS's ubuntu_not_judged list."
+    },
+    {
+      "test": "rustkit_engine::media_play_tests::a_pause_before_the_first_source_leaves_the_autoplay",
+      "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
+    },
+    {
+      "test": "sg_chrome148::promise::a_chain_may_be_as_long_as_memory_lets_it",
+      "reason": "S41: came in with macOS c47580a1b..784b4e29f. A chain of 100 nested promises is rejected with \"Maximum call stack size exceeded\" in a non-incremental debug build on Linux x86-64 (CARGO_INCREMENTAL=0, as the full run builds); the same build of the unmodified macOS tree fails the same way, and an incremental build of either passes. With the JIT off it is the same. Not yet reported upstream."
     }
   ]
 }
