@@ -122,3 +122,52 @@ fn an_extra_layer_below_a_shadowing_layer_is_equal() {
     let c = CustomProperties::from_map([("--x".to_string(), "2".to_string())].into());
     assert!(a != c);
 }
+
+#[test]
+fn differs_only_in_paint_or_visual_skips_custom_properties_and_matches_mask_semantics() {
+    let mut a = ComputedStyle::default();
+    a.custom_properties = Arc::new(build_chain());
+    let mut b = a.clone();
+    // Different custom-property map shape AND different values must be skipped without merging.
+    b.custom_properties = Arc::new(CustomProperties::from_map(
+        [("--other".to_string(), "999px".to_string())].into(),
+    ));
+    b.color = Color::new(10, 20, 30, 1.0);
+    b.background_color = Color::new(40, 50, 60, 1.0);
+    b.opacity = 0.5;
+    b.z_index = 9;
+    b.z_index_declared = true;
+    b.transform = TransformList {
+        ops: vec![TransformOp::Rotate(45.0)],
+    };
+    b.visibility = Visibility::Hidden;
+
+    let before = merges();
+    assert!(a.differs_only_in_paint_or_visual(&b));
+    assert!(b.differs_only_in_paint_or_visual(&a));
+    assert_eq!(
+        merges() - before,
+        0,
+        "differs_only_in_paint_or_visual must not inspect or merge custom_properties"
+    );
+
+    // visibility: collapse affects table layout and must return false.
+    let mut c = a.clone();
+    c.visibility = Visibility::Collapse;
+    assert!(!a.differs_only_in_paint_or_visual(&c));
+    assert!(!c.differs_only_in_paint_or_visual(&a));
+
+    // Layout-affecting property must return false.
+    let mut d = b.clone();
+    d.height = Length::Px(123.0);
+    assert!(!a.differs_only_in_paint_or_visual(&d));
+
+    // scrollbar-color presence toggle under scrollbar-width: auto affects bar thickness.
+    let mut e = a.clone();
+    e.scrollbar_color = Some((Color::BLACK, Color::WHITE));
+    assert!(!a.differs_only_in_paint_or_visual(&e));
+    e.scrollbar_width = ScrollbarWidth::Thin;
+    let mut f = a.clone();
+    f.scrollbar_width = ScrollbarWidth::Thin;
+    assert!(f.differs_only_in_paint_or_visual(&e));
+}

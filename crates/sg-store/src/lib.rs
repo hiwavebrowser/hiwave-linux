@@ -1153,6 +1153,19 @@ impl Store for HeapStore {
     #[inline]
     fn ic_set_elem(&self, object: Value, index: u32, value: Value) -> bool { self.ic_set_elem_impl(object, index, value) }
     #[inline]
+    fn ic_append_elem(&self, object: Value, index: u32, value: Value) -> bool { self.ic_append_elem_impl(object, index, value) }
+    #[inline]
+    fn push_element(&self, object: &Cell<Value>, value: &Cell<Value>) -> Result<Option<u32>, OutOfMemory> { self.push_element_impl(object, value) }
+    #[inline]
+    fn pop_element(&self, object: &Cell<Value>) -> Option<Value> { self.pop_element_impl(object) }
+    #[inline]
+    fn define_own_dense_element(&self, object: &Cell<Value>, index: u32, value: &Cell<Value>) -> Result<bool, OutOfMemory> {
+        self.define_own_dense_element_impl(object, index, value)
+    }
+    #[inline]
+    fn ic_get_string(&self, string: Value, string_proto: Value, ic: PropIc) -> Option<Value> { self.ic_get_string_impl(string, string_proto, ic) }
+    fn ic_plan_string_get(&self, string_proto: Value, key: Key) -> Option<PropIc> { self.ic_plan_string_get_impl(string_proto, key) }
+    #[inline]
     fn ic_get_typed_elem(&self, object: Value, index: u32) -> Option<Value> { self.ic_get_typed_elem_impl(object, index) }
     #[inline]
     fn ic_set_typed_elem(&self, object: Value, index: u32, value: Value) -> bool { self.ic_set_typed_elem_impl(object, index, value) }

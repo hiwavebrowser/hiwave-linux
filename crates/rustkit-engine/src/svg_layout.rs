@@ -1042,6 +1042,54 @@ impl Engine {
 }
 
 impl layout_ctx::LayoutCtx {
+    /// Intrinsic `(view_box, natural_width, natural_height)` derivable directly
+    /// from an inline `<svg>` element's own `viewBox` / `width` / `height`
+    /// attributes without serializing or parsing its subtree. Returns `None` if
+    /// `<svg>` lacks both a valid `viewBox` and explicit numeric `width`+`height`
+    /// (e.g., an unsized `<svg><use href="#icon"/></svg>` whose `viewBox` may
+    /// come from a referenced `<symbol>`).
+    pub(crate) fn deferred_inline_svg_size(
+        attributes: &rustkit_dom::AttrMap,
+    ) -> Option<(Option<rustkit_svg::ViewBox>, f32, f32)> {
+        let attr_px = |name: &str| {
+            attributes
+                .get(name)
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        };
+        let ratio = attributes
+            .get("viewbox")
+            .and_then(|v| rustkit_svg::ViewBox::parse(v))
+            .filter(|vb| vb.width > 0.0 && vb.height > 0.0);
+        if let Some(vb) = ratio {
+            return Some((Some(vb), vb.width, vb.height));
+        }
+        let (Some(w), Some(h)) = (attr_px("width"), attr_px("height")) else {
+            return None;
+        };
+        Some((None, w, h))
+    }
+
+    /// Parse a single inline `<svg>` subtree on demand into `svg_cache`.
+    pub(crate) fn cache_inline_svg_one(&self, svg_el: &Rc<Node>) {
+        let key = self.inline_svg_key_for(svg_el);
+        if self.svg_cache.borrow().contains_key(&key) || self.svg_prepass.borrow().failed.contains(&key) {
+            return;
+        }
+        let paint = self.svg_paint_styles.borrow().clone();
+        let parts = self.svg_prepass.borrow_mut().parts(svg_el);
+        let xml = Engine::inline_svg_markup_from_parts(&parts, &paint);
+        match rustkit_svg::SvgDocument::parse(&xml) {
+            Ok(doc) => {
+                self.svg_cache.borrow_mut().insert(key, doc);
+            }
+            Err(e) => {
+                debug!(?e, "Inline SVG failed to parse; box stays unpainted");
+                self.svg_prepass.borrow_mut().failed.insert(key);
+            }
+        }
+    }
+
     /// Parse every inline `<svg>` subtree in the document into svg_cache so
     /// the box build (which runs with `&self`) can size them and the
     /// display-list splice can paint them. Runs per relayout; already-cached
@@ -1235,8 +1283,14 @@ impl Engine {
     /// stand-in rasterizer drew only solid `<rect>`s (bing's gradient logo
     /// painted nothing). A data: url needs no request, so this runs at the
     /// splice: the first layout paints it, and so does any later one.
-    pub(crate) fn cache_data_svg(&self, url: &str) {
-        if !url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) || self.lctx.svg_cache.borrow().contains_key(url) {
+    pub(crate) fn cache_data_svg(&self, url: &str, for_img: bool) {
+        if !url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+            return;
+        }
+        if self.lctx.svg_cache.borrow().contains_key(url) {
+            if for_img && self.lctx.svg_bg_only.borrow_mut().remove(url) {
+                self.lctx.svg_images.set(self.lctx.svg_images.get() + 1);
+            }
             return;
         }
         let Ok((media_type, body)) = rustkit_net::decode_data_url(url) else {
@@ -1258,9 +1312,18 @@ impl Engine {
                 let mut cache = self.lctx.svg_cache.borrow_mut();
                 if cache.len() >= 512 {
                     cache.retain(|k, _| !k.starts_with("data:"));
+                    self.lctx.svg_bg_only.borrow_mut().clear();
                 }
                 cache.insert(url.to_string(), doc);
-                self.lctx.svg_images.set(self.lctx.svg_images.get() + 1);
+                // Only `<img>` boxes derive natural layout dimensions from `svg_cache`.
+                // CSS `background-image`/`mask-image` data: SVGs never change any `<img>`
+                // natural size and must not invalidate `script_unlaid`.
+                if for_img {
+                    self.lctx.svg_bg_only.borrow_mut().remove(url);
+                    self.lctx.svg_images.set(self.lctx.svg_images.get() + 1);
+                } else {
+                    self.lctx.svg_bg_only.borrow_mut().insert(url.to_string());
+                }
             }
             Err(e) => {
                 debug!(?e, "data: SVG image failed to parse; left to the raster lane");

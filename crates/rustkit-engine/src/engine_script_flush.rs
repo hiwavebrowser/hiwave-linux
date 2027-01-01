@@ -671,10 +671,11 @@ impl Engine {
                 lctx.cache_svg_paint_styles(&document, Some(&lay), &sheets, &owners, javascript_enabled, building.viewport);
                 lctx.svg_paint_transitions(&lay, &document);
                 lctx.note_svg_paint(&lay, &document);
-                lctx.cache_inline_svgs(&document, Some(&lay));
+                let _defer_svg = FlagGuard::set(&lctx.defer_inline_svg_parse);
                 let memo_aside = StyleMemoAside::take();
                 let styled = lctx.style_document(building.for_build(), &document, &sheets, javascript_enabled);
                 drop(memo_aside);
+                drop(_defer_svg);
                 baseline.restore(&lay);
                 let root_element = document.document_element().map(|e| e.id.raw());
                 debug!(
@@ -734,7 +735,7 @@ impl Engine {
             lctx.cache_svg_paint_styles(&document, Some(&lay), &sheets, &owners, javascript_enabled, building.viewport);
             lctx.svg_paint_transitions(&lay, &document);
             lctx.note_svg_paint(&lay, &document);
-            lctx.cache_inline_svgs(&document, Some(&lay));
+            let _defer_svg = FlagGuard::set(&lctx.defer_inline_svg_parse);
             // The load's style memo replays cascades recorded before script
             // wrote: this build neither replays nor records. The memo goes
             // back when the guard drops, also if the build unwinds.
@@ -933,6 +934,10 @@ impl Engine {
             }
             let build_as = building.for_build();
             let unsettled_before = (lay.container_unsettled.get(), lay.scrollbars_unsettled.get());
+            // Drop stale handles to the previous forced layout before rebuilding so
+            // `last_laid` can mutate in place when it is the sole remaining owner.
+            lay.forced_tree.borrow_mut().take();
+            lay.forced_laid.borrow_mut().take();
             let built = lctx.lay_out_document(
                 build_as.clone(),
                 None,
@@ -941,6 +946,7 @@ impl Engine {
                 javascript_enabled,
                 bounds,
             );
+            drop(_defer_svg);
             drop(keep_tree);
             let numbering = lay.forced_numbering.borrow_mut().take();
             let measured = numbering.as_ref().and_then(|n| n.measured);
@@ -992,10 +998,16 @@ impl Engine {
                         None
                     },
                 );
-                let tree = forced_reuse::ForcedTree { tree: built.clone(), stamp, max_scroll_y: max_scroll.1, unchanged_paint: false };
+                let tree = forced_reuse::ForcedTree {
+                    tree: built.clone(),
+                    stamp,
+                    max_scroll_y: max_scroll.1,
+                    unchanged_paint: false,
+                    svg_deferred: document.has_svg(),
+                };
                 (tree, lay.script_unlaid_serial.get())
             });
-            incremental_layout::adopt(&lay, &built);
+            incremental_layout::adopt_forced(&lay, &built);
             // FORCED-LAYOUT-REUSE: the end-of-task relayout paints this tree when nothing this
             // build read has changed by then (`forced_reuse`).
             *lay.forced_tree.borrow_mut() = forced_reuse::keeps_end_of_task_tree().then(|| {
@@ -1014,7 +1026,13 @@ impl Engine {
                         stamp: stamp.clone(), spans: numbers.current, layout: Rc::downgrade(&built),
                     });
                 }
-                forced_reuse::ForcedTree { tree: built.clone(), stamp, max_scroll_y: max_scroll.1, unchanged_paint }
+                forced_reuse::ForcedTree {
+                    tree: built.clone(),
+                    stamp,
+                    max_scroll_y: max_scroll.1,
+                    unchanged_paint,
+                    svg_deferred: document.has_svg(),
+                }
             });
             let stages = relayout_cause::stage_ms_so_far();
             let cost = ForcedBuildCost {

@@ -1347,3 +1347,135 @@ fn svg_content_read_after_a_quiet_spell_follows_a_restyle() {
         "the path's colour before and after the svg's colour write"
     );
 }
+
+/// Phase 4: TodoMVC Complex-DOM pattern — `.value` writes, `.checked` toggles
+/// with `:checked + label` and `:checked` CSS `background-image: url("data:image/svg+xml,...")`,
+/// followed by deletion — must keep retained styles and splice on every frame
+/// without false `image_generation` misses, and match full builds under `BoxesVerify`.
+#[test]
+fn form_value_checked_and_data_svg_background_splice_without_full_rebuilds() {
+    let data_svg = "data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%2720%27%20height%3D%2720%27%3E%3Ccircle%20cx%3D%2710%27%20cy%3D%2710%27%20r%3D%278%27%20fill%3D%27green%27%2F%3E%3C%2Fsvg%3E";
+    let css = format!(
+        ".toggle {{ width: 20px; height: 20px; }} \
+         .toggle:checked + label {{ color: rgb(0, 128, 0); background-image: url(\"{data_svg}\"); }} \
+         .filler {{ height: 4px; }}"
+    );
+    let fillers: String = (0..120).map(|i| format!("<div class=filler>{i}</div>")).collect();
+    let html = format!(
+        "<!doctype html><style>{css}</style><body>\
+         <input id=entry type=text placeholder='todo'>\
+         <ul id=list></ul>{fillers}</body>"
+    );
+
+    for mode in [RetainedStyles::BoxesVerify, RetainedStyles::Boxes] {
+        set_retained_styles_for_test(Some(mode));
+        let (mut engine, view, _server) = load(&html);
+        // Warm up retained styles + kept box tree with an initial frame.
+        engine.execute_script(view, "document.getElementById('entry').value = 'warm';").unwrap();
+        frame(&mut engine, view);
+        let (mismatches_before, splices_before) = (splice_mismatches_for_test(), splices_for_test().0);
+
+        // Step 1: Adding items (form .value writes + DOM append + clear .value).
+        engine
+            .execute_script(
+                view,
+                "var e = document.getElementById('entry'), l = document.getElementById('list'); \
+                 for (var i = 0; i < 3; i++) { \
+                   e.value = 'item ' + i; \
+                   var li = document.createElement('li'); \
+                   li.innerHTML = '<input class=toggle type=checkbox><label>item ' + i + '</label>'; \
+                   l.appendChild(li); \
+                   e.value = ''; \
+                 }",
+            )
+            .unwrap();
+        frame(&mut engine, view);
+
+        // Step 2: Completing items (.checked writes triggering :checked + label & data:image/svg+xml bg).
+        engine
+            .execute_script(
+                view,
+                "var boxes = document.querySelectorAll('.toggle'); \
+                 for (var i = 0; i < boxes.length; i++) boxes[i].checked = true;",
+            )
+            .unwrap();
+        frame(&mut engine, view);
+        let checked_color = engine
+            .execute_script(view, "getComputedStyle(document.querySelector('#list label')).color")
+            .unwrap();
+        assert_eq!(checked_color, "String(\"rgb(0, 128, 0)\")");
+
+        // Step 3: Deleting items after data:image/svg+xml background was cached in step 2.
+        engine
+            .execute_script(view, "document.getElementById('list').innerHTML = '';")
+            .unwrap();
+        frame(&mut engine, view);
+
+        let (mismatches, spliced) = (
+            splice_mismatches_for_test() - mismatches_before,
+            splices_for_test().0 - splices_before,
+        );
+        let miss = splices_for_test().1;
+        set_retained_styles_for_test(None);
+        assert_eq!(mismatches, 0, "mode {mode:?} splice differed from full build");
+        assert!(
+            spliced >= 3,
+            "mode {mode:?}: expected all 3 TodoMVC steps (add, check+data-svg-bg, delete) to splice, got {spliced} (last miss {miss:?})"
+        );
+    }
+}
+
+/// Negative control: checking radio B unchecks radio A in the same group without
+/// logging a `FormValue` mutation on radio A. Retained styles must fall back cleanly
+/// and match a full build with zero mismatches under `BoxesVerify`.
+#[test]
+fn radio_group_uncheck_falls_back_cleanly_under_boxes_verify() {
+    let html = "<!doctype html><style>\
+        input:checked + label { color: rgb(255, 0, 0); }\
+        label { color: rgb(0, 0, 0); }\
+        </style><body>\
+        <input id=r1 type=radio name=g checked><label id=l1>one</label>\
+        <input id=r2 type=radio name=g><label id=l2>two</label>\
+        </body>";
+    set_retained_styles_for_test(Some(RetainedStyles::BoxesVerify));
+    let (mut engine, view, _server) = load(html);
+    let mismatches_before = splice_mismatches_for_test();
+    engine.execute_script(view, "document.getElementById('r1').checked = true;").unwrap();
+    frame(&mut engine, view);
+    engine.execute_script(view, "document.getElementById('r2').click();").unwrap();
+    frame(&mut engine, view);
+    let l1 = engine
+        .execute_script(view, "getComputedStyle(document.getElementById('l1')).color")
+        .unwrap();
+    let l2 = engine
+        .execute_script(view, "getComputedStyle(document.getElementById('l2')).color")
+        .unwrap();
+    let mismatches = splice_mismatches_for_test() - mismatches_before;
+    set_retained_styles_for_test(None);
+    assert_eq!(mismatches, 0, "radio group toggle mismatched full build");
+    assert_eq!(l1, "String(\"rgb(0, 0, 0)\")");
+    assert_eq!(l2, "String(\"rgb(255, 0, 0)\")");
+}
+
+/// Negative control: an `<img src="data:image/svg+xml,...">` still bumps `svg_images`
+/// on first paint even if a CSS `background-image` used the exact same `data:` URL first.
+#[test]
+fn data_svg_img_still_bumps_image_generation_after_same_bg_svg() {
+    let data_svg = "data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%2780%27%20height%3D%2740%27%3E%3Crect%20width%3D%2780%27%20height%3D%2740%27%20fill%3D%27blue%27%2F%3E%3C%2Fsvg%3E";
+    let html = format!(
+        "<!doctype html><style>#bg {{ width: 20px; height: 20px; background-image: url(\"{data_svg}\"); }}</style>\
+         <body><div id=bg></div><img id=im src=\"{data_svg}\"></body>"
+    );
+    set_retained_styles_for_test(Some(RetainedStyles::BoxesVerify));
+    let (mut engine, view, _server) = load(&html);
+    let mismatches_before = splice_mismatches_for_test();
+    engine.execute_script(view, "document.getElementById('bg').style.width = '30px';").unwrap();
+    frame(&mut engine, view);
+    let dims = engine
+        .execute_script(view, "var r = document.getElementById('im').getBoundingClientRect(); Math.round(r.width) + 'x' + Math.round(r.height)")
+        .unwrap();
+    let mismatches = splice_mismatches_for_test() - mismatches_before;
+    set_retained_styles_for_test(None);
+    assert_eq!(mismatches, 0);
+    assert_eq!(dims, "String(\"80x40\")");
+}

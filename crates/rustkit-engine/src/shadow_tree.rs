@@ -186,6 +186,25 @@ impl TreeStyle {
     }
 }
 
+impl ViewTreeStyles {
+    /// Whether any known shadow tree's invalidation index satisfies `pred`
+    /// (conservatively true if shadow trees were evicted or lack an index).
+    pub(crate) fn any_invalidation(
+        &self,
+        pred: impl Fn(&crate::restyle_invalidation::InvalidationIndex) -> bool,
+    ) -> bool {
+        if self.lost {
+            return true;
+        }
+        self.by_root.values().any(|(_, ts)| {
+            ts.index
+                .get()
+                .map_or(true, |ix| pred(&ix.reads.invalidation))
+                || pred(&ts.reach_index())
+        })
+    }
+}
+
 impl crate::restyle_invalidation::TreeIndexes for ViewTreeStyles {
     fn inner(&self, root: &Rc<Node>) -> Option<Rc<crate::RuleIndex>> {
         self.by_root.get(&root.id.raw())?.1.index.get().cloned()

@@ -42,6 +42,8 @@ pub const IC_PROTO_MISSING: u8 = 10;
 pub const IC_KEYED_OWN_INLINE: u8 = 11;
 pub const IC_KEYED_OWN_OVERFLOW: u8 = 12;
 pub const IC_ELEM_TYPED: u8 = 13;
+pub const IC_STRING_PROTO_DATA: u8 = 14;
+pub const IC_STRING_LENGTH: u8 = 15;
 
 /// Inline-cache flag bits for [`PropIc::flags`].
 pub const IC_FLAG_OVERFLOW: u8 = 1;
@@ -332,6 +334,8 @@ pub struct JitCtx {
     pub calls: u64,
     pub nursery_start: u64,
     pub nursery_end: u64,
+    /// Raw NaN-boxed bits of the active realm's `String.prototype` (kept fresh by `sync_after_gc`).
+    pub string_proto: u64,
     pub exit_kind: u32,
     pub exit_pc: u32,
     pub return_value: u64,
@@ -466,6 +470,10 @@ pub trait JitHost {
     /// Returns current active nursery `[start, end)` after any helper that may have triggered GC,
     /// and synchronizes any VM-wide inline-cache epochs if shapes were swept.
     fn jit_nursery_range(&self) -> (u64, u64);
+    /// Returns raw NaN-boxed bits of the active realm's `String.prototype` (refreshed after GC).
+    fn jit_string_proto(&self) -> u64 {
+        Value::undefined().bits()
+    }
 }
 
 /// Compiles `func` into native machine code inside `arena`, returning `None` if the function
@@ -542,6 +550,7 @@ pub fn execute<H: JitHost>(
         calls: 0,
         nursery_start: nursery_range.0,
         nursery_end: nursery_range.1,
+        string_proto: host.jit_string_proto(),
         exit_kind: EXIT_RETURN,
         exit_pc: 0,
         return_value: Value::undefined().bits(),

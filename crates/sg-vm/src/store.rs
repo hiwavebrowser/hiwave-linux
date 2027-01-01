@@ -544,7 +544,7 @@ pub use sg_jit::{
     CallIc, CallIcSlot, PropIc, PropIcSlot, CALL_IC_LEXICAL, CALL_IC_NEEDS_THIS_OBJ, IC_ARRAY_LENGTH, IC_ELEM_DENSE,
     IC_ELEM_TYPED, IC_EMPTY, IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW,
     IC_OWN_INLINE, IC_OWN_OVERFLOW, IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER,
-    IC_TRANSITION_INLINE, IC_TRANSITION_OVERFLOW,
+    IC_STRING_LENGTH, IC_STRING_PROTO_DATA, IC_TRANSITION_INLINE, IC_TRANSITION_OVERFLOW,
 };
 
 /// The most bytes a store lets one buffer have. A program can see where that ends, so it is the same in every store.
@@ -920,6 +920,42 @@ pub trait Store {
     /// Fast in-place dense element overwrite for `object[index] = value` on plain `Array`/`Ordinary` objects (and numeric TypedArrays).
     fn ic_set_elem(&self, _object: Self::V, _index: u32, _value: Self::V) -> bool {
         false
+    }
+
+    /// Fast in-capacity append for `array[array.length] = value` on a clean dense `Class::Array`.
+    fn ic_append_elem(&self, _object: Self::V, _index: u32, _value: Self::V) -> bool {
+        false
+    }
+
+    /// Fast single-element `Array.prototype.push` on a clean dense `Class::Array`; returns `Some(new_len)`.
+    fn push_element(&self, _object: &Cell<Self::V>, _value: &Cell<Self::V>) -> Result<Option<u32>, OutOfMemory> {
+        Ok(None)
+    }
+
+    /// Fast `Array.prototype.pop` on a dense non-dictionary `Class::Array` with writable `length`.
+    fn pop_element(&self, _object: &Cell<Self::V>) -> Option<Self::V> {
+        None
+    }
+
+    /// Fast `CreateDataProperty` sequential dense append at `index` on a freshly created
+    /// plain `Class::Array` (e.g. `Array.prototype.{map,filter,slice,concat,flat}`).
+    fn define_own_dense_element(
+        &self,
+        _object: &Cell<Self::V>,
+        _index: u32,
+        _value: &Cell<Self::V>,
+    ) -> Result<bool, OutOfMemory> {
+        Ok(false)
+    }
+
+    /// Fast inline-cached property read on a primitive `String` (`IC_STRING_LENGTH` / `IC_STRING_PROTO_DATA`).
+    fn ic_get_string(&self, _string: Self::V, _string_proto: Self::V, _ic: PropIc) -> Option<Self::V> {
+        None
+    }
+
+    /// Plans an inline cache entry for reading `key` on a primitive `String` (`length` or `String.prototype`/`Object.prototype` data property).
+    fn ic_plan_string_get(&self, _string_proto: Self::V, _key: Key) -> Option<PropIc> {
+        None
     }
 
     /// Fast guarded typed-array indexed read for `IC_ELEM_TYPED`. Returns `None` to fall back to generic dispatch.

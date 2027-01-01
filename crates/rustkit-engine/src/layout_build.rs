@@ -680,23 +680,32 @@ impl layout_ctx::LayoutCtx {
     /// The kept tree's inline svgs (`Image` boxes keyed `inline-svg:`) whose key is not their
     /// styled markup's now (`inline_svg_key_for`, through the pre-pass memo).
     pub(crate) fn stale_inline_svgs(&self, tree: &LayoutBox, document: &Document) -> Vec<usize> {
-        fn walk(lctx: &layout_ctx::LayoutCtx, b: &LayoutBox, document: &Document, out: &mut Vec<usize>) {
-            if let (BoxType::Image { url, .. }, Some(raw)) = (&b.box_type, b.node_id) {
+        fn walk(lctx: &layout_ctx::LayoutCtx, b: &LayoutBox, document: &Document, deferred: bool, out: &mut Vec<usize>) {
+            if let (BoxType::Image { url, natural_width, natural_height }, Some(raw)) = (&b.box_type, b.node_id) {
                 if url.starts_with("inline-svg:") {
-                    let stale = document
-                        .get_node(rustkit_dom::NodeId::new(raw))
-                        .is_some_and(|svg| lctx.inline_svg_key_for(&svg) != *url);
+                    let stale = document.get_node(rustkit_dom::NodeId::new(raw)).is_some_and(|svg| {
+                        if deferred {
+                            if let NodeType::Element { attributes, .. } = &svg.node_type {
+                                if let Some((_, w, h)) = layout_ctx::LayoutCtx::deferred_inline_svg_size(attributes) {
+                                    return url != layout_ctx::DEFERRED_INLINE_SVG_KEY
+                                        || (*natural_width - w).abs() > 0.01
+                                        || (*natural_height - h).abs() > 0.01;
+                                }
+                            }
+                        }
+                        lctx.inline_svg_key_for(&svg) != *url
+                    });
                     if stale {
                         out.push(raw);
                     }
                 }
             }
             for child in &b.children {
-                walk(lctx, child, document, out);
+                walk(lctx, child, document, deferred, out);
             }
         }
         let mut out = Vec::new();
-        walk(self, tree, document, &mut out);
+        walk(self, tree, document, self.defer_inline_svg_parse.get(), &mut out);
         out
     }
 
@@ -1126,10 +1135,13 @@ impl layout_ctx::LayoutCtx {
                 && incremental_layout::mode() == incremental_layout::Mode::Off
                 && forced_reuse::animations_refuse(lay).is_none()
             {
+                // Release any strong handle before `local_resize` inspects `Rc::strong_count`.
+                let saved_last = lay.last_laid.borrow_mut().take();
                 if let Some(laid) = forced_reuse::local_resize(lay, &root_box) {
                     *lay.script_unlaid.borrow_mut() = Some(root_box);
                     return laid;
                 }
+                *lay.last_laid.borrow_mut() = saved_last;
             }
             if let Some(mut laid) = prior {
                 if keep && !forced && !lay.container_rules.get() && !lay.cq_units_seen.get()
@@ -1139,6 +1151,7 @@ impl layout_ctx::LayoutCtx {
                 {
                     // Keep the new pre-layout tree for the next subtree edit.
                     // The old layout already has the final viewport dimensions.
+                    lay.last_laid.borrow_mut().take();
                     *lay.script_unlaid.borrow_mut() = Some(root_box);
                     lay.layout_builds.set(lay.layout_builds.get() + 1);
                     lay.script_walked.set(Some(lay.last_build_elements.get() as usize));
@@ -1179,8 +1192,49 @@ impl layout_ctx::LayoutCtx {
             root_font: rustkit_css::root_font_px().to_bits(),
         };
         let mut incremental: Option<LayoutBox> = None;
+        let mut abspos_patched: Option<LayoutBox> = None;
+        let mut abspos_verify = false;
         let mut unchanged = false;
         let mut diffed = false;
+        if let (IncMode::Off, Some(lay)) = (inc_mode, lay.as_ref()) {
+            let previous = lay.last_laid.borrow_mut().take();
+            if !lay.container_rules.get() && !lay.cq_units_seen.get() {
+                if let Some(prev) = previous.filter(|p| p.key == inc_key && p.raw.body_height.is_none()) {
+                    if let Some(prev_rc) = prev.laid.and_then(|r| r.into_rc()) {
+                        let _layout_time = time_stage(Stage::Layout);
+                        if let Ok(plan) =
+                            rustkit_layout::incremental::plan_abspos_and_paint(&prev_rc, &root_box, bounds)
+                        {
+                            let mut laid = Rc::unwrap_or_clone(prev_rc);
+                            laid.dimensions.content.width = prev.raw.root.0;
+                            laid.dimensions.content.height = prev.raw.root.1;
+                            incremental_layout::clear_stamps(&laid);
+                            let _visits = rustkit_layout::incremental::apply_abspos_and_paint(
+                                &mut laid,
+                                &root_box,
+                                &plan,
+                                bounds,
+                                cb_width,
+                            );
+                            let scrollbar_changed = unlaid.is_some()
+                                && scrollbar_pass_again(
+                                    &laid,
+                                    &remembered,
+                                    root_bar,
+                                    root_remembered,
+                                    cb_width,
+                                    bounds,
+                                );
+                            if !scrollbar_changed {
+                                abspos_verify = retained_styles_mode() == RetainedStyles::BoxesVerify
+                                    || forced_reuse::verifies();
+                                abspos_patched = Some(laid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let (IncMode::Verify | IncMode::On, Some(lay)) = (inc_mode, lay.as_ref()) {
             let previous = lay.incremental_layout.borrow_mut().take();
             let mut stats = lay.incremental_stats.borrow_mut();
@@ -1262,17 +1316,25 @@ impl layout_ctx::LayoutCtx {
             }
         }
         let use_incremental = inc_mode == IncMode::On && incremental.is_some();
+        let use_abspos_patch = !abspos_verify && abspos_patched.is_some();
         // The unlaid tree the next layout diffs against.
         let mut retain_unlaid = None;
         let mut passes = 0;
+        let mut scrollbars_unsettled = false;
         if use_incremental {
             retain_unlaid = Some(std::mem::replace(&mut root_box, incremental.take().expect("incremental tree")));
             passes = 1;
+        } else if use_abspos_patch {
+            root_box = abspos_patched.take().expect("abspos patched tree");
+            passes = 1;
+            if let Some(lay) = lay.as_ref() {
+                lay.abspos_patches.set(lay.abspos_patches.get() + 1);
+            }
         } else if inc_mode != IncMode::Off {
             retain_unlaid = Some(root_box.clone());
         }
         for pass in 0..4 {
-            if use_incremental {
+            if use_incremental || use_abspos_patch {
                 break;
             }
             if pass > 0 {
@@ -1339,6 +1401,7 @@ impl layout_ctx::LayoutCtx {
             if pass == 3 {
                 // The last pass found a bar still to show: the marks stored below were not laid
                 // out with (the next layout starts from them).
+                scrollbars_unsettled = true;
                 if let Some(lay) = lay.as_ref() {
                     lay.scrollbars_unsettled.set(lay.scrollbars_unsettled.get() + 1);
                 }
@@ -1347,14 +1410,16 @@ impl layout_ctx::LayoutCtx {
         }
         // More than one pass: the next layout starts from this one's marks
         // and root bar (`remembered`), so its unlaid tree is the last pass's.
-        if passes > 1 && retain_unlaid.is_some() {
-            if let Some(unlaid) = unlaid.as_ref() {
-                let mut marks = HashMap::new();
-                root_box.collect_scrollbar_marks(&mut marks);
-                let last = unlaid.clone();
-                last.apply_scrollbar_marks(&marks);
-                retain_unlaid = Some(last);
-                inc_key.cb_width = cb_width;
+        if passes > 1 {
+            inc_key.cb_width = cb_width;
+            if retain_unlaid.is_some() {
+                if let Some(unlaid) = unlaid.as_ref() {
+                    let mut marks = HashMap::new();
+                    root_box.collect_scrollbar_marks(&mut marks);
+                    let last = unlaid.clone();
+                    last.apply_scrollbar_marks(&marks);
+                    retain_unlaid = Some(last);
+                }
             }
         }
         if let Some(lay) = lay.as_ref() {
@@ -1394,9 +1459,65 @@ impl layout_ctx::LayoutCtx {
             }
         }
         let raw = finish_root(&mut root_box, bounds);
+        if let Some(mut patched) = abspos_patched {
+            fn first_meta_diff(a: &LayoutBox, b: &LayoutBox, path: &mut Vec<usize>) -> Option<String> {
+                if a.node_id != b.node_id {
+                    return Some(format!("at {path:?}: node {:?} vs {:?}", a.node_id, b.node_id));
+                }
+                if !same_computed_style(&a.style, &b.style) {
+                    return Some(format!("at {path:?} (node {:?}): style differs", a.node_id));
+                }
+                if a.box_type != b.box_type {
+                    return Some(format!("at {path:?} (node {:?}): box_type differs", a.node_id));
+                }
+                if a.element_id != b.element_id || a.z_index != b.z_index || a.stacking_context != b.stacking_context {
+                    return Some(format!("at {path:?} (node {:?}): meta differs", a.node_id));
+                }
+                if a.children.len() != b.children.len() {
+                    return Some(format!("at {path:?} (node {:?}): children {} vs {}", a.node_id, a.children.len(), b.children.len()));
+                }
+                for (i, (ca, cb)) in a.children.iter().zip(&b.children).enumerate() {
+                    path.push(i);
+                    if let Some(diff) = first_meta_diff(ca, cb, path) {
+                        return Some(diff);
+                    }
+                    path.pop();
+                }
+                None
+            }
+            let _ = finish_root(&mut patched, bounds);
+            let (count, shown) = rustkit_layout::incremental::compare_rects(&patched, &root_box, 8);
+            let meta_diff = first_meta_diff(&patched, &root_box, &mut Vec::new());
+            if count > 0 || meta_diff.is_some() {
+                let total = SPLICE_DIFFERENCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                tracing::error!(
+                    rect_mismatches = count,
+                    first = ?shown,
+                    meta_diff = ?meta_diff,
+                    total,
+                    "Abspos/paint layout patch differs from a full layout"
+                );
+                #[cfg(test)]
+                {
+                    SPLICE_MISMATCHES.with(|c| c.set(c.get() + 1));
+                    if incremental_layout::panic_on_mismatch() {
+                        panic!(
+                            "abspos/paint patch verify mismatch: {count} rects ({shown:?}), meta_diff={meta_diff:?}"
+                        );
+                    }
+                }
+            }
+        }
         if let Some(lay) = lay.as_ref() {
             if let Some(retained) = lay.incremental_layout.borrow_mut().as_mut() {
                 retained.raw = raw;
+            }
+            if inc_mode == IncMode::Off && !scrollbars_unsettled {
+                *lay.last_laid.borrow_mut() = Some(incremental_layout::LastLaid {
+                    key: inc_key,
+                    raw,
+                    laid: None,
+                });
             }
         }
         root_box

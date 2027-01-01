@@ -21,6 +21,11 @@ use rustkit_layout::FontLoader;
 
 use crate::{EngineViewId, StyleRecord};
 
+/// Placeholder `BoxType::Image` URL for an inline `<svg>` whose XML serialization
+/// and vector parse were deferred during a non-painting forced read. Starts with
+/// `"inline-svg:"` so painted frames automatically recognize and resolve it.
+pub(crate) const DEFERRED_INLINE_SVG_KEY: &str = "inline-svg:deferred";
+
 pub(crate) struct LayoutCtx {
     /// The decode threads every page's images share, with their counters. The images themselves are each
     /// page's own ([`crate::page_images`]).
@@ -59,10 +64,14 @@ pub(crate) struct LayoutCtx {
     /// `drawImage` of an SVG `<img>` rasterizes its path list (STR-7
     /// slice 3).
     pub(crate) canvas_svgs: crate::canvas_paint::CanvasSvgs,
-    /// Moves whenever a `data:` SVG image enters `svg_cache`: an `<img>`'s
-    /// natural size can come from there, so a kept box tree built before it is stale
-    /// ([`Self::image_generation`]).
+    /// Moves whenever a `data:` SVG image used by an `<img>` enters `svg_cache`:
+    /// an `<img>`'s natural size can come from there, so a kept box tree built
+    /// before it is stale ([`Self::image_generation`]).
     pub(crate) svg_images: std::cell::Cell<u64>,
+    /// `data:` SVG URLs currently in `svg_cache` that were only cached for CSS
+    /// `background-image`/`mask-image` (never an `<img>`), so a later `<img>`
+    /// with the exact same URL still bumps `svg_images` on first paint.
+    pub(crate) svg_bg_only: RefCell<std::collections::HashSet<String>>,
     /// The SVG paint declarations (`fill`, `stroke`, `stop-color`, ...)
     /// author rules give each element inside an inline `<svg>`, by raw
     /// NodeId. Filled by `cache_svg_paint_styles` before each build (a
@@ -78,6 +87,10 @@ pub(crate) struct LayoutCtx {
     /// `EngineConfig::nested_contexts`, for the build: an `<iframe>` is a
     /// replaced box with a 2px border only with it on.
     pub(crate) nested_contexts: std::cell::Cell<bool>,
+    /// True while running a non-painting forced style or forced layout build:
+    /// inline `<svg>` elements with self-contained `viewBox` or `width`+`height`
+    /// attributes skip XML serialization and `SvgDocument::parse` until a frame paints.
+    pub(crate) defer_inline_svg_parse: Cell<bool>,
 }
 
 impl Default for LayoutCtx {
@@ -93,9 +106,11 @@ impl Default for LayoutCtx {
             svg_trim_at: Cell::default(),
             canvas_svgs: Default::default(),
             svg_images: std::cell::Cell::new(0),
+            svg_bg_only: RefCell::default(),
             svg_paint_styles: RefCell::default(),
             svg_prepass: RefCell::default(),
             nested_contexts: std::cell::Cell::new(false),
+            defer_inline_svg_parse: Cell::new(false),
         }
     }
 }
@@ -781,6 +796,10 @@ pub(crate) struct ViewLayout {
     /// `RUSTKIT_INCREMENTAL_LAYOUT` is not `off`, and what that path did.
     pub(crate) incremental_layout: RefCell<Option<crate::incremental_layout::Retained>>,
     pub(crate) incremental_stats: RefCell<crate::incremental_layout::Stats>,
+    /// Lightweight handle to the view's last laid-out tree (no unlaid copy),
+    /// for localized paint/visual/control/abspos patching without a full layout.
+    pub(crate) last_laid: RefCell<Option<crate::incremental_layout::LastLaid>>,
+    pub(crate) abspos_patches: Cell<u64>,
     /// INC5 stage 2: the coming relayout's dirty set changed no style and no
     /// box, so its build may be skipped (`Engine::relayout` sets it, the
     /// next build takes it).
@@ -933,6 +952,8 @@ impl ViewLayout {
         self.script_unlaid_anim_controls.set(0);
         self.forced_tree.borrow_mut().take();
         self.forced_laid.borrow_mut().take();
+        self.last_laid.borrow_mut().take();
+        self.abspos_patches.set(0);
         self.answered_unverified.borrow_mut().take();
         self.forced_splice_stamp.borrow_mut().take();
         self.script_unlaid_unpublished.set(false);

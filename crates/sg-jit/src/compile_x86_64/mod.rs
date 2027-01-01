@@ -52,6 +52,7 @@ pub(super) const OFF_REFUELS: i32 = offset_of!(JitCtx, refuels) as i32;
 pub(super) const OFF_CALLS: i32 = offset_of!(JitCtx, calls) as i32;
 pub(super) const OFF_NURSERY_START: i32 = offset_of!(JitCtx, nursery_start) as i32;
 pub(super) const OFF_NURSERY_END: i32 = offset_of!(JitCtx, nursery_end) as i32;
+pub(super) const OFF_STRING_PROTO: i32 = offset_of!(JitCtx, string_proto) as i32;
 pub(super) const OFF_EXIT_KIND: i32 = offset_of!(JitCtx, exit_kind) as i32;
 pub(super) const OFF_EXIT_PC: i32 = offset_of!(JitCtx, exit_pc) as i32;
 pub(super) const OFF_RETURN_VALUE: i32 = offset_of!(JitCtx, return_value) as i32;

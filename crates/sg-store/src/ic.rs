@@ -7,9 +7,9 @@ use sg_object::{object, Attributes, Root, SlotIndex};
 use sg_value::Value;
 use sg_vm::{
     names, Attrs, Class, Key, OutOfMemory, Own, PlainDescriptor, PropIc, Store, Word, IC_ARRAY_LENGTH, IC_ELEM_DENSE,
-    IC_ELEM_TYPED,
-    IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW, IC_OWN_INLINE, IC_OWN_OVERFLOW,
-    IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER, IC_TRANSITION_INLINE, IC_TRANSITION_OVERFLOW,
+    IC_ELEM_TYPED, IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW, IC_OWN_INLINE,
+    IC_OWN_OVERFLOW, IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER, IC_STRING_LENGTH,
+    IC_STRING_PROTO_DATA, IC_TRANSITION_INLINE, IC_TRANSITION_OVERFLOW,
 };
 use std::cell::Cell;
 
@@ -426,6 +426,90 @@ impl HeapStore {
                 .then_some(Value::undefined()),
             _ => None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn ic_get_string_impl(&self, string: Value, string_proto: Value, ic: PropIc) -> Option<Value> {
+        match ic.kind {
+            IC_STRING_LENGTH => {
+                let len = self.heap.read_data(string, 0)? as u32;
+                Some(Value::number(f64::from(len)))
+            }
+            IC_STRING_PROTO_DATA => {
+                let ov = (ic.flags & IC_FLAG_OVERFLOW != 0).then_some(OVERFLOW_SLOT);
+                self.heap
+                    .read_proto_if_shape(string_proto, ic.shape, PROTO_SLOT, ic.p1_shape, ic.hops, ic.slot, ov, None)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ic_plan_string_get_impl(&self, string_proto: Value, key: Key) -> Option<PropIc> {
+        if matches!(key, Key::Index(_) | Key::Private(_)) {
+            return None;
+        }
+        if key == names::LENGTH {
+            return Some(PropIc {
+                shape: 1,
+                p1_shape: 0,
+                to_shape: 0,
+                slot: 0,
+                kind: IC_STRING_LENGTH,
+                flags: 0,
+                hops: 0,
+                _pad: 0,
+            });
+        }
+        if string_proto.kind() != sg_value::Kind::Object {
+            return None;
+        }
+        let mut shapes = self.shapes.borrow_mut();
+        let sp_bits = self.ensure_proto_shape(string_proto, &mut shapes)?;
+        let sp_id = sg_object::ShapeId::from_bits(sp_bits)?;
+        let pkey = property_key(key);
+        if let Some(prop) = shapes.lookup(sp_id, pkey) {
+            if prop.attributes.contains(Attributes::ACCESSOR) {
+                return None;
+            }
+            let (slot, flags) = match prop.slot.as_inline() {
+                Some(s) => (u32::from(s), 0),
+                None => (prop.slot.as_overflow()?, IC_FLAG_OVERFLOW),
+            };
+            return Some(PropIc {
+                shape: sp_bits,
+                p1_shape: 0,
+                to_shape: 0,
+                slot,
+                kind: IC_STRING_PROTO_DATA,
+                flags,
+                hops: 0,
+                _pad: 0,
+            });
+        }
+        let next = self.heap.read_slot(string_proto, PROTO_SLOT)?;
+        if next.kind() != sg_value::Kind::Object {
+            return None;
+        }
+        let next_bits = self.ensure_proto_shape(next, &mut shapes)?;
+        let next_id = sg_object::ShapeId::from_bits(next_bits)?;
+        let prop = shapes.lookup(next_id, pkey)?;
+        if prop.attributes.contains(Attributes::ACCESSOR) {
+            return None;
+        }
+        let (slot, flags) = match prop.slot.as_inline() {
+            Some(s) => (u32::from(s), 0),
+            None => (prop.slot.as_overflow()?, IC_FLAG_OVERFLOW),
+        };
+        Some(PropIc {
+            shape: sp_bits,
+            p1_shape: next_bits,
+            to_shape: 0,
+            slot,
+            kind: IC_STRING_PROTO_DATA,
+            flags,
+            hops: 1,
+            _pad: 0,
+        })
     }
 
     #[inline]
@@ -1087,6 +1171,249 @@ impl HeapStore {
         true
     }
 
+    /// Verifies that `obj` is an extensible non-dictionary `Class::Array` whose prototype chain
+    /// has no index properties or dictionaries, caching the verified prototype identity per `shape_epoch`.
+    #[inline]
+    fn ensure_clean_array_fast(&self, obj: Value, shape_word: u64) -> bool {
+        let Some(proto) = self.heap.read_slot(obj, PROTO_SLOT) else { return false };
+        let epoch_key = self.meta.shape_epoch.get().wrapping_add(1);
+        if epoch_key != 0 && self.meta.clean_array_proto_epoch.get() == epoch_key && proto.kind() == sg_value::Kind::Object {
+            if let Some(pw) = self.heap.shape_of(proto) {
+                let ident = (pw >> 40) as u32;
+                if ident != 0 && ident == self.meta.clean_array_proto_ident.get() {
+                    if (shape_word as u32) == self.meta.clean_array_shape.get() {
+                        return true;
+                    }
+                    let shapes = self.shapes.borrow();
+                    let Some(id) = sg_object::ShapeId::from_bits(shape_word as u32) else { return false };
+                    return !shapes.is_dictionary(id) && shapes.is_extensible(id);
+                }
+            }
+        }
+        self.verify_and_cache_clean_array(shape_word, proto, epoch_key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify_and_cache_clean_array(&self, shape_word: u64, proto: Value, epoch_key: u64) -> bool {
+        {
+            let shapes = self.shapes.borrow();
+            let Some(id) = sg_object::ShapeId::from_bits(shape_word as u32) else { return false };
+            if shapes.is_dictionary(id) || !shapes.is_extensible(id) {
+                return false;
+            }
+            let mut cur = proto;
+            while cur.kind() == sg_value::Kind::Object {
+                let Some(cw) = self.heap.shape_of(cur) else { return false };
+                if !class_of_word(cw).is_some_and(Class::stores_its_indices) {
+                    return false;
+                }
+                let Some(cid) = sg_object::ShapeId::from_bits(cw as u32) else { return false };
+                if shapes.is_dictionary(cid) || !self.has_no_dense_elements(cur) {
+                    return false;
+                }
+                self.heap.mark_proto_holder(cur);
+                cur = self.heap.read_slot(cur, PROTO_SLOT).unwrap_or(Value::null());
+            }
+        }
+        if epoch_key != 0 && proto.kind() == sg_value::Kind::Object {
+            if let Some(pw) = self.heap.shape_of(proto) {
+                let mut ident = (pw >> 40) as u32;
+                if ident == 0 && !self.identity_wrapped.get() {
+                    if self.identity.get() < 0xFF_FFF0 {
+                        let next_ident = self.identity.get() + 1;
+                        self.identity.set(next_ident);
+                        self.heap.set_shape_of(proto, pw | (u64::from(next_ident) << 40));
+                        ident = next_ident;
+                    } else {
+                        self.identity_wrapped.set(true);
+                    }
+                }
+                if ident != 0 {
+                    self.meta.clean_array_proto_epoch.set(epoch_key);
+                    self.meta.clean_array_proto_ident.set(ident);
+                    self.meta.clean_array_shape.set(shape_word as u32);
+                }
+            }
+        }
+        true
+    }
+
+    /// Fast in-capacity append for `arr[arr.length] = val` on a clean dense `Class::Array`.
+    #[inline]
+    pub(crate) fn ic_append_elem_impl(&self, obj: Value, index: u32, val: Value) -> bool {
+        if index >= (i32::MAX as u32) - 1 {
+            return false;
+        }
+        let Some(shape_word) = self.heap.shape_of(obj) else { return false };
+        if class_of_word(shape_word) != Some(Class::Array) {
+            return false;
+        }
+        if index != self.length(obj) || !self.length_writable(obj) {
+            return false;
+        }
+        if !self.ensure_clean_array_fast(obj, shape_word) {
+            return false;
+        }
+        if !self
+            .heap
+            .append_dense_element(obj, ELEMENTS_SLOT, index, val, elem_len_of, elem_len_of, Value::int32)
+        {
+            return false;
+        }
+        self.set_fixed(obj, A, Value::int32((index + 1) as i32));
+        self.bump_shape_epoch_if_proto(obj);
+        true
+    }
+
+    /// Fast single-element `Array.prototype.push` on a clean dense `Class::Array`; returns `Some(new_len)`.
+    #[inline]
+    pub(crate) fn push_element_impl(
+        &self,
+        object: &Cell<Value>,
+        value: &Cell<Value>,
+    ) -> Result<Option<u32>, OutOfMemory> {
+        let obj = object.get();
+        let val = value.get();
+        let Some(shape_word) = self.heap.shape_of(obj) else { return Ok(None) };
+        if class_of_word(shape_word) != Some(Class::Array) {
+            return Ok(None);
+        }
+        let arr_len = self.length(obj);
+        if arr_len >= (i32::MAX as u32) - 1 || !self.length_writable(obj) {
+            return Ok(None);
+        }
+        if !self.ensure_clean_array_fast(obj, shape_word) {
+            return Ok(None);
+        }
+        if self
+            .heap
+            .append_dense_element(obj, ELEMENTS_SLOT, arr_len, val, elem_len_of, elem_len_of, Value::int32)
+        {
+            let new_len = arr_len + 1;
+            self.set_fixed(obj, A, Value::int32(new_len as i32));
+            self.bump_shape_epoch_if_proto(obj);
+            return Ok(Some(new_len));
+        }
+        let added = {
+            let scope = self.heap.scope();
+            let target = handle(&scope, object.get());
+            let v = handle(&scope, value.get());
+            let shapes = self.shapes.borrow();
+            object::add_element(&scope, &shapes, target, arr_len, v).map_err(oom)?
+        };
+        if added {
+            let new_len = arr_len + 1;
+            let live = object.get();
+            self.set_fixed(live, A, Value::int32(new_len as i32));
+            self.bump_shape_epoch_if_proto(live);
+            return Ok(Some(new_len));
+        }
+        Ok(None)
+    }
+
+    /// Fast sequential dense `CreateDataProperty` at `index` on an unexposed plain `Class::Array`
+    /// (`Array.prototype.{map,filter,slice,concat,flat}`). Only handles `index == elems_len` so
+    /// sparse gaps fall back to generic `define_data`.
+    #[inline]
+    pub(crate) fn define_own_dense_element_impl(
+        &self,
+        object: &Cell<Value>,
+        index: u32,
+        value: &Cell<Value>,
+    ) -> Result<bool, OutOfMemory> {
+        let obj = object.get();
+        let val = value.get();
+        let Some(shape_word) = self.heap.shape_of(obj) else { return Ok(false) };
+        if class_of_word(shape_word) != Some(Class::Array)
+            || index >= (i32::MAX as u32) - 1
+            || !self.length_writable(obj)
+        {
+            return Ok(false);
+        }
+        if self
+            .heap
+            .append_dense_element(obj, ELEMENTS_SLOT, index, val, elem_len_of, elem_len_of, Value::int32)
+        {
+            if index >= self.length(obj) {
+                self.set_fixed(obj, A, Value::int32((index + 1) as i32));
+            }
+            return Ok(true);
+        }
+        let Some(id) = sg_object::ShapeId::from_bits(shape_word as u32) else { return Ok(false) };
+        {
+            let shapes = self.shapes.borrow();
+            if shapes.is_dictionary(id) || !shapes.is_extensible(id) {
+                return Ok(false);
+            }
+        }
+        // Only take the dense grow path when `index` is the exact next dense slot.
+        let dense_len = match self.heap.read_slot(obj, ELEMENTS_SLOT) {
+            Some(elems) if elems.kind() == sg_value::Kind::Object => {
+                match self.heap.read_slot(elems, 0).and_then(elem_len_of) {
+                    Some(n) => n,
+                    None => return Ok(false),
+                }
+            }
+            _ => 0,
+        };
+        if index != dense_len {
+            return Ok(false);
+        }
+        let added = {
+            let scope = self.heap.scope();
+            let target = handle(&scope, object.get());
+            let v = handle(&scope, value.get());
+            let shapes = self.shapes.borrow();
+            object::add_element(&scope, &shapes, target, index, v).map_err(oom)?
+        };
+        if added {
+            let live = object.get();
+            if index >= self.length(live) {
+                self.set_fixed(live, A, Value::int32((index + 1) as i32));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Fast `Array.prototype.pop` on a dense non-dictionary `Class::Array` with writable `length`.
+    #[inline]
+    pub(crate) fn pop_element_impl(&self, object: &Cell<Value>) -> Option<Value> {
+        let obj = object.get();
+        let shape_word = self.heap.shape_of(obj)?;
+        if class_of_word(shape_word) != Some(Class::Array) || !self.length_writable(obj) {
+            return None;
+        }
+        let epoch_key = self.meta.shape_epoch.get().wrapping_add(1);
+        if !(epoch_key != 0
+            && self.meta.clean_array_proto_epoch.get() == epoch_key
+            && (shape_word as u32) == self.meta.clean_array_shape.get())
+        {
+            let id = sg_object::ShapeId::from_bits(shape_word as u32)?;
+            if self.shapes.borrow().is_dictionary(id) {
+                return None;
+            }
+        }
+        let arr_len = self.length(obj);
+        if arr_len == 0 {
+            return Some(Value::undefined());
+        }
+        let new_len = arr_len - 1;
+        let val = self.heap.pop_dense_element(
+            obj,
+            ELEMENTS_SLOT,
+            new_len,
+            Value::hole(),
+            elem_len_of,
+            elem_len_of,
+            Value::int32,
+        )?;
+        self.set_fixed(obj, A, Value::number(f64::from(new_len)));
+        self.bump_shape_epoch_if_proto(obj);
+        Some(val)
+    }
+
     /// Fast-path `Store::put_element`: overwrites an existing dense element or appends/fills a dense element on an
     /// extensible `Class::Array` whose prototype chain has no index properties, updating `length` without a full
     /// property lookup or prototype-chain walk.
@@ -1113,36 +1440,14 @@ impl HeapStore {
         if index > arr_len || (index == arr_len && !self.length_writable(obj)) {
             return Ok(false);
         }
-        {
-            let shapes = self.shapes.borrow();
-            let Some(id) = sg_object::ShapeId::from_bits(shape_word as u32) else { return Ok(false) };
-            if shapes.is_dictionary(id) || !shapes.is_extensible(id) {
-                return Ok(false);
-            }
-            let mut proto = self.heap.read_slot(obj, PROTO_SLOT).unwrap_or(Value::null());
-            while proto.kind() == sg_value::Kind::Object {
-                let Some(pw) = self.heap.shape_of(proto) else { return Ok(false) };
-                if !class_of_word(pw).is_some_and(Class::stores_its_indices) {
-                    return Ok(false);
-                }
-                let Some(pid) = sg_object::ShapeId::from_bits(pw as u32) else { return Ok(false) };
-                if shapes.is_dictionary(pid) {
-                    return Ok(false);
-                }
-                if let Some(elems) = self.heap.read_slot(proto, ELEMENTS_SLOT) {
-                    if elems.kind() == sg_value::Kind::Object
-                        && self.heap.read_slot(elems, 0).and_then(elem_len_of).unwrap_or(0) > 0
-                    {
-                        return Ok(false);
-                    }
-                }
-                proto = self.heap.read_slot(proto, PROTO_SLOT).unwrap_or(Value::null());
-            }
+        if !self.ensure_clean_array_fast(obj, shape_word) {
+            return Ok(false);
         }
         if self.heap.append_dense_element(obj, ELEMENTS_SLOT, index, val, elem_len_of, elem_len_of, Value::int32) {
             if index == arr_len {
-                self.set_fixed(obj, A, Value::number(f64::from(index + 1)));
+                self.set_fixed(obj, A, Value::int32((index + 1) as i32));
             }
+            self.bump_shape_epoch_if_proto(obj);
             return Ok(true);
         }
         let added = {
@@ -1152,8 +1457,12 @@ impl HeapStore {
             let shapes = self.shapes.borrow();
             object::add_element(&scope, &shapes, target, index, v).map_err(oom)?
         };
-        if added && index == arr_len {
-            self.set_fixed(object.get(), A, Value::number(f64::from(index + 1)));
+        if added {
+            let live = object.get();
+            if index == arr_len {
+                self.set_fixed(live, A, Value::int32((index + 1) as i32));
+            }
+            self.bump_shape_epoch_if_proto(live);
         }
         Ok(added)
     }

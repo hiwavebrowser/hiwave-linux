@@ -60,6 +60,11 @@ impl Engine {
             None => PendingCauses::default(),
         };
         if causes.is_empty() {
+            // Explicit unattributed `Engine::relayout(id)` asks for a fresh full layout
+            // (e.g. layout-cost benchmarks/tests), not an abspos/paint patch of `last_laid`.
+            if let Some(view) = self.views.get(&id) {
+                view.lay.last_laid.borrow_mut().take();
+            }
             causes.note(RelayoutCause::Other("unattributed"));
         }
         rustkit_flight::fr_event!(RelayoutStart, id.0, causes.counts.iter().count(), causes.counts.iter().next().map_or("", |(kind, _)| kind));
@@ -407,14 +412,74 @@ impl Engine {
         if STYLE_MEMO.with(|m| m.borrow().is_some()) {
             return false;
         }
-        let controls = retained_controls_fingerprint(&view.lay);
         let mut memo = view
             .retained_styles
             .take()
             .unwrap_or_else(|| StyleMemo::retained(mode.verifies()));
         memo.verify = mode.verifies();
+        let (new_checked, new_values, changed_controls) = diff_retained_controls(&view.lay, &memo);
+        let controls_ok = if changed_controls.is_empty() {
+            true
+        } else if let (Some(dirty), Some(document)) = (dirty.filter(|d| d.full.is_none()), view.document.as_ref()) {
+            let has_cross_control_pseudo = |ix: &restyle_invalidation::InvalidationIndex| {
+                let p = &ix.pseudos;
+                p.contains_key("indeterminate")
+                    || p.contains_key("default")
+                    || p.contains_key("valid")
+                    || p.contains_key("invalid")
+                    || p.contains_key("in-range")
+                    || p.contains_key("out-of-range")
+                    || p.contains_key("user-valid")
+                    || p.contains_key("user-invalid")
+            };
+            let cross_pseudo = view
+                .lay
+                .rule_reads
+                .borrow()
+                .as_ref()
+                .is_none_or(|ix| has_cross_control_pseudo(&ix.reads.invalidation))
+                || (document.has_shadow_roots()
+                    && view.lay.tree_styles.borrow().any_invalidation(has_cross_control_pseudo));
+            let has_rules = view
+                .lay
+                .rule_reads
+                .borrow()
+                .as_ref()
+                .is_none_or(|ix| ix.reads.invalidation.has)
+                || (document.has_shadow_roots()
+                    && view.lay.tree_styles.borrow().any_invalidation(|ix| ix.has));
+            !cross_pseudo
+                && changed_controls.iter().all(|raw| {
+                    if dirty.nodes.contains_key(raw) {
+                        return true;
+                    }
+                    let Some(node) = document.get_node(rustkit_dom::NodeId::new(*raw)) else {
+                        return true;
+                    };
+                    let mut cur = restyle_plan::flat_parent(&node);
+                    let mut under_rebuilt_box = false;
+                    let mut connected = false;
+                    while let Some(p) = cur {
+                        if dirty
+                            .nodes
+                            .get(&p.id.raw())
+                            .is_some_and(|bits| bits & restyle_invalidation::BOX != 0)
+                        {
+                            under_rebuilt_box = true;
+                        }
+                        if Rc::ptr_eq(&p, &document.root()) {
+                            connected = true;
+                            break;
+                        }
+                        cur = restyle_plan::flat_parent(&p);
+                    }
+                    !connected || (!has_rules && under_rebuilt_box)
+                })
+        } else {
+            false
+        };
         let trusted = memo.key.is_some()
-            && memo.controls == controls
+            && controls_ok
             && dirty.is_some_and(|d| d.full.is_none())
             && !causes.counts.is_empty()
             && causes
@@ -436,6 +501,9 @@ impl Engine {
         }
         match (trusted, dirty, view.document.clone()) {
             (true, Some(dirty), Some(document)) => {
+                for &raw in &changed_controls {
+                    memo.stale.insert(rustkit_dom::NodeId::new(raw));
+                }
                 for (&raw, &bits) in &dirty.nodes {
                     let Some(node) = document.get_node(rustkit_dom::NodeId::new(raw)) else {
                         continue;
@@ -449,6 +517,21 @@ impl Engine {
                         }
                     }
                 }
+                // When a bulk script edit dirties at least half of a non-trivial
+                // document (e.g. toggling every item in a list), a clean Record build
+                // preserves full StyleShare hit rates and avoids a speculative splice
+                // that would rebuild most of the page anyway. Keep `untrusted_run = 0`
+                // so retained styles stay warm for subsequent incremental edits.
+                if !mode.verifies()
+                    && memo.styles.len() >= 128
+                    && memo.stale.len() >= 64
+                    && memo.stale.len().saturating_mul(2) >= memo.styles.len()
+                {
+                    memo.key = None;
+                    memo.styles.clear();
+                    memo.pseudos.clear();
+                    memo.stale.clear();
+                }
             }
             _ => {
                 memo.key = None;
@@ -457,7 +540,8 @@ impl Engine {
                 memo.stale.clear();
             }
         }
-        memo.controls = controls;
+        memo.checked_controls = new_checked;
+        memo.value_controls = new_values;
         STYLE_MEMO.with(|m| *m.borrow_mut() = Some(memo));
         true
     }
@@ -483,12 +567,56 @@ impl Engine {
         document: &Rc<Document>,
         bounds: (f32, f32),
     ) -> Option<forced_reuse::ForcedTree> {
-        let candidate = forced?;
+        let mut candidate = forced?;
         let building = self.build_view(id);
         let view = self.views.get(&id)?;
         let outcome = candidate.reuse_outcome(&self.lctx, &view.lay, document, &building, bounds);
-        forced_reuse::note(outcome);
-        (outcome == "hit").then_some(candidate)
+        if outcome != "hit" {
+            forced_reuse::note(outcome);
+            return None;
+        }
+        if candidate.svg_deferred && document.has_svg() {
+            let _svg = relayout_cause::time_stage(relayout_cause::Stage::Svg);
+            self.cache_svg_paint_styles(document, id, Some(bounds));
+            self.lctx.cache_inline_svgs(document, Some(&view.lay));
+            fn resolve(lctx: &layout_ctx::LayoutCtx, b: &mut LayoutBox, document: &Document) -> bool {
+                if let (BoxType::Image { url, natural_width, natural_height }, Some(raw)) = (&mut b.box_type, b.node_id) {
+                    if url == layout_ctx::DEFERRED_INLINE_SVG_KEY {
+                        let Some(svg_node) = document.get_node(NodeId::new(raw)) else {
+                            return false;
+                        };
+                        let key = lctx.inline_svg_key_for(&svg_node);
+                        let cache = lctx.svg_cache.borrow();
+                        let Some(svg_doc) = cache.get(&key) else {
+                            return false;
+                        };
+                        let (exp_w, exp_h) = match svg_doc.view_box.filter(|vb| vb.width > 0.0 && vb.height > 0.0) {
+                            Some(vb) => (vb.width, vb.height),
+                            None => {
+                                let attr_px = |name: &str| {
+                                    svg_node
+                                        .get_attribute(name)
+                                        .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                                };
+                                svg_doc.get_size(attr_px("width").unwrap_or(300.0), attr_px("height").unwrap_or(150.0))
+                            }
+                        };
+                        if (*natural_width - exp_w).abs() > 0.01 || (*natural_height - exp_h).abs() > 0.01 {
+                            return false;
+                        }
+                        *url = key;
+                    }
+                }
+                b.children.iter_mut().all(|c| resolve(lctx, c, document))
+            }
+            if !resolve(&self.lctx, Rc::make_mut(&mut candidate.tree), document) {
+                forced_reuse::note("miss:svg_deferred_mismatch");
+                return None;
+            }
+            candidate.svg_deferred = false;
+        }
+        forced_reuse::note("hit");
+        Some(candidate)
     }
 
     pub(crate) fn relayout_uncounted(&mut self, id: EngineViewId) -> Result<bool, EngineError> {
@@ -954,7 +1082,7 @@ impl Engine {
                     if !self.may_paint(id, url, background) {
                         continue;
                     }
-                    self.cache_data_svg(url);
+                    self.cache_data_svg(url, !background);
                 }
                 _ => {}
             }

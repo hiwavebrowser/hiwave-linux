@@ -3531,6 +3531,399 @@ impl ComputedStyle {
         masked == *self
     }
 
+    /// Whether `self` and `other` differ, if at all, only in paint properties
+    /// ([`Self::copy_paint_only`]) or visual/compositing properties that never
+    /// affect a box's own geometry (`opacity`, `transform`, `transform_origin`,
+    /// `translate`, `rotate`, `scale`, `z_index`, `z_index_declared`,
+    /// `animation_settled_opacity`).
+    ///
+    /// Zero-allocation: exhaustively destructures `ComputedStyle` so new fields
+    /// must be classified here, skips `custom_properties` (already substituted
+    /// at cascade time), and avoids cloning `ComputedStyle`.
+    ///
+    /// Callers reusing layout MUST additionally verify that changing a
+    /// transform does not change whether the box acts as a containing block
+    /// (`holds_fixed_boxes`) for any positioned/sticky descendant.
+    pub fn differs_only_in_paint_or_visual(&self, other: &ComputedStyle) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let ComputedStyle {
+            display,
+            display_modifier,
+            abspos_was_inline_level,
+            position,
+            float,
+            clear,
+            width,
+            height,
+            min_width,
+            min_height,
+            max_width,
+            max_height,
+            aspect_ratio,
+            aspect_ratio_pair,
+            aspect_ratio_auto,
+            margin_top,
+            margin_right,
+            margin_bottom,
+            margin_left,
+            padding_top,
+            padding_right,
+            padding_bottom,
+            padding_left,
+            border_top_width,
+            border_right_width,
+            border_bottom_width,
+            border_left_width,
+            border_top_color: _,
+            border_right_color: _,
+            border_bottom_color: _,
+            border_left_color: _,
+            border_top_style,
+            border_right_style,
+            border_bottom_style,
+            border_left_style,
+            outline: _,
+            border_top_left_radius,
+            border_top_right_radius,
+            border_bottom_right_radius,
+            border_bottom_left_radius,
+            color: _,
+            background_color: _,
+            background_layers,
+            background_gradient,
+            background_longhands: _,
+            mask,
+            font_size,
+            font_size_keyword,
+            font_size_absolute,
+            font_weight,
+            font_style,
+            font_family,
+            line_height,
+            text_align,
+            font_stretch,
+            letter_spacing,
+            word_spacing,
+            text_indent,
+            list_style_type,
+            list_style_inside,
+            list_style_image,
+            list_depth,
+            counter_reset,
+            counter_increment,
+            counter_set,
+            list_hints,
+            quotes,
+            content_none,
+            content_counters,
+            text_decoration_line: _,
+            text_decoration_color: _,
+            text_decoration_style: _,
+            text_decoration_thickness: _,
+            text_transform,
+            white_space,
+            word_break,
+            overflow_wrap,
+            line_break,
+            vertical_align,
+            writing_mode,
+            border_spacing,
+            border_collapse,
+            direction,
+            top,
+            right,
+            bottom,
+            left,
+            z_index: _,
+            z_index_declared: _,
+            size_declared,
+            padding_v_declared,
+            border_v_declared,
+            line_height_declared,
+            padding_declared,
+            border_declared,
+            transform: _,
+            transform_origin: _,
+            translate: _,
+            rotate: _,
+            scale: _,
+            transition_property: _,
+            transition_duration: _,
+            transition_timing_function: _,
+            transition_delay: _,
+            transitions,
+            animations,
+            animation_name,
+            animation_duration,
+            animation_timing_function,
+            animation_delay,
+            animation_iteration_count,
+            animation_direction,
+            animation_fill_mode,
+            animation_play_state,
+            animation_settled_opacity: _,
+            box_sizing,
+            opacity: _,
+            clip_path,
+            clip,
+            visibility,
+            pointer_events,
+            cursor,
+            overflow_x,
+            overflow_y,
+            text_overflow,
+            font_smoothing,
+            text_rendering_geometric_precision,
+            appearance,
+            webkit_box,
+            webkit_box_orient_vertical,
+            webkit_box_reverse,
+            webkit_box_align,
+            webkit_box_pack,
+            webkit_box_flex,
+            webkit_box_ordinal,
+            webkit_box_authored,
+            webkit_line_clamp,
+            container_type,
+            container_name,
+            width_keywords,
+            width_max_content,
+            width_min_content,
+            min_width_min_content,
+            min_width_max_content,
+            min_height_min_content,
+            min_height_max_content,
+            writing_mode_declared,
+            logical_flow,
+            columns_declared,
+            display_contents_declared,
+            box_shadows: _,
+            backdrop_filter,
+            filter,
+            will_change_holds_fixed,
+            contain_holds_fixed,
+            stacks,
+            image_url,
+            object_fit,
+            object_position,
+            object_position_offset,
+            flex_direction,
+            flex_wrap,
+            justify_content,
+            align_items,
+            align_items_stretch,
+            align_content,
+            row_gap,
+            column_gap,
+            column_count,
+            order,
+            flex_grow,
+            flex_shrink,
+            flex_basis,
+            align_self,
+            scroll_behavior,
+            overscroll_behavior_x,
+            overscroll_behavior_y,
+            scrollbar_width,
+            scrollbar_gutter,
+            scrollbar_color,
+            webkit_scrollbar,
+            grid_template_columns,
+            grid_template_rows,
+            grid_template_areas,
+            grid_auto_columns,
+            grid_auto_rows,
+            grid_auto_flow,
+            grid_column_start,
+            grid_column_end,
+            grid_row_start,
+            grid_row_end,
+            justify_items,
+            justify_self,
+            content,
+            background_clip,
+            webkit_text_fill_color: _,
+            explicit_inherits: _,
+            custom_properties: _,
+        } = self;
+
+        *display == other.display
+            && *position == other.position
+            && *float == other.float
+            && *clear == other.clear
+            && *width == other.width
+            && *height == other.height
+            && *min_width == other.min_width
+            && *min_height == other.min_height
+            && *max_width == other.max_width
+            && *max_height == other.max_height
+            && *margin_top == other.margin_top
+            && *margin_right == other.margin_right
+            && *margin_bottom == other.margin_bottom
+            && *margin_left == other.margin_left
+            && *padding_top == other.padding_top
+            && *padding_right == other.padding_right
+            && *padding_bottom == other.padding_bottom
+            && *padding_left == other.padding_left
+            && *top == other.top
+            && *right == other.right
+            && *bottom == other.bottom
+            && *left == other.left
+            && *border_top_width == other.border_top_width
+            && *border_right_width == other.border_right_width
+            && *border_bottom_width == other.border_bottom_width
+            && *border_left_width == other.border_left_width
+            && *border_top_style == other.border_top_style
+            && *border_right_style == other.border_right_style
+            && *border_bottom_style == other.border_bottom_style
+            && *border_left_style == other.border_left_style
+            && *box_sizing == other.box_sizing
+            && *overflow_x == other.overflow_x
+            && *overflow_y == other.overflow_y
+            && *display_modifier == other.display_modifier
+            && *abspos_was_inline_level == other.abspos_was_inline_level
+            && *aspect_ratio == other.aspect_ratio
+            && *aspect_ratio_pair == other.aspect_ratio_pair
+            && *aspect_ratio_auto == other.aspect_ratio_auto
+            && *border_top_left_radius == other.border_top_left_radius
+            && *border_top_right_radius == other.border_top_right_radius
+            && *border_bottom_right_radius == other.border_bottom_right_radius
+            && *border_bottom_left_radius == other.border_bottom_left_radius
+            && *font_size == other.font_size
+            && *font_size_keyword == other.font_size_keyword
+            && *font_size_absolute == other.font_size_absolute
+            && *font_weight == other.font_weight
+            && *font_style == other.font_style
+            && *font_stretch == other.font_stretch
+            && *line_height == other.line_height
+            && *text_align == other.text_align
+            && *letter_spacing == other.letter_spacing
+            && *word_spacing == other.word_spacing
+            && *text_indent == other.text_indent
+            && *text_transform == other.text_transform
+            && *white_space == other.white_space
+            && *word_break == other.word_break
+            && *overflow_wrap == other.overflow_wrap
+            && *line_break == other.line_break
+            && *vertical_align == other.vertical_align
+            && *writing_mode == other.writing_mode
+            && *border_spacing == other.border_spacing
+            && *border_collapse == other.border_collapse
+            && *direction == other.direction
+            && *size_declared == other.size_declared
+            && *padding_v_declared == other.padding_v_declared
+            && *border_v_declared == other.border_v_declared
+            && *line_height_declared == other.line_height_declared
+            && *padding_declared == other.padding_declared
+            && *border_declared == other.border_declared
+            && (*visibility == other.visibility || !self.visibility_collapses(other))
+            && *pointer_events == other.pointer_events
+            && *cursor == other.cursor
+            && *text_overflow == other.text_overflow
+            && *font_smoothing == other.font_smoothing
+            && *text_rendering_geometric_precision == other.text_rendering_geometric_precision
+            && *appearance == other.appearance
+            && *webkit_box == other.webkit_box
+            && *webkit_box_orient_vertical == other.webkit_box_orient_vertical
+            && *webkit_box_reverse == other.webkit_box_reverse
+            && *webkit_box_align == other.webkit_box_align
+            && *webkit_box_pack == other.webkit_box_pack
+            && *webkit_box_flex == other.webkit_box_flex
+            && *webkit_box_ordinal == other.webkit_box_ordinal
+            && *webkit_line_clamp == other.webkit_line_clamp
+            && *container_type == other.container_type
+            && *width_keywords == other.width_keywords
+            && *width_max_content == other.width_max_content
+            && *width_min_content == other.width_min_content
+            && *min_width_min_content == other.min_width_min_content
+            && *min_width_max_content == other.min_width_max_content
+            && *min_height_min_content == other.min_height_min_content
+            && *min_height_max_content == other.min_height_max_content
+            && *writing_mode_declared == other.writing_mode_declared
+            && *logical_flow == other.logical_flow
+            && *columns_declared == other.columns_declared
+            && *display_contents_declared == other.display_contents_declared
+            && *will_change_holds_fixed == other.will_change_holds_fixed
+            && *contain_holds_fixed == other.contain_holds_fixed
+            && *stacks == other.stacks
+            && *flex_direction == other.flex_direction
+            && *flex_wrap == other.flex_wrap
+            && *justify_content == other.justify_content
+            && *align_items == other.align_items
+            && *align_items_stretch == other.align_items_stretch
+            && *align_content == other.align_content
+            && *row_gap == other.row_gap
+            && *column_gap == other.column_gap
+            && *column_count == other.column_count
+            && *order == other.order
+            && *flex_grow == other.flex_grow
+            && *flex_shrink == other.flex_shrink
+            && *flex_basis == other.flex_basis
+            && *align_self == other.align_self
+            && *scroll_behavior == other.scroll_behavior
+            && *overscroll_behavior_x == other.overscroll_behavior_x
+            && *overscroll_behavior_y == other.overscroll_behavior_y
+            && *scrollbar_width == other.scrollbar_width
+            && *scrollbar_gutter == other.scrollbar_gutter
+            && (*scrollbar_color == other.scrollbar_color
+                || scrollbar_color.is_some() == other.scrollbar_color.is_some()
+                || (*scrollbar_width != ScrollbarWidth::Auto
+                    && *scrollbar_width == other.scrollbar_width))
+            && *grid_auto_flow == other.grid_auto_flow
+            && *grid_column_start == other.grid_column_start
+            && *grid_column_end == other.grid_column_end
+            && *grid_row_start == other.grid_row_start
+            && *grid_row_end == other.grid_row_end
+            && *justify_items == other.justify_items
+            && *justify_self == other.justify_self
+            && *background_clip == other.background_clip
+            && *list_style_type == other.list_style_type
+            && *list_style_inside == other.list_style_inside
+            && *list_depth == other.list_depth
+            && *content_none == other.content_none
+            && *object_position == other.object_position
+            && *object_position_offset == other.object_position_offset
+            && *animation_duration == other.animation_duration
+            && *animation_delay == other.animation_delay
+            && *animation_iteration_count == other.animation_iteration_count
+            && *animation_direction == other.animation_direction
+            && *animation_fill_mode == other.animation_fill_mode
+            && *animation_play_state == other.animation_play_state
+            && *font_family == other.font_family
+            && *clip_path == other.clip_path
+            && *clip == other.clip
+            && *backdrop_filter == other.backdrop_filter
+            && *filter == other.filter
+            && *image_url == other.image_url
+            && *object_fit == other.object_fit
+            && *list_style_image == other.list_style_image
+            && *counter_reset == other.counter_reset
+            && *counter_increment == other.counter_increment
+            && *counter_set == other.counter_set
+            && *list_hints == other.list_hints
+            && *quotes == other.quotes
+            && *content_counters == other.content_counters
+            && *webkit_box_authored == other.webkit_box_authored
+            && *container_name == other.container_name
+            && *webkit_scrollbar == other.webkit_scrollbar
+            && *grid_template_columns == other.grid_template_columns
+            && *grid_template_rows == other.grid_template_rows
+            && *grid_template_areas == other.grid_template_areas
+            && *grid_auto_columns == other.grid_auto_columns
+            && *grid_auto_rows == other.grid_auto_rows
+            && *content == other.content
+            && *mask == other.mask
+            && *transitions == other.transitions
+            && *animations == other.animations
+            && *animation_name == other.animation_name
+            && *animation_timing_function == other.animation_timing_function
+            && ((*background_layers == other.background_layers
+                && *background_gradient == other.background_gradient)
+                || self.gradient_backgrounds_alike(other))
+    }
+
     /// VISIBILITY-PAINT: whether either style is `visibility: collapse` (see
     /// [`Self::copy_paint_only`]).
     fn visibility_collapses(&self, other: &ComputedStyle) -> bool {

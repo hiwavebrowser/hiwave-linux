@@ -1253,6 +1253,188 @@ impl rustkit_html::TreeSink for DocumentSink {
     }
 }
 
+/// Zero-clone sink for `Document::parse_fragment_in`: allocates fragment nodes
+/// directly in `doc` under a detached scratch root instead of building a
+/// throwaway `Document` and deep-cloning every node/attribute via `adopt_subtree`.
+struct FragmentSink<'a> {
+    doc: &'a Document,
+    root: Rc<Node>,
+    attr_merges: HashMap<NodeId, Vec<(String, String)>>,
+    grown: HashMap<NodeId, String>,
+}
+
+impl<'a> FragmentSink<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            root: Node::new(NodeId::new(0), NodeType::Document),
+            attr_merges: HashMap::new(),
+            grown: HashMap::new(),
+        }
+    }
+
+    fn create_node(&mut self, node_type: NodeType) -> Rc<Node> {
+        let id = NodeId::new(self.doc.next_id.get());
+        self.doc.next_id.set(id.raw() + 1);
+        let node = Node::new(id, node_type);
+        self.doc.table_insert(&node);
+        self.doc.note_default_muted(&node);
+        node
+    }
+
+    fn joined(&mut self, before: Option<Rc<Node>>, text: &str) -> bool {
+        let Some(before) = before else { return false };
+        let NodeType::Text(data) = &before.node_type else { return false };
+        self.grown.entry(before.id).or_insert_with(|| data.clone()).push_str(text);
+        true
+    }
+
+    fn finish_detached(mut self) -> Vec<Rc<Node>> {
+        if !self.grown.is_empty() {
+            let mut grown = std::mem::take(&mut self.grown);
+            let parents: HashMap<NodeId, Rc<Node>> = grown
+                .keys()
+                .filter_map(|id| self.doc.get_node(*id)?.parent())
+                .map(|p| (p.id, p))
+                .collect();
+            for parent in parents.values() {
+                for (at, child) in parent.children().into_iter().enumerate() {
+                    #[cfg(test)]
+                    CHILD_VISITS.with(|v| v.set(v.get() + 1));
+                    if let Some(text) = grown.remove(&child.id) {
+                        self.doc.replace_child_data(child, Some(at), NodeType::Text(text));
+                    }
+                }
+            }
+        }
+        if !self.attr_merges.is_empty() {
+            for (id, attrs) in std::mem::take(&mut self.attr_merges) {
+                let Some(node) = self.doc.get_node(id) else { continue };
+                let NodeType::Element { tag_name, namespace, attributes } = &node.node_type else {
+                    continue;
+                };
+                let mut merged = attributes.clone();
+                let mut names: HashSet<String> = attributes.keys().cloned().collect();
+                for (name, value) in attrs {
+                    if names.insert(name.clone()) {
+                        merged.insert(name, value);
+                    }
+                }
+                if merged.len() > attributes.len() {
+                    let data = NodeType::Element {
+                        tag_name: tag_name.clone(),
+                        namespace: namespace.clone(),
+                        attributes: merged,
+                    };
+                    self.doc.replace_node_data(id, data);
+                }
+            }
+        }
+        let top = std::mem::take(&mut *self.root.children.borrow_mut());
+        let mut nursery = self.doc.nursery.borrow_mut();
+        for child in &top {
+            *child.parent.borrow_mut() = None;
+            *child.prev_sibling.borrow_mut() = None;
+            *child.next_sibling.borrow_mut() = None;
+            child.child_index.set(0);
+            nursery.push(child.clone());
+        }
+        top
+    }
+}
+
+impl rustkit_html::TreeSink for FragmentSink<'_> {
+    type NodeId = Rc<Node>;
+
+    fn document(&mut self) -> Rc<Node> {
+        self.root.clone()
+    }
+
+    fn same_node(&self, a: &Rc<Node>, b: &Rc<Node>) -> bool {
+        Rc::ptr_eq(a, b)
+    }
+
+    fn append_doctype(&mut self, name: String, public_id: String, system_id: String) {
+        let node = self.create_node(NodeType::DocumentType { name, public_id, system_id });
+        self.root.append_child(node);
+    }
+
+    fn set_quirks_mode(&mut self, _mode: QuirksMode) {
+        // Fragment parsing never alters the target document's quirks mode.
+    }
+
+    fn create_element(&mut self, name: String, namespace: Namespace, attrs: Vec<(String, String)>) -> Rc<Node> {
+        let attributes: AttrMap = attrs.into_iter().collect();
+        let node = self.create_node(NodeType::Element {
+            tag_name: name,
+            namespace: namespace.uri().to_string(),
+            attributes,
+        });
+        if let Some(id) = node.get_attribute("id").filter(|v| !v.is_empty()) {
+            self.doc.by_id_first(id, &node);
+        }
+        node
+    }
+
+    fn create_comment(&mut self, data: String) -> Rc<Node> {
+        self.create_node(NodeType::Comment(data))
+    }
+
+    fn create_processing_instruction(&mut self, target: String, data: String) -> Rc<Node> {
+        self.create_node(NodeType::ProcessingInstruction { target, data })
+    }
+
+    fn append(&mut self, parent: &Rc<Node>, child: Rc<Node>) {
+        parent.append_child(child);
+    }
+
+    fn insert_before(&mut self, sibling: &Rc<Node>, child: Rc<Node>) {
+        if let Some(parent) = sibling.parent() {
+            parent.insert_before(child, sibling.clone());
+        }
+    }
+
+    fn append_text(&mut self, parent: &Rc<Node>, text: String) {
+        if !self.joined(parent.last_child(), &text) {
+            let node = self.create_node(NodeType::Text(text));
+            parent.append_child(node);
+        }
+    }
+
+    fn insert_text_before(&mut self, sibling: &Rc<Node>, text: String) {
+        if !self.joined(sibling.previous_sibling(), &text) {
+            let node = self.create_node(NodeType::Text(text));
+            if let Some(parent) = sibling.parent() {
+                parent.insert_before(node, sibling.clone());
+            }
+        }
+    }
+
+    fn parent(&self, node: &Rc<Node>) -> Option<Rc<Node>> {
+        node.parent()
+    }
+
+    fn detach(&mut self, node: &Rc<Node>) {
+        node.remove_from_parent();
+    }
+
+    fn reparent_children(&mut self, from: &Rc<Node>, to: &Rc<Node>) {
+        let children = from.children();
+        for child in children.iter().rev() {
+            child.remove_from_parent();
+        }
+        for child in children {
+            to.append_child(child);
+        }
+    }
+
+    fn add_attrs_if_missing(&mut self, target: &Rc<Node>, attrs: Vec<(String, String)>) {
+        if !attrs.is_empty() {
+            self.attr_merges.entry(target.id).or_default().extend(attrs);
+        }
+    }
+}
+
 impl Document {
     /// Create a new empty document.
     pub fn new() -> Self {
@@ -1893,28 +2075,8 @@ impl Document {
         scripting: bool,
     ) -> Result<Vec<Rc<Node>>, DomError> {
         context.quirks = self.quirks_mode.get();
-        let mut sink = rustkit_html::parse_fragment(html, DocumentSink::new(), context, scripting);
-        sink.finish();
-        Ok(sink
-            .doc
-            .root
-            .children()
-            .iter()
-            .map(|n| self.adopt_subtree(n))
-            .collect())
-    }
-
-    /// Copy `node` and its descendants (from another Document) into this
-    /// one as a detached subtree.
-    fn adopt_subtree(&self, node: &Rc<Node>) -> Rc<Node> {
-        let copy = self.create_node(node.node_type.clone());
-        if let Some(value) = copy.get_attribute("id").filter(|v| !v.is_empty()) {
-            self.by_id_first(value, &copy);
-        }
-        for child in node.children() {
-            copy.append_child(self.adopt_subtree(&child));
-        }
-        copy
+        let sink = rustkit_html::parse_fragment(html, FragmentSink::new(self), context, scripting);
+        Ok(sink.finish_detached())
     }
 
     /// The document's title as `document.title` reads it (HTML §3.1.3):
@@ -2773,5 +2935,39 @@ mod node_write_tests {
         let shapes: Vec<String> = nodes.iter().map(shape).collect();
         assert_eq!(shapes, ["li('1')", "li('2')"]);
         assert!(doc.parse_fragment("", "div").unwrap().is_empty());
+    }
+
+    #[test]
+    fn zero_clone_fragment_preserves_quirks_joined_text_svg_flag_and_sibling_detachment() {
+        let doc = Document::parse_html("<!doctype html><html><body><ul id=u></ul></body></html>").unwrap();
+        assert_eq!(doc.quirks_mode(), QuirksMode::NoQuirks);
+        assert!(!doc.has_svg());
+        let base_live = doc.live_node_count();
+
+        let nodes = doc
+            .parse_fragment(
+                "prefix &amp; more<li class='done' data-id='42'><div class='view'>\
+                 <input class='toggle' type='checkbox'><label id='lbl'>A &lt; B</label>\
+                 <svg width='10' height='10'></svg></div></li>tail",
+                "ul",
+            )
+            .unwrap();
+        assert_eq!(doc.quirks_mode(), QuirksMode::NoQuirks);
+        assert!(doc.has_svg());
+        assert_eq!(nodes.len(), 3);
+        for n in &nodes {
+            assert!(n.parent().is_none());
+            assert!(n.previous_sibling().is_none());
+            assert!(n.next_sibling().is_none());
+        }
+        assert_eq!(nodes[0].text_content(), "prefix & more");
+        assert_eq!(nodes[1].get_attribute("data-id"), Some("42"));
+        assert_eq!(nodes[2].text_content(), "tail");
+        assert_eq!(doc.get_element_by_id("lbl").unwrap().text_content(), "A < B");
+
+        // Dropping returned nodes + clearing nursery must leave zero leaked parser wrapper nodes.
+        drop(nodes);
+        doc.clear_nursery();
+        assert_eq!(doc.live_node_count(), base_live);
     }
 }

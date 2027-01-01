@@ -455,6 +455,61 @@ impl layout_ctx::LayoutCtx {
                             .get(name)
                             .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
                     };
+                    if self.defer_inline_svg_parse.get() {
+                        if let Some((ratio, natural_width, natural_height)) =
+                            Self::deferred_inline_svg_size(attributes)
+                        {
+                            let (width_attr, height_attr) = (attr_px("width"), attr_px("height"));
+                            let height_is_auto =
+                                matches!(style.height, rustkit_css::Length::Auto) && height_attr.is_none();
+                            if matches!(style.width, rustkit_css::Length::Auto) {
+                                style.width = match (width_attr, ratio) {
+                                    (Some(w), _) => rustkit_css::Length::Px(w),
+                                    (None, Some(_)) if height_is_auto => rustkit_css::Length::Percent(100.0),
+                                    (None, Some(_)) => rustkit_css::Length::Auto,
+                                    (None, None) => rustkit_css::Length::Px(300.0),
+                                };
+                            }
+                            if matches!(style.height, rustkit_css::Length::Auto) {
+                                style.height = match (height_attr, ratio) {
+                                    (Some(h), _) => rustkit_css::Length::Px(h),
+                                    (None, Some(_)) => rustkit_css::Length::Auto,
+                                    (None, None) => rustkit_css::Length::Px(150.0),
+                                };
+                            }
+                            let promoted = style.display == rustkit_css::Display::Inline;
+                            if promoted {
+                                style.display = rustkit_css::Display::InlineBlock;
+                            }
+                            self.with_building_lay(|lay| {
+                                let mut set = lay.svg_inline_display.borrow_mut();
+                                if promoted {
+                                    set.insert(node.id.raw());
+                                } else {
+                                    set.remove(&node.id.raw());
+                                }
+                            });
+                            let mut svg_box = LayoutBox::new(
+                                BoxType::Image {
+                                    url: layout_ctx::DEFERRED_INLINE_SVG_KEY.to_string(),
+                                    natural_width,
+                                    natural_height,
+                                },
+                                style.clone(),
+                            );
+                            Engine::transfer_positioning(&mut svg_box, &style);
+                            Engine::attach_identity(
+                                &mut svg_box,
+                                selector_path,
+                                attributes,
+                                &tag_lower,
+                                element_ids,
+                            );
+                            svg_box.node_id = Some(node.id.raw());
+                            return svg_box;
+                        }
+                        self.cache_inline_svg_one(node);
+                    }
                     let key = self.inline_svg_key_for(node);
                     let svg_cache = self.svg_cache.borrow();
                     let cached = svg_cache.get(&key);

@@ -957,7 +957,7 @@ impl JsRuntime {
         length: usize,
         function: HostFunction,
     ) -> Result<(), JsError> {
-        self.register_native(name, length, Box::new(move |args, _| function(args)), false, None)
+        self.register_simple_native(name, length, function, None)
     }
 
     /// [`register_host_function`](Self::register_host_function) for a
@@ -970,7 +970,7 @@ impl JsRuntime {
         op_arg: usize,
         function: HostFunction,
     ) -> Result<(), JsError> {
-        self.register_native(name, length, Box::new(move |args, _| function(args)), false, Some(op_arg))
+        self.register_simple_native(name, length, function, Some(op_arg))
     }
 
     /// Register `name` in the current realm: a function that answers with a new object carrying the
@@ -1032,7 +1032,12 @@ impl JsRuntime {
         length: usize,
         function: HostFunctionWithCaller,
     ) -> Result<(), JsError> {
-        self.register_native(name, length, function, true, None)
+        #[cfg(feature = "tape")]
+        tape::note(|| tape::Entry::Function { name: name.to_owned(), length, kind: "plain" });
+        #[cfg(feature = "tape")]
+        let function: HostFunctionWithCaller = tape::answers(name, function);
+        let slot = host_calls::slot(name);
+        self.sg.register_caller(name, length, function, slot, None)
     }
 
     /// [`register_host_function`](Self::register_host_function), also handing
@@ -1053,33 +1058,19 @@ impl JsRuntime {
         self.sg.register_stack(name, length, function)
     }
 
-    fn register_native(
+    fn register_simple_native(
         &mut self,
         name: &str,
         length: usize,
-        function: HostFunctionWithCaller,
-        with_caller: bool,
+        function: HostFunction,
         op_arg: Option<usize>,
     ) -> Result<(), JsError> {
         #[cfg(feature = "tape")]
         tape::note(|| tape::Entry::Function { name: name.to_owned(), length, kind: "plain" });
         #[cfg(feature = "tape")]
-        let function: HostFunctionWithCaller = tape::answers(name, function);
+        let function: HostFunction = tape::plain_answers(name, function);
         let slot = host_calls::slot(name);
-        let wrapped: HostFunctionWithCaller = Box::new(move |args, caller| {
-            let mut call = host_calls::enter(slot);
-            if call.timed() {
-                if let Some(i) = op_arg {
-                    let op = args.get(i).and_then(|v| match v {
-                        JsValue::String(s) => Some(s.as_str()),
-                        _ => None,
-                    });
-                    call.op(host_calls::op_key(op));
-                }
-            }
-            function(args, caller)
-        });
-        self.sg.register_plain(name, length, wrapped, with_caller)
+        self.sg.register_simple(name, length, function, slot, op_arg)
     }
 
     /// Register `name` in the current realm: a function that runs its first
@@ -2079,5 +2070,57 @@ mod tests {
                 assert_eq!((reports[0].frames[0].line, reports[0].frames[0].column), (2, 3), "{callee}");
             }
         }
+    }
+
+    #[test]
+    fn host_bridge_fast_path_round_trips_all_value_kinds_and_arities() {
+        let mut runtime = JsRuntime::new().unwrap();
+        runtime.register_html_dda_function("__makeDda").unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<Vec<JsValue>>::new()));
+        let cap = captured.clone();
+        runtime
+            .register_host_function(
+                "__echoAll",
+                2,
+                Box::new(move |args| {
+                    cap.lock().unwrap().push(args.to_vec());
+                    match args.first() {
+                        Some(JsValue::String(s)) => JsValue::String(s.clone()),
+                        Some(v) => v.clone(),
+                        None => JsValue::Undefined,
+                    }
+                }),
+            )
+            .unwrap();
+        let long_ascii = "a".repeat(200);
+        let long_utf8 = "é😀".repeat(60);
+        let script = format!(
+            r#"
+            var dda = __makeDda();
+            var r0 = __echoAll();
+            var r1 = __echoAll("hello", null, undefined, true, false, 42, 3.5, [1]);
+            var r2 = __echoAll("café😀", dda, function(){{}}, {{}}, Symbol("s"), 10n, 7, 8, 9, 10, 11, 12);
+            var r3 = __echoAll("{long_ascii}");
+            var r4 = __echoAll("{long_utf8}");
+            [r0 === undefined, r1 === "hello", r2 === "café😀", r3.length === 200, r4 === "{long_utf8}"].join(",");
+            "#
+        );
+        let out = runtime.evaluate_script(&script).unwrap();
+        assert_eq!(format!("{out:?}"), r#"String("true,true,true,true,true")"#);
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert!(calls[0].is_empty());
+        assert_eq!(
+            format!("{:?}", calls[1]),
+            r#"[String("hello"), Null, Undefined, Boolean(true), Boolean(false), Number(42.0), Number(3.5), Array]"#
+        );
+        assert_eq!(calls[2].len(), 12);
+        assert_eq!(format!("{:?}", calls[2][0]), r#"String("café😀")"#);
+        assert_eq!(format!("{:?}", calls[2][1]), "Undefined");
+        assert_eq!(format!("{:?}", calls[2][2]), "Function");
+        assert_eq!(format!("{:?}", calls[2][3]), "Object");
+        assert_eq!(format!("{:?}", calls[2][4]), "Object");
+        assert_eq!(format!("{:?}", calls[2][5]), "Object");
+        assert_eq!(format!("{:?}", calls[2][11]), "Number(12.0)");
     }
 }

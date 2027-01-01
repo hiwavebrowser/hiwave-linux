@@ -425,6 +425,9 @@ pub(crate) struct ForcedTree {
     pub(crate) max_scroll_y: f32,
     /// A single edit of the published tree changed no drawing commands.
     pub(crate) unchanged_paint: bool,
+    /// Inline `<svg>` XML serialization and parsing was deferred during the forced build;
+    /// end-of-task reuse must resolve any `DEFERRED_INLINE_SVG_KEY` boxes before painting.
+    pub(crate) svg_deferred: bool,
     pub(crate) stamp: Stamp,
 }
 
