@@ -3531,6 +3531,30 @@ impl ComputedStyle {
         masked == *self
     }
 
+    /// Whether `self` and `other` differ, if at all, only in paint properties
+    /// ([`Self::copy_paint_only`]) or visual/compositing properties that never
+    /// affect a box's own geometry (`opacity`, `transform`, `transform_origin`,
+    /// `translate`, `rotate`, `scale`, `z_index`, `z_index_declared`,
+    /// `animation_settled_opacity`).
+    ///
+    /// Callers reusing layout MUST additionally verify that changing a
+    /// transform does not change whether the box acts as a containing block
+    /// (`holds_fixed_boxes`) for any positioned/sticky descendant.
+    pub fn differs_only_in_paint_or_visual(&self, other: &ComputedStyle) -> bool {
+        let mut masked = other.clone();
+        masked.copy_paint_only(self);
+        masked.opacity = self.opacity;
+        masked.animation_settled_opacity = self.animation_settled_opacity;
+        masked.transform = self.transform.clone();
+        masked.transform_origin = self.transform_origin.clone();
+        masked.translate = self.translate.clone();
+        masked.rotate = self.rotate.clone();
+        masked.scale = self.scale.clone();
+        masked.z_index = self.z_index;
+        masked.z_index_declared = self.z_index_declared;
+        masked == *self
+    }
+
     /// VISIBILITY-PAINT: whether either style is `visibility: collapse` (see
     /// [`Self::copy_paint_only`]).
     fn visibility_collapses(&self, other: &ComputedStyle) -> bool {

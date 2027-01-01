@@ -282,3 +282,115 @@ fn a_forced_read_after_an_empty_set_answers_as_a_full_build() {
     // layout: boxes-verify laid them out fresh and compared.
     assert!(verified > 0, "no read was checked against a fresh layout");
 }
+
+const DROPDOWN_FIXTURE: &str = r#"<!doctype html>
+<style>
+  body { margin: 0; }
+  .dropdown { display: flex; flex-direction: column; position: relative; width: 140px; }
+  .toggle { position: absolute; top: 1px; left: 0; width: 100%; height: 30px; margin: 0; }
+  .label { position: relative; height: 32px; display: flex; align-items: center; }
+  .icon { position: relative; width: 32px; height: 32px; }
+  .icon-inner { display: block; position: absolute; top: 0; left: 0; }
+  .icon-inner span { position: absolute; display: block; width: 16px; height: 4px; top: 0; left: 0; transition: all 0.3s ease; }
+  .icon-inner span:nth-child(1) { transform: translate(2px, 0) rotate(35deg); }
+  .icon-inner span:nth-child(2) { transform: translate(14px, 0) rotate(145deg); }
+  .toggle:checked ~ .label .icon-inner span:nth-child(1) { transform: translate(2px, 0) rotate(-35deg); }
+  .toggle:checked ~ .label .icon-inner span:nth-child(2) { transform: translate(14px, 0) rotate(215deg); }
+  .menu { display: none; position: absolute; top: 100%; left: -8px; min-width: 200px; margin: 0; padding: 0 8px; list-style: none; }
+  .toggle:checked ~ .menu { display: flex; flex-direction: column; align-items: flex-start; }
+  .menu li { height: 24px; }
+  .after { height: 50px; }
+</style>
+<body>
+  <div class="dropdown">
+    <input id="toggle" class="toggle" type="checkbox">
+    <label for="toggle" class="label">
+      <span>More</span>
+      <div class="icon"><span class="icon-inner"><span></span><span></span></span></div>
+    </label>
+    <ul id="menu" class="menu"><li>US</li><li>World</li><li>Politics</li></ul>
+  </div>
+  <div id="after" class="after">After</div>
+</body>"#;
+
+#[test]
+fn abspos_dropdown_toggle_patches_in_boxes_and_default_modes_and_matches_verify() {
+    let script = r#"
+        var t = document.getElementById('toggle');
+        var m = document.getElementById('menu');
+        var a = document.getElementById('after');
+        var out = [];
+        for (var i = 0; i < 4; i++) {
+            t.click();
+            var r1 = m.getBoundingClientRect();
+            out.push([Math.round(r1.left), Math.round(r1.top), Math.round(r1.width), Math.round(r1.height), a.offsetTop].join(':'));
+            t.click();
+            var r2 = m.getBoundingClientRect();
+            out.push([Math.round(r2.width), Math.round(r2.height), a.offsetTop].join(':'));
+        }
+        window.__w = out.join('|');
+    "#;
+
+    // 1) Verify mode checks every single patched tree against a full layout.
+    set_retained_styles_for_test(Some(RetainedStyles::BoxesVerify));
+    let mismatches_before = splice_mismatches_for_test();
+    let mut verify_engine = Engine::new(EngineConfig::default()).expect("engine");
+    let v_view = verify_engine
+        .create_headless_view(Bounds { x: 0, y: 0, width: 600, height: 400 })
+        .expect("view");
+    verify_engine.load_html(v_view, DROPDOWN_FIXTURE).expect("load_html");
+    verify_engine.execute_script(v_view, script).unwrap();
+    let _ = verify_engine.relayout(v_view);
+    let expected = read(&mut verify_engine, v_view, "window.__w");
+    let verify_mismatches = splice_mismatches_for_test() - mismatches_before;
+    set_retained_styles_for_test(None);
+    assert_eq!(verify_mismatches, 0, "abspos dropdown patch differed from full layout");
+    assert!(expected.starts_with("-8:32:216:72:32|0:0:32"), "unexpected geometry: {expected}");
+
+    // 2) Both `Boxes` and `Off` must hit the localized abspos patch and return identical geometry.
+    for mode in [RetainedStyles::Boxes, RetainedStyles::Off] {
+        set_retained_styles_for_test(Some(mode));
+        let mut engine = Engine::new(EngineConfig::default()).expect("engine");
+        let view = engine
+            .create_headless_view(Bounds { x: 0, y: 0, width: 600, height: 400 })
+            .expect("view");
+        engine.load_html(view, DROPDOWN_FIXTURE).expect("load_html");
+        engine.execute_script(view, script).unwrap();
+        let _ = engine.relayout(view);
+        let actual = read(&mut engine, view, "window.__w");
+        let patches = engine.views.get(&view).unwrap().lay.abspos_patches.get();
+        set_retained_styles_for_test(None);
+        assert_eq!(actual, expected, "mode {mode:?} geometry diverged");
+        assert!(patches >= 8, "mode {mode:?} expected >=8 abspos patches, got {patches}");
+    }
+}
+
+#[test]
+fn inflow_sibling_resize_falls_back_cleanly_under_abspos_patch() {
+    let page = r#"<!doctype html>
+    <body style="margin:0">
+      <div id="a" style="height:20px">A</div>
+      <div id="b" style="height:20px">B</div>
+    </body>"#;
+    set_retained_styles_for_test(Some(RetainedStyles::BoxesVerify));
+    let mismatches_before = splice_mismatches_for_test();
+    let mut engine = Engine::new(EngineConfig::default()).expect("engine");
+    let view = engine
+        .create_headless_view(Bounds { x: 0, y: 0, width: 400, height: 300 })
+        .expect("view");
+    engine.load_html(view, page).expect("load_html");
+    engine
+        .execute_script(
+            view,
+            "var a = document.getElementById('a'), b = document.getElementById('b'); \
+             var y0 = b.offsetTop; a.style.height = '60px'; var y1 = b.offsetTop; \
+             window.__w = y0 + ',' + y1;",
+        )
+        .unwrap();
+    let _ = engine.relayout(view);
+    let out = read(&mut engine, view, "window.__w");
+    let mismatches = splice_mismatches_for_test() - mismatches_before;
+    set_retained_styles_for_test(None);
+    assert_eq!(out, "20,60");
+    assert_eq!(mismatches, 0);
+}

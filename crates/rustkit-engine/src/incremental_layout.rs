@@ -132,7 +132,7 @@ impl Retained {
     }
 }
 
-fn clear_stamps(b: &LayoutBox) {
+pub(crate) fn clear_stamps(b: &LayoutBox) {
     b.element_scroll.set((0.0, 0.0));
     b.sticky_rule.set(None);
     b.sticky_shift.set((0.0, 0.0));
@@ -143,6 +143,32 @@ fn clear_stamps(b: &LayoutBox) {
     }
 }
 
+/// Reference held by [`LastLaid`]: weak for the view's published `view.layout`
+/// (so `Rc::try_unwrap` / `Rc::make_mut` / `local_resize` never see an extra
+/// strong reference), strong for an unpublished forced layout tree.
+pub(crate) enum LaidRef {
+    Weak(std::rc::Weak<LayoutBox>),
+    Strong(Rc<LayoutBox>),
+}
+
+impl LaidRef {
+    pub(crate) fn into_rc(self) -> Option<Rc<LayoutBox>> {
+        match self {
+            LaidRef::Weak(w) => w.upgrade(),
+            LaidRef::Strong(rc) => Some(rc),
+        }
+    }
+}
+
+/// Lightweight handle to a view's last laid-out tree (no unlaid copy), used to
+/// patch paint/visual changes, checkbox/radio toggles, and standalone
+/// `position: absolute` insertions/removals without re-laying out the page.
+pub(crate) struct LastLaid {
+    pub(crate) key: Key,
+    pub(crate) raw: RawRoot,
+    pub(crate) laid: Option<LaidRef>,
+}
+
 /// The view published `tree`, the one its last layout returned: keep it as
 /// the retained laid-out tree instead of a copy.
 pub(crate) fn adopt(lay: &crate::layout_ctx::ViewLayout, tree: &Rc<LayoutBox>) {
@@ -150,6 +176,21 @@ pub(crate) fn adopt(lay: &crate::layout_ctx::ViewLayout, tree: &Rc<LayoutBox>) {
         if matches!(retained.laid, Laid::Pending) {
             retained.laid = Laid::Published(tree.clone());
         }
+    }
+    if let Some(last) = lay.last_laid.borrow_mut().as_mut() {
+        let same_strong = matches!(&last.laid, Some(LaidRef::Strong(rc)) if Rc::ptr_eq(rc, tree));
+        if last.laid.is_none() || same_strong {
+            last.laid = Some(LaidRef::Weak(Rc::downgrade(tree)));
+        }
+    }
+}
+
+/// A forced layout produced `tree` (not yet stored in `view.layout`): keep a
+/// strong handle until the next layout consumes or replaces it.
+pub(crate) fn adopt_forced(lay: &crate::layout_ctx::ViewLayout, tree: &Rc<LayoutBox>) {
+    adopt(lay, tree);
+    if let Some(last) = lay.last_laid.borrow_mut().as_mut() {
+        last.laid = Some(LaidRef::Strong(tree.clone()));
     }
 }
 

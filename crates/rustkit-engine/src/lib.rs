@@ -2962,6 +2962,8 @@ impl ViewState {
         self.lay.container_rules.set(false);
         self.lay.cq_units_seen.set(false);
         self.lay.incremental_layout.borrow_mut().take();
+        self.lay.last_laid.borrow_mut().take();
+        self.lay.abspos_patches.set(0);
         self.lay.focused_node.set(None);
         // Likewise the old page's transitions and their per-node values.
         self.lay.animations.borrow_mut().reset();

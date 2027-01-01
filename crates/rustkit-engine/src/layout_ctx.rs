@@ -781,6 +781,10 @@ pub(crate) struct ViewLayout {
     /// `RUSTKIT_INCREMENTAL_LAYOUT` is not `off`, and what that path did.
     pub(crate) incremental_layout: RefCell<Option<crate::incremental_layout::Retained>>,
     pub(crate) incremental_stats: RefCell<crate::incremental_layout::Stats>,
+    /// Lightweight handle to the view's last laid-out tree (no unlaid copy),
+    /// for localized paint/visual/control/abspos patching without a full layout.
+    pub(crate) last_laid: RefCell<Option<crate::incremental_layout::LastLaid>>,
+    pub(crate) abspos_patches: Cell<u64>,
     /// INC5 stage 2: the coming relayout's dirty set changed no style and no
     /// box, so its build may be skipped (`Engine::relayout` sets it, the
     /// next build takes it).
@@ -933,6 +937,8 @@ impl ViewLayout {
         self.script_unlaid_anim_controls.set(0);
         self.forced_tree.borrow_mut().take();
         self.forced_laid.borrow_mut().take();
+        self.last_laid.borrow_mut().take();
+        self.abspos_patches.set(0);
         self.answered_unverified.borrow_mut().take();
         self.forced_splice_stamp.borrow_mut().take();
         self.script_unlaid_unpublished.set(false);

@@ -933,6 +933,10 @@ impl Engine {
             }
             let build_as = building.for_build();
             let unsettled_before = (lay.container_unsettled.get(), lay.scrollbars_unsettled.get());
+            // Drop stale handles to the previous forced layout before rebuilding so
+            // `last_laid` can mutate in place when it is the sole remaining owner.
+            lay.forced_tree.borrow_mut().take();
+            lay.forced_laid.borrow_mut().take();
             let built = lctx.lay_out_document(
                 build_as.clone(),
                 None,
@@ -995,7 +999,7 @@ impl Engine {
                 let tree = forced_reuse::ForcedTree { tree: built.clone(), stamp, max_scroll_y: max_scroll.1, unchanged_paint: false };
                 (tree, lay.script_unlaid_serial.get())
             });
-            incremental_layout::adopt(&lay, &built);
+            incremental_layout::adopt_forced(&lay, &built);
             // FORCED-LAYOUT-REUSE: the end-of-task relayout paints this tree when nothing this
             // build read has changed by then (`forced_reuse`).
             *lay.forced_tree.borrow_mut() = forced_reuse::keeps_end_of_task_tree().then(|| {

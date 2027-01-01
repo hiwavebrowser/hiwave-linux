@@ -1307,6 +1307,480 @@ pub fn compare_rects(a: &LayoutBox, b: &LayoutBox, limit: usize) -> (usize, Vec<
     (count, shown)
 }
 
+/// Summary of what [`plan_abspos_and_paint`] validated before mutating a
+/// previously laid-out tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AbsposPatchSummary {
+    pub style_updates: u32,
+    pub control_updates: u32,
+    pub abspos_inserts: u32,
+    pub abspos_removes: u32,
+    pub abspos_replaces: u32,
+}
+
+fn has_explicit_inset(pre: Option<f32>, st: &Option<Length>) -> bool {
+    pre.is_some()
+        || st
+            .as_ref()
+            .is_some_and(|l| !matches!(l, Length::Auto | Length::FitContent))
+}
+
+fn is_table_display(d: Display) -> bool {
+    d.is_table()
+        || matches!(
+            d,
+            Display::TableRow
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableCell
+                | Display::TableCaption
+                | Display::TableColumn
+                | Display::TableColumnGroup
+        )
+}
+
+fn contains_fixed_or_sticky(b: &LayoutBox) -> bool {
+    b.position == Position::Fixed
+        || b.style.position == rustkit_css::Position::Fixed
+        || b.position == Position::Sticky
+        || b.style.position == rustkit_css::Position::Sticky
+        || b.children.iter().any(contains_fixed_or_sticky)
+}
+
+fn has_positioned_descendant(b: &LayoutBox) -> bool {
+    b.children.iter().any(|c| {
+        matches!(
+            c.position,
+            Position::Absolute | Position::Fixed | Position::Sticky
+        ) || matches!(
+            c.style.position,
+            rustkit_css::Position::Absolute
+                | rustkit_css::Position::Fixed
+                | rustkit_css::Position::Sticky
+        ) || has_positioned_descendant(c)
+    })
+}
+
+fn contains_container_box(b: &LayoutBox) -> bool {
+    b.style.container_type != ContainerType::Normal
+        || b.children.iter().any(contains_container_box)
+}
+
+fn abspos_can_relayout_alone(b: &LayoutBox, parent: &LayoutBox, cb_is_grid: bool) -> bool {
+    if b.position != Position::Absolute || cb_is_grid {
+        return false;
+    }
+    if is_table_display(parent.style.display)
+        || matches!(
+            parent.box_type,
+            BoxType::Image { .. } | BoxType::Inline | BoxType::Text(_) | BoxType::LineBreak
+        )
+    {
+        return false;
+    }
+    if b.style.writing_mode != WritingMode::HorizontalTb {
+        return false;
+    }
+    let has_h = has_explicit_inset(b.offsets.left, &b.style.left)
+        || has_explicit_inset(b.offsets.right, &b.style.right);
+    let has_v = has_explicit_inset(b.offsets.top, &b.style.top)
+        || has_explicit_inset(b.offsets.bottom, &b.style.bottom);
+    if !has_h || !has_v {
+        return false;
+    }
+    !contains_fixed_or_sticky(b) && !contains_container_box(b)
+}
+
+fn abspos_can_remove_alone(b: &LayoutBox, parent: &LayoutBox, cb_is_grid: bool) -> bool {
+    if b.position != Position::Absolute || cb_is_grid {
+        return false;
+    }
+    if is_table_display(parent.style.display)
+        || matches!(
+            parent.box_type,
+            BoxType::Image { .. } | BoxType::Inline | BoxType::Text(_) | BoxType::LineBreak
+        )
+    {
+        return false;
+    }
+    !contains_fixed_or_sticky(b)
+}
+
+/// Compare a previously laid-out box `l` against a freshly built unlaid box `f`
+/// for all build-time inputs that affect layout. Exhaustively destructures
+/// [`LayoutBox`] so newly added fields must be classified here.
+fn own_build_inputs_compatible(
+    l: &LayoutBox,
+    f: &LayoutBox,
+    summary: &mut AbsposPatchSummary,
+) -> Result<(), Fallback> {
+    let LayoutBox {
+        box_type,
+        dimensions: _,
+        style,
+        children: _,
+        position,
+        offsets,
+        float,
+        clear,
+        z_index: _,
+        stacking_context: _,
+        containing_block_index,
+        viewport: _,
+        sticky_state: _,
+        element_id: _,
+        identity,
+        link_href: _,
+        focused_caret: _,
+        focused_selection: _,
+        text_sources,
+        node_id,
+        text_lines: _,
+        text_flow_first_offset: _,
+        inline_flow: _,
+        inline_flow_end: _,
+        percent_height_is_auto: _,
+        children_laid_at: _,
+        abspos_cb_hint: _,
+        awaits_containing_block: _,
+        static_share_x: _,
+        root_element_height,
+        table_span,
+        table_widths: _,
+        table_caption_shift: _,
+        context_floats: _,
+        layout_memo: _,
+        element_scroll: _,
+        sticky_rule: _,
+        sticky_shift: _,
+        sticky_paths: _,
+        scrollbar_overflows,
+        scrollbar_thumb_hovered: _,
+        pseudo_animation_key,
+        edge_spaces_taken,
+        starts_wrapped_line: _,
+        list_marker,
+        inside_marker,
+        formatting_root: _,
+        used_grid_tracks: _,
+        text_line_pitch: _,
+        hit_overflow: _,
+        stack_order: _,
+        stack_gen: _,
+    } = l;
+
+    if *node_id != f.node_id
+        || *position != f.position
+        || *float != f.float
+        || *clear != f.clear
+        || *containing_block_index != f.containing_block_index
+        || identity.as_ref().map(|i| &i.tag) != f.identity.as_ref().map(|i| &i.tag)
+        || *text_sources != f.text_sources
+        || *root_element_height != f.root_element_height
+        || *table_span != f.table_span
+        || *pseudo_animation_key != f.pseudo_animation_key
+        || *edge_spaces_taken != f.edge_spaces_taken
+        || *list_marker != f.list_marker
+        || *inside_marker != f.inside_marker
+        || scrollbar_overflows.get() != f.scrollbar_overflows.get()
+        || !offsets_eq(offsets, &f.offsets)
+    {
+        return Err("box_inputs");
+    }
+
+    if !box_type_eq(box_type, &f.box_type) {
+        let same_control_size = matches!(
+            (box_type, &f.box_type),
+            (
+                BoxType::FormControl(crate::FormControlType::Checkbox { .. }),
+                BoxType::FormControl(crate::FormControlType::Checkbox { .. }),
+            ) | (
+                BoxType::FormControl(crate::FormControlType::Radio { .. }),
+                BoxType::FormControl(crate::FormControlType::Radio { .. }),
+            )
+        ) && match (box_type, &f.box_type) {
+            (
+                BoxType::FormControl(crate::FormControlType::Radio { name: a, .. }),
+                BoxType::FormControl(crate::FormControlType::Radio { name: b, .. }),
+            ) => a == b,
+            _ => true,
+        };
+        if !same_control_size {
+            return Err("box_type");
+        }
+        summary.control_updates += 1;
+    }
+
+    if !std::ptr::eq(&**style, &*f.style) && **style != *f.style {
+        if !style.differs_only_in_paint_or_visual(&f.style) {
+            return Err("layout_style");
+        }
+        if l.holds_fixed_boxes() != f.holds_fixed_boxes()
+            && (has_positioned_descendant(l) || has_positioned_descendant(f))
+        {
+            return Err("transform_containing_block");
+        }
+        summary.style_updates += 1;
+    }
+
+    Ok(())
+}
+
+fn child_slot_matches(l: &LayoutBox, f: &LayoutBox) -> bool {
+    l.node_id == f.node_id && l.pseudo_animation_key == f.pseudo_animation_key
+}
+
+fn plan_node(
+    l: &LayoutBox,
+    f: &LayoutBox,
+    cb_is_grid: bool,
+    summary: &mut AbsposPatchSummary,
+) -> Result<(), Fallback> {
+    own_build_inputs_compatible(l, f, summary)?;
+    let child_cb_is_grid = if l.is_abspos_containing_block() {
+        l.style.display.is_grid()
+    } else {
+        cb_is_grid
+    };
+
+    let lc = &l.children;
+    let fc = &f.children;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < lc.len() || j < fc.len() {
+        if i < lc.len() && j < fc.len() && child_slot_matches(&lc[i], &fc[j]) {
+            let saved = *summary;
+            if let Err(why) = plan_node(&lc[i], &fc[j], child_cb_is_grid, summary) {
+                *summary = saved;
+                if lc[i].position == Position::Absolute
+                    && fc[j].position == Position::Absolute
+                    && abspos_can_remove_alone(&lc[i], l, child_cb_is_grid)
+                    && abspos_can_relayout_alone(&fc[j], l, child_cb_is_grid)
+                {
+                    summary.abspos_replaces += 1;
+                } else {
+                    return Err(why);
+                }
+            }
+            i += 1;
+            j += 1;
+        } else if j < fc.len()
+            && fc[j].position == Position::Absolute
+            && fc[j].node_id.is_some()
+            && !lc[i..].iter().any(|c| child_slot_matches(c, &fc[j]))
+        {
+            if !abspos_can_relayout_alone(&fc[j], l, child_cb_is_grid) {
+                return Err("abspos_insert_refused");
+            }
+            summary.abspos_inserts += 1;
+            j += 1;
+        } else if i < lc.len()
+            && lc[i].position == Position::Absolute
+            && lc[i].node_id.is_some()
+            && !fc[j..].iter().any(|c| child_slot_matches(&lc[i], c))
+        {
+            if !abspos_can_remove_alone(&lc[i], l, child_cb_is_grid) {
+                return Err("abspos_remove_refused");
+            }
+            summary.abspos_removes += 1;
+            i += 1;
+        } else {
+            return Err("children_shape");
+        }
+    }
+    Ok(())
+}
+
+/// Read-only check: whether `laid` (a previously laid-out tree) can be updated
+/// in place to match a full layout of `fresh` by applying only paint/visual
+/// style updates, checkbox/radio state updates, and localized standalone
+/// insertion/removal/relayout of `position: absolute` subtrees.
+///
+/// Allocates nothing; returns `Err` on the first in-flow difference so the
+/// caller falls back to full layout with negligible overhead.
+pub fn plan_abspos_and_paint(
+    laid: &LayoutBox,
+    fresh: &LayoutBox,
+    viewport: (f32, f32),
+) -> Result<AbsposPatchSummary, Fallback> {
+    if viewport.0 <= 0.0 || viewport.1 <= 0.0 {
+        return Err("no_viewport");
+    }
+    let mut summary = AbsposPatchSummary::default();
+    let root_cb_is_grid = laid.is_abspos_containing_block() && laid.style.display.is_grid();
+    plan_node(laid, fresh, root_cb_is_grid, &mut summary)?;
+    Ok(summary)
+}
+
+fn layout_standalone_abspos(
+    new_abs: &mut LayoutBox,
+    cb: &Dimensions,
+    viewport: (f32, f32),
+) -> u64 {
+    let before = layout_visits();
+    crate::layout_memo::bump_epoch();
+    new_abs.set_viewport(viewport.0, viewport.1);
+    new_abs.dimensions = Dimensions {
+        content: Rect::new(cb.content.x, cb.content.y, 0.0, 0.0),
+        ..Default::default()
+    };
+    new_abs.awaits_containing_block = true;
+    let walks = (
+        crate::positioned::RootWalks::set(viewport.0 > 0.0 && viewport.1 > 0.0),
+        crate::positioned::ContainingBlockWalk::set(viewport.1 > 0.0),
+    );
+    new_abs.reanchor_absolute(cb, true);
+    new_abs.lay_out_absolute_boxes();
+    drop(walks);
+    debug_assert!(
+        !LayoutBox::any_awaits_containing_block(new_abs),
+        "standalone abspos left an out-of-flow box unlaid"
+    );
+    if !matches!(
+        new_abs.box_type,
+        BoxType::Inline | BoxType::Text(_) | BoxType::LineBreak
+    ) {
+        let inner = new_abs.dimensions.clone();
+        for child in &mut new_abs.children {
+            LayoutBox::shift_relative_subtree(child, &inner);
+        }
+    }
+    if crate::layout_memo::memo_mode() != crate::layout_memo::MemoMode::Off {
+        crate::layout_memo::clear_memos(new_abs);
+    }
+    layout_visits() - before
+}
+
+fn apply_node(
+    l: &mut LayoutBox,
+    f: &LayoutBox,
+    cb: &Dimensions,
+    cb_is_grid: bool,
+    viewport: (f32, f32),
+    visits: &mut u64,
+) {
+    if !std::ptr::eq(&*l.style, &*f.style) {
+        l.style = f.style.clone();
+    }
+    if !box_type_eq(&l.box_type, &f.box_type) {
+        l.box_type = f.box_type.clone();
+    }
+    if l.element_id != f.element_id {
+        l.element_id = f.element_id;
+    }
+    if l.identity != f.identity {
+        l.identity = f.identity.clone();
+    }
+    if l.link_href != f.link_href {
+        l.link_href = f.link_href.clone();
+    }
+    l.focused_caret = f.focused_caret;
+    l.focused_selection = f.focused_selection;
+    l.z_index = f.z_index;
+    if l.stacking_context != f.stacking_context {
+        l.stacking_context = f.stacking_context.clone();
+    }
+
+    let (child_cb, child_cb_is_grid) = if l.is_abspos_containing_block() {
+        (l.abspos_containing_block(), l.style.display.is_grid())
+    } else {
+        (cb.clone(), cb_is_grid)
+    };
+
+    // Fast path: same child count and every slot matches with no abspos replace needed.
+    let same_slots = l.children.len() == f.children.len()
+        && l.children
+            .iter()
+            .zip(&f.children)
+            .all(|(lc, fc)| child_slot_matches(lc, fc));
+    if same_slots {
+        for (lc, fc) in l.children.iter_mut().zip(&f.children) {
+            let mut probe = AbsposPatchSummary::default();
+            if lc.position == Position::Absolute
+                && fc.position == Position::Absolute
+                && plan_node(lc, fc, child_cb_is_grid, &mut probe).is_err()
+            {
+                let mut laid_abs = fc.clone();
+                *visits += layout_standalone_abspos(&mut laid_abs, &child_cb, viewport);
+                *lc = laid_abs;
+            } else {
+                apply_node(lc, fc, &child_cb, child_cb_is_grid, viewport, visits);
+            }
+        }
+        return;
+    }
+
+    let mut old_children: Vec<Option<LayoutBox>> = std::mem::take(&mut l.children)
+        .into_iter()
+        .map(Some)
+        .collect();
+    let mut new_children = Vec::with_capacity(f.children.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old_children.len() || j < f.children.len() {
+        if i < old_children.len()
+            && j < f.children.len()
+            && child_slot_matches(old_children[i].as_ref().unwrap(), &f.children[j])
+        {
+            let mut lc = old_children[i].take().unwrap();
+            let fc = &f.children[j];
+            let mut probe = AbsposPatchSummary::default();
+            if lc.position == Position::Absolute
+                && fc.position == Position::Absolute
+                && plan_node(&lc, fc, child_cb_is_grid, &mut probe).is_err()
+            {
+                let mut laid_abs = fc.clone();
+                *visits += layout_standalone_abspos(&mut laid_abs, &child_cb, viewport);
+                new_children.push(laid_abs);
+            } else {
+                apply_node(&mut lc, fc, &child_cb, child_cb_is_grid, viewport, visits);
+                new_children.push(lc);
+            }
+            i += 1;
+            j += 1;
+        } else if j < f.children.len()
+            && f.children[j].position == Position::Absolute
+            && f.children[j].node_id.is_some()
+            && !old_children[i..]
+                .iter()
+                .any(|c| child_slot_matches(c.as_ref().unwrap(), &f.children[j]))
+        {
+            let mut laid_abs = f.children[j].clone();
+            *visits += layout_standalone_abspos(&mut laid_abs, &child_cb, viewport);
+            new_children.push(laid_abs);
+            j += 1;
+        } else {
+            let removed = old_children[i].take();
+            debug_assert!(removed.is_some_and(|c| c.position == Position::Absolute));
+            i += 1;
+        }
+    }
+    l.children = new_children;
+}
+
+/// Apply a patch validated by [`plan_abspos_and_paint`] to `laid` (which MUST
+/// have its pre-`finish_root` dimensions restored and engine stamps cleared).
+/// Returns the number of boxes laid out in standalone abspos subtrees.
+pub fn apply_abspos_and_paint(
+    laid: &mut LayoutBox,
+    fresh: &LayoutBox,
+    viewport: (f32, f32),
+    cb_width: f32,
+) -> u64 {
+    let mut visits = 0;
+    let initial_cb = if laid.is_abspos_containing_block() {
+        laid.abspos_containing_block()
+    } else {
+        Dimensions {
+            content: Rect::new(0.0, 0.0, cb_width.max(0.0), viewport.1),
+            ..Default::default()
+        }
+    };
+    let root_cb_is_grid = laid.is_abspos_containing_block() && laid.style.display.is_grid();
+    apply_node(laid, fresh, &initial_cb, root_cb_is_grid, viewport, &mut visits);
+    laid.forget_hit_overflow();
+    visits
+}
+
 #[cfg(test)]
 mod block_resize_tests {
     use super::*;
@@ -1522,5 +1996,190 @@ fn compare_into(
             compare_into(x, y, path, count, shown, limit);
             path.pop();
         }
+    }
+}
+
+#[cfg(test)]
+mod abspos_patch_tests {
+    use super::*;
+    use rustkit_css::{ComputedStyle, FlexDirection, TransformList, TransformOp};
+
+    fn make_block(node: usize) -> LayoutBox {
+        let mut b = LayoutBox::new(BoxType::Block, ComputedStyle::new());
+        b.node_id = Some(node);
+        b
+    }
+
+    fn full_layout(input: &LayoutBox, vp: (f32, f32)) -> LayoutBox {
+        let mut b = input.clone();
+        b.set_viewport(vp.0, vp.1);
+        let cb = Dimensions {
+            content: Rect::new(0.0, 0.0, vp.0, 0.0),
+            ..Default::default()
+        };
+        let mut mc = MarginCollapseContext::new();
+        mc.children_are_formatting_roots = true;
+        b.layout_with_collapse(&cb, &mut mc, &mut FloatContext::new());
+        b
+    }
+
+    fn dropdown_page(open: bool, rotated: bool) -> LayoutBox {
+        let mut root = make_block(1);
+        let mut body = make_block(2);
+        let mut dropdown = make_block(3);
+        dropdown.style.display = Display::Flex;
+        dropdown.style.flex_direction = FlexDirection::Column;
+        dropdown.style.position = rustkit_css::Position::Relative;
+        dropdown.style.width = Length::Px(120.0);
+        dropdown.style.height = Length::Px(32.0);
+
+        let mut toggle = LayoutBox::new(
+            BoxType::FormControl(crate::FormControlType::Checkbox { checked: open }),
+            ComputedStyle::new(),
+        );
+        toggle.node_id = Some(4);
+        toggle.position = Position::Absolute;
+        toggle.style.position = rustkit_css::Position::Absolute;
+        toggle.offsets.top = Some(1.0);
+        toggle.offsets.left = Some(0.0);
+        toggle.style.top = Some(Length::Px(1.0));
+        toggle.style.left = Some(Length::Px(0.0));
+        dropdown.children.push(toggle);
+
+        let mut icon = make_block(5);
+        icon.position = Position::Absolute;
+        icon.style.position = rustkit_css::Position::Absolute;
+        icon.offsets.top = Some(4.0);
+        icon.offsets.left = Some(8.0);
+        icon.style.top = Some(Length::Px(4.0));
+        icon.style.left = Some(Length::Px(8.0));
+        icon.style.width = Length::Px(16.0);
+        icon.style.height = Length::Px(4.0);
+        icon.style.transform = TransformList {
+            ops: vec![TransformOp::Rotate(if rotated { -35.0 } else { 35.0 })],
+        };
+        dropdown.children.push(icon);
+
+        if open {
+            let mut menu = make_block(6);
+            menu.position = Position::Absolute;
+            menu.style.display = Display::Flex;
+            menu.style.flex_direction = FlexDirection::Column;
+            menu.style.position = rustkit_css::Position::Absolute;
+            menu.style.top = Some(Length::Percent(100.0));
+            menu.offsets.left = Some(-8.0);
+            menu.style.left = Some(Length::Px(-8.0));
+            menu.style.min_width = Length::Px(200.0);
+            let mut item = make_block(7);
+            item.style.height = Length::Px(24.0);
+            menu.children.push(item);
+            dropdown.children.push(menu);
+        }
+
+        body.children.push(dropdown);
+        let mut after = make_block(8);
+        after.style.height = Length::Px(40.0);
+        body.children.push(after);
+        root.children.push(body);
+        root
+    }
+
+    #[test]
+    fn dropdown_open_and_close_match_full_layout() {
+        let vp = (800.0, 600.0);
+        let closed_unlaid = dropdown_page(false, false);
+        let open_unlaid = dropdown_page(true, true);
+
+        let mut laid = full_layout(&closed_unlaid, vp);
+        let summary = plan_abspos_and_paint(&laid, &open_unlaid, vp).expect("open should patch");
+        assert_eq!(summary.abspos_inserts, 1);
+        assert_eq!(summary.control_updates, 1);
+        assert_eq!(summary.style_updates, 1);
+        let visits = apply_abspos_and_paint(&mut laid, &open_unlaid, vp, vp.0);
+        assert!(visits > 0 && visits <= 4, "only menu subtree laid out (visits={visits})");
+        let full_open = full_layout(&open_unlaid, vp);
+        let (count, shown) = compare_rects(&laid, &full_open, 8);
+        assert_eq!(count, 0, "open patch differs from full layout: {shown:?}");
+
+        // Close again.
+        let summary = plan_abspos_and_paint(&laid, &closed_unlaid, vp).expect("close should patch");
+        assert_eq!(summary.abspos_removes, 1);
+        assert_eq!(summary.control_updates, 1);
+        assert_eq!(summary.style_updates, 1);
+        let visits = apply_abspos_and_paint(&mut laid, &closed_unlaid, vp, vp.0);
+        assert_eq!(visits, 0, "removing abspos lays out 0 boxes");
+        let full_closed = full_layout(&closed_unlaid, vp);
+        let (count, shown) = compare_rects(&laid, &full_closed, 8);
+        assert_eq!(count, 0, "close patch differs from full layout: {shown:?}");
+    }
+
+    #[test]
+    fn inflow_height_change_refuses_abspos_patch() {
+        let vp = (800.0, 600.0);
+        let a = dropdown_page(false, false);
+        let mut b = dropdown_page(false, false);
+        b.children[0].children[1].style.height = Length::Px(80.0);
+        let laid = full_layout(&a, vp);
+        assert_eq!(plan_abspos_and_paint(&laid, &b, vp), Err("layout_style"));
+    }
+
+    #[test]
+    fn transform_flip_over_positioned_descendant_refuses_patch() {
+        let vp = (800.0, 600.0);
+        let mut a = make_block(1);
+        let mut body = make_block(2);
+        let mut wrap = make_block(3);
+        let mut abs = make_block(4);
+        abs.position = Position::Absolute;
+        abs.style.position = rustkit_css::Position::Absolute;
+        abs.offsets.top = Some(0.0);
+        abs.offsets.left = Some(0.0);
+        abs.style.top = Some(Length::Px(0.0));
+        abs.style.left = Some(Length::Px(0.0));
+        abs.style.width = Length::Px(20.0);
+        abs.style.height = Length::Px(20.0);
+        wrap.children.push(abs);
+        body.children.push(wrap);
+        a.children.push(body);
+
+        let mut b = a.clone();
+        b.children[0].children[0].style.transform = TransformList {
+            ops: vec![TransformOp::Rotate(10.0)],
+        };
+        let laid = full_layout(&a, vp);
+        assert_eq!(
+            plan_abspos_and_paint(&laid, &b, vp),
+            Err("transform_containing_block")
+        );
+    }
+
+    #[test]
+    fn auto_inset_abspos_refuses_patch() {
+        let vp = (800.0, 600.0);
+        let a = dropdown_page(false, false);
+        let mut b = dropdown_page(true, true);
+        // Remove horizontal inset so static position matters.
+        let menu = b.children[0].children[0].children.last_mut().unwrap();
+        menu.offsets.left = None;
+        menu.style.left = None;
+        let laid = full_layout(&a, vp);
+        assert_eq!(
+            plan_abspos_and_paint(&laid, &b, vp),
+            Err("abspos_insert_refused")
+        );
+    }
+
+    #[test]
+    fn grid_parent_abspos_refuses_patch() {
+        let vp = (800.0, 600.0);
+        let mut a = dropdown_page(false, false);
+        a.children[0].children[0].style.display = Display::Grid;
+        let mut b = dropdown_page(true, true);
+        b.children[0].children[0].style.display = Display::Grid;
+        let laid = full_layout(&a, vp);
+        assert_eq!(
+            plan_abspos_and_paint(&laid, &b, vp),
+            Err("abspos_insert_refused")
+        );
     }
 }
