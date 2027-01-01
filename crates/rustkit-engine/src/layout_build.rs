@@ -1201,8 +1201,10 @@ impl layout_ctx::LayoutCtx {
             if !lay.container_rules.get() && !lay.cq_units_seen.get() {
                 if let Some(prev) = previous.filter(|p| p.key == inc_key && p.raw.body_height.is_none()) {
                     if let Some(prev_rc) = prev.laid.and_then(|r| r.into_rc()) {
-                        if rustkit_layout::incremental::plan_abspos_and_paint(&prev_rc, &root_box, bounds).is_ok() {
-                            let _layout_time = time_stage(Stage::Layout);
+                        let _layout_time = time_stage(Stage::Layout);
+                        if let Ok(plan) =
+                            rustkit_layout::incremental::plan_abspos_and_paint(&prev_rc, &root_box, bounds)
+                        {
                             let mut laid = Rc::unwrap_or_clone(prev_rc);
                             laid.dimensions.content.width = prev.raw.root.0;
                             laid.dimensions.content.height = prev.raw.root.1;
@@ -1210,6 +1212,7 @@ impl layout_ctx::LayoutCtx {
                             let _visits = rustkit_layout::incremental::apply_abspos_and_paint(
                                 &mut laid,
                                 &root_box,
+                                &plan,
                                 bounds,
                                 cb_width,
                             );

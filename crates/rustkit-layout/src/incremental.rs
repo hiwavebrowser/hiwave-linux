@@ -1318,6 +1318,16 @@ pub struct AbsposPatchSummary {
     pub abspos_replaces: u32,
 }
 
+/// Validated patch plan returned by [`plan_abspos_and_paint`] and consumed by
+/// [`apply_abspos_and_paint`] in a single O(N) pass without re-probing subtrees.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AbsposPatchPlan {
+    pub summary: AbsposPatchSummary,
+    /// DFS pre-order visit ids of matched `Position::Absolute` boxes in `laid`
+    /// that must be replaced and re-laid out standalone.
+    replace_ids: Vec<u32>,
+}
+
 fn has_explicit_inset(pre: Option<f32>, st: &Option<Length>) -> bool {
     pre.is_some()
         || st
@@ -1407,6 +1417,115 @@ fn abspos_can_remove_alone(b: &LayoutBox, parent: &LayoutBox, cb_is_grid: bool) 
     !contains_fixed_or_sticky(b)
 }
 
+fn box_type_compatible_for_patch(a: &BoxType, b: &BoxType) -> Result<bool, Fallback> {
+    if box_type_eq(a, b) {
+        return Ok(false);
+    }
+    let same_size_box = match (a, b) {
+        (
+            BoxType::FormControl(crate::FormControlType::Checkbox { .. }),
+            BoxType::FormControl(crate::FormControlType::Checkbox { .. }),
+        ) => true,
+        (
+            BoxType::FormControl(crate::FormControlType::Radio { name: a, .. }),
+            BoxType::FormControl(crate::FormControlType::Radio { name: b, .. }),
+        ) => a == b,
+        (
+            BoxType::Image {
+                url: u1,
+                natural_width: w1,
+                natural_height: h1,
+            },
+            BoxType::Image {
+                url: u2,
+                natural_width: w2,
+                natural_height: h2,
+            },
+        ) => {
+            u1.starts_with("inline-svg:")
+                && u2.starts_with("inline-svg:")
+                && w1 == w2
+                && h1 == h2
+        }
+        _ => false,
+    };
+    if same_size_box {
+        Ok(true)
+    } else {
+        Err("box_type")
+    }
+}
+
+/// Fast structural pre-check (zero `ComputedStyle` comparisons) so frames that
+/// add/remove/reorder in-flow boxes reject in microseconds without comparing
+/// styles across unchanged prefix subtrees.
+fn plan_structure_node(l: &LayoutBox, f: &LayoutBox, cb_is_grid: bool) -> Result<(), Fallback> {
+    if l.node_id != f.node_id
+        || l.position != f.position
+        || l.float != f.float
+        || l.clear != f.clear
+        || l.containing_block_index != f.containing_block_index
+        || l.root_element_height != f.root_element_height
+        || l.table_span != f.table_span
+        || l.pseudo_animation_key != f.pseudo_animation_key
+        || l.edge_spaces_taken != f.edge_spaces_taken
+        || l.list_marker != f.list_marker
+        || l.inside_marker != f.inside_marker
+        || l.scrollbar_overflows.get() != f.scrollbar_overflows.get()
+        || !offsets_eq(&l.offsets, &f.offsets)
+    {
+        return Err("box_inputs");
+    }
+    box_type_compatible_for_patch(&l.box_type, &f.box_type)?;
+
+    let child_cb_is_grid = if l.is_abspos_containing_block() {
+        l.style.display.is_grid()
+    } else {
+        cb_is_grid
+    };
+    let lc = &l.children;
+    let fc = &f.children;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < lc.len() || j < fc.len() {
+        if i < lc.len() && j < fc.len() && child_slot_matches(&lc[i], &fc[j]) {
+            if let Err(why) = plan_structure_node(&lc[i], &fc[j], child_cb_is_grid) {
+                if lc[i].position == Position::Absolute
+                    && fc[j].position == Position::Absolute
+                    && abspos_can_remove_alone(&lc[i], l, child_cb_is_grid)
+                    && abspos_can_relayout_alone(&fc[j], l, child_cb_is_grid)
+                {
+                    // Eligible standalone abspos replacement; Pass 2 will record it.
+                } else {
+                    return Err(why);
+                }
+            }
+            i += 1;
+            j += 1;
+        } else if j < fc.len()
+            && fc[j].position == Position::Absolute
+            && fc[j].node_id.is_some()
+            && !lc[i..].iter().any(|c| child_slot_matches(c, &fc[j]))
+        {
+            if !abspos_can_relayout_alone(&fc[j], l, child_cb_is_grid) {
+                return Err("abspos_insert_refused");
+            }
+            j += 1;
+        } else if i < lc.len()
+            && lc[i].position == Position::Absolute
+            && lc[i].node_id.is_some()
+            && !fc[j..].iter().any(|c| child_slot_matches(&lc[i], c))
+        {
+            if !abspos_can_remove_alone(&lc[i], l, child_cb_is_grid) {
+                return Err("abspos_remove_refused");
+            }
+            i += 1;
+        } else {
+            return Err("children_shape");
+        }
+    }
+    Ok(())
+}
+
 /// Compare a previously laid-out box `l` against a freshly built unlaid box `f`
 /// for all build-time inputs that affect layout. Exhaustively destructures
 /// [`LayoutBox`] so newly added fields must be classified here.
@@ -1489,42 +1608,11 @@ fn own_build_inputs_compatible(
         return Err("box_inputs");
     }
 
-    if !box_type_eq(box_type, &f.box_type) {
-        let same_size_box = match (box_type, &f.box_type) {
-            (
-                BoxType::FormControl(crate::FormControlType::Checkbox { .. }),
-                BoxType::FormControl(crate::FormControlType::Checkbox { .. }),
-            ) => true,
-            (
-                BoxType::FormControl(crate::FormControlType::Radio { name: a, .. }),
-                BoxType::FormControl(crate::FormControlType::Radio { name: b, .. }),
-            ) => a == b,
-            (
-                BoxType::Image {
-                    url: u1,
-                    natural_width: w1,
-                    natural_height: h1,
-                },
-                BoxType::Image {
-                    url: u2,
-                    natural_width: w2,
-                    natural_height: h2,
-                },
-            ) => {
-                u1.starts_with("inline-svg:")
-                    && u2.starts_with("inline-svg:")
-                    && w1 == w2
-                    && h1 == h2
-            }
-            _ => false,
-        };
-        if !same_size_box {
-            return Err("box_type");
-        }
+    if box_type_compatible_for_patch(box_type, &f.box_type)? {
         summary.control_updates += 1;
     }
 
-    if !std::ptr::eq(&**style, &*f.style) && **style != *f.style {
+    if !std::ptr::eq(&**style, &*f.style) {
         if !style.differs_only_in_paint_or_visual(&f.style) {
             return Err("layout_style");
         }
@@ -1548,6 +1636,8 @@ fn plan_node(
     f: &LayoutBox,
     cb_is_grid: bool,
     summary: &mut AbsposPatchSummary,
+    next_id: &mut u32,
+    replace_ids: &mut Vec<u32>,
 ) -> Result<(), Fallback> {
     own_build_inputs_compatible(l, f, summary)?;
     let child_cb_is_grid = if l.is_abspos_containing_block() {
@@ -1562,14 +1652,27 @@ fn plan_node(
     while i < lc.len() || j < fc.len() {
         if i < lc.len() && j < fc.len() && child_slot_matches(&lc[i], &fc[j]) {
             let saved = *summary;
-            if let Err(why) = plan_node(&lc[i], &fc[j], child_cb_is_grid, summary) {
+            let saved_replaces = replace_ids.len();
+            let child_id = *next_id;
+            *next_id += 1;
+            if let Err(why) = plan_node(
+                &lc[i],
+                &fc[j],
+                child_cb_is_grid,
+                summary,
+                next_id,
+                replace_ids,
+            ) {
                 *summary = saved;
+                replace_ids.truncate(saved_replaces);
+                *next_id = child_id + 1;
                 if lc[i].position == Position::Absolute
                     && fc[j].position == Position::Absolute
                     && abspos_can_remove_alone(&lc[i], l, child_cb_is_grid)
                     && abspos_can_relayout_alone(&fc[j], l, child_cb_is_grid)
                 {
                     summary.abspos_replaces += 1;
+                    replace_ids.push(child_id);
                 } else {
                     return Err(why);
                 }
@@ -1608,20 +1711,34 @@ fn plan_node(
 /// style updates, checkbox/radio state updates, and localized standalone
 /// insertion/removal/relayout of `position: absolute` subtrees.
 ///
-/// Allocates nothing; returns `Err` on the first in-flow difference so the
-/// caller falls back to full layout with negligible overhead.
+/// Runs a fast structural pass first (zero `ComputedStyle` comparisons) so
+/// in-flow DOM edits reject in microseconds, then validates style/input
+/// compatibility and records exact abspos replacement indices for O(N) apply.
 pub fn plan_abspos_and_paint(
     laid: &LayoutBox,
     fresh: &LayoutBox,
     viewport: (f32, f32),
-) -> Result<AbsposPatchSummary, Fallback> {
+) -> Result<AbsposPatchPlan, Fallback> {
     if viewport.0 <= 0.0 || viewport.1 <= 0.0 {
         return Err("no_viewport");
     }
-    let mut summary = AbsposPatchSummary::default();
     let root_cb_is_grid = laid.is_abspos_containing_block() && laid.style.display.is_grid();
-    plan_node(laid, fresh, root_cb_is_grid, &mut summary)?;
-    Ok(summary)
+    plan_structure_node(laid, fresh, root_cb_is_grid)?;
+    let mut summary = AbsposPatchSummary::default();
+    let mut next_id = 0u32;
+    let mut replace_ids = Vec::new();
+    plan_node(
+        laid,
+        fresh,
+        root_cb_is_grid,
+        &mut summary,
+        &mut next_id,
+        &mut replace_ids,
+    )?;
+    Ok(AbsposPatchPlan {
+        summary,
+        replace_ids,
+    })
 }
 
 fn layout_standalone_abspos(
@@ -1667,8 +1784,10 @@ fn apply_node(
     l: &mut LayoutBox,
     f: &LayoutBox,
     cb: &Dimensions,
-    cb_is_grid: bool,
     viewport: (f32, f32),
+    next_id: &mut u32,
+    replace_ids: &[u32],
+    replace_cursor: &mut usize,
     visits: &mut u64,
 ) {
     if !std::ptr::eq(&*l.style, &*f.style) {
@@ -1693,13 +1812,15 @@ fn apply_node(
         l.stacking_context = f.stacking_context.clone();
     }
 
-    let (child_cb, child_cb_is_grid) = if l.is_abspos_containing_block() {
-        (l.abspos_containing_block(), l.style.display.is_grid())
+    let own_cb;
+    let child_cb = if l.is_abspos_containing_block() {
+        own_cb = l.abspos_containing_block();
+        &own_cb
     } else {
-        (cb.clone(), cb_is_grid)
+        cb
     };
 
-    // Fast path: same child count and every slot matches with no abspos replace needed.
+    // Fast path: same child count and every slot matches.
     let same_slots = l.children.len() == f.children.len()
         && l.children
             .iter()
@@ -1707,16 +1828,24 @@ fn apply_node(
             .all(|(lc, fc)| child_slot_matches(lc, fc));
     if same_slots {
         for (lc, fc) in l.children.iter_mut().zip(&f.children) {
-            let mut probe = AbsposPatchSummary::default();
-            if lc.position == Position::Absolute
-                && fc.position == Position::Absolute
-                && plan_node(lc, fc, child_cb_is_grid, &mut probe).is_err()
-            {
+            let child_id = *next_id;
+            *next_id += 1;
+            if *replace_cursor < replace_ids.len() && replace_ids[*replace_cursor] == child_id {
+                *replace_cursor += 1;
                 let mut laid_abs = fc.clone();
-                *visits += layout_standalone_abspos(&mut laid_abs, &child_cb, viewport);
+                *visits += layout_standalone_abspos(&mut laid_abs, child_cb, viewport);
                 *lc = laid_abs;
             } else {
-                apply_node(lc, fc, &child_cb, child_cb_is_grid, viewport, visits);
+                apply_node(
+                    lc,
+                    fc,
+                    child_cb,
+                    viewport,
+                    next_id,
+                    replace_ids,
+                    replace_cursor,
+                    visits,
+                );
             }
         }
         return;
@@ -1735,16 +1864,24 @@ fn apply_node(
         {
             let mut lc = old_children[i].take().unwrap();
             let fc = &f.children[j];
-            let mut probe = AbsposPatchSummary::default();
-            if lc.position == Position::Absolute
-                && fc.position == Position::Absolute
-                && plan_node(&lc, fc, child_cb_is_grid, &mut probe).is_err()
-            {
+            let child_id = *next_id;
+            *next_id += 1;
+            if *replace_cursor < replace_ids.len() && replace_ids[*replace_cursor] == child_id {
+                *replace_cursor += 1;
                 let mut laid_abs = fc.clone();
-                *visits += layout_standalone_abspos(&mut laid_abs, &child_cb, viewport);
+                *visits += layout_standalone_abspos(&mut laid_abs, child_cb, viewport);
                 new_children.push(laid_abs);
             } else {
-                apply_node(&mut lc, fc, &child_cb, child_cb_is_grid, viewport, visits);
+                apply_node(
+                    &mut lc,
+                    fc,
+                    child_cb,
+                    viewport,
+                    next_id,
+                    replace_ids,
+                    replace_cursor,
+                    visits,
+                );
                 new_children.push(lc);
             }
             i += 1;
@@ -1757,7 +1894,7 @@ fn apply_node(
                 .any(|c| child_slot_matches(c.as_ref().unwrap(), &f.children[j]))
         {
             let mut laid_abs = f.children[j].clone();
-            *visits += layout_standalone_abspos(&mut laid_abs, &child_cb, viewport);
+            *visits += layout_standalone_abspos(&mut laid_abs, child_cb, viewport);
             new_children.push(laid_abs);
             j += 1;
         } else {
@@ -1775,6 +1912,7 @@ fn apply_node(
 pub fn apply_abspos_and_paint(
     laid: &mut LayoutBox,
     fresh: &LayoutBox,
+    plan: &AbsposPatchPlan,
     viewport: (f32, f32),
     cb_width: f32,
 ) -> u64 {
@@ -1787,8 +1925,19 @@ pub fn apply_abspos_and_paint(
             ..Default::default()
         }
     };
-    let root_cb_is_grid = laid.is_abspos_containing_block() && laid.style.display.is_grid();
-    apply_node(laid, fresh, &initial_cb, root_cb_is_grid, viewport, &mut visits);
+    let mut next_id = 0u32;
+    let mut replace_cursor = 0usize;
+    apply_node(
+        laid,
+        fresh,
+        &initial_cb,
+        viewport,
+        &mut next_id,
+        &plan.replace_ids,
+        &mut replace_cursor,
+        &mut visits,
+    );
+    debug_assert_eq!(replace_cursor, plan.replace_ids.len());
     laid.forget_hit_overflow();
     visits
 }
@@ -2103,26 +2252,76 @@ mod abspos_patch_tests {
         let open_unlaid = dropdown_page(true, true);
 
         let mut laid = full_layout(&closed_unlaid, vp);
-        let summary = plan_abspos_and_paint(&laid, &open_unlaid, vp).expect("open should patch");
-        assert_eq!(summary.abspos_inserts, 1);
-        assert_eq!(summary.control_updates, 1);
-        assert_eq!(summary.style_updates, 1);
-        let visits = apply_abspos_and_paint(&mut laid, &open_unlaid, vp, vp.0);
+        let plan = plan_abspos_and_paint(&laid, &open_unlaid, vp).expect("open should patch");
+        assert_eq!(plan.summary.abspos_inserts, 1);
+        assert_eq!(plan.summary.control_updates, 1);
+        assert!(plan.summary.style_updates >= 1);
+        let visits = apply_abspos_and_paint(&mut laid, &open_unlaid, &plan, vp, vp.0);
         assert!(visits > 0 && visits <= 4, "only menu subtree laid out (visits={visits})");
         let full_open = full_layout(&open_unlaid, vp);
         let (count, shown) = compare_rects(&laid, &full_open, 8);
         assert_eq!(count, 0, "open patch differs from full layout: {shown:?}");
 
         // Close again.
-        let summary = plan_abspos_and_paint(&laid, &closed_unlaid, vp).expect("close should patch");
-        assert_eq!(summary.abspos_removes, 1);
-        assert_eq!(summary.control_updates, 1);
-        assert_eq!(summary.style_updates, 1);
-        let visits = apply_abspos_and_paint(&mut laid, &closed_unlaid, vp, vp.0);
+        let plan = plan_abspos_and_paint(&laid, &closed_unlaid, vp).expect("close should patch");
+        assert_eq!(plan.summary.abspos_removes, 1);
+        assert_eq!(plan.summary.control_updates, 1);
+        assert!(plan.summary.style_updates >= 1);
+        let visits = apply_abspos_and_paint(&mut laid, &closed_unlaid, &plan, vp, vp.0);
         assert_eq!(visits, 0, "removing abspos lays out 0 boxes");
         let full_closed = full_layout(&closed_unlaid, vp);
         let (count, shown) = compare_rects(&laid, &full_closed, 8);
         assert_eq!(count, 0, "close patch differs from full layout: {shown:?}");
+    }
+
+    #[test]
+    fn nested_abspos_replace_updates_exact_target_matching_full_layout() {
+        let vp = (800.0, 600.0);
+        let mut a = make_block(1);
+        let mut body = make_block(2);
+        let mut outer_abs = make_block(3);
+        outer_abs.position = Position::Absolute;
+        outer_abs.style.position = rustkit_css::Position::Absolute;
+        outer_abs.offsets.top = Some(10.0);
+        outer_abs.offsets.left = Some(20.0);
+        outer_abs.style.top = Some(Length::Px(10.0));
+        outer_abs.style.left = Some(Length::Px(20.0));
+        outer_abs.style.width = Length::Px(300.0);
+        outer_abs.style.height = Length::Px(200.0);
+        let mut inner_abs = make_block(4);
+        inner_abs.position = Position::Absolute;
+        inner_abs.style.position = rustkit_css::Position::Absolute;
+        inner_abs.offsets.top = Some(5.0);
+        inner_abs.offsets.left = Some(5.0);
+        inner_abs.style.top = Some(Length::Px(5.0));
+        inner_abs.style.left = Some(Length::Px(5.0));
+        inner_abs.style.width = Length::Px(40.0);
+        inner_abs.style.height = Length::Px(30.0);
+        let mut sib = make_block(5);
+        sib.style.height = Length::Px(50.0);
+        outer_abs.children.push(inner_abs);
+        body.children.push(outer_abs);
+        body.children.push(sib);
+        a.children.push(body);
+
+        // Resize only `inner_abs` and add an in-flow child inside it.
+        let mut b = a.clone();
+        let inner_b = &mut b.children[0].children[0].children[0];
+        inner_b.style.width = Length::Px(90.0);
+        inner_b.style.height = Length::Px(60.0);
+        let mut leaf = make_block(6);
+        leaf.style.height = Length::Px(20.0);
+        inner_b.children.push(leaf);
+
+        let mut laid = full_layout(&a, vp);
+        let plan = plan_abspos_and_paint(&laid, &b, vp).expect("inner abspos should replace");
+        assert_eq!(plan.summary.abspos_replaces, 1);
+        assert_eq!(plan.replace_ids.len(), 1);
+        let visits = apply_abspos_and_paint(&mut laid, &b, &plan, vp, vp.0);
+        assert!(visits > 0 && visits <= 3, "only inner abspos laid out (visits={visits})");
+        let full_b = full_layout(&b, vp);
+        let (count, shown) = compare_rects(&laid, &full_b, 8);
+        assert_eq!(count, 0, "nested abspos replace differs: {shown:?}");
     }
 
     #[test]

@@ -508,7 +508,13 @@ pub(crate) fn memoized_element_style(
             STYLE_MEMO.with(|m| {
                 if let Some(memo) = m.borrow_mut().as_mut() {
                     memo.stale.remove(&node);
-                    let differs = memo.styles.get(&node).is_none_or(|old| !same_computed_style(old, &fresh));
+                    let differs = memo.styles.get(&node).is_none_or(|old| {
+                        if memo.verify {
+                            !same_computed_style(old, &fresh)
+                        } else {
+                            !std::ptr::eq(&**old, &*fresh) && **old != *fresh
+                        }
+                    });
                     if differs {
                         memo.changed.insert(node);
                     }
@@ -811,6 +817,9 @@ pub(crate) fn through_memo<K: std::hash::Hash + Eq + std::fmt::Debug, T, S>(
 /// Field-for-field equality through `Debug`, with the custom-property map
 /// compared as a map: its `Debug` order depends on each map's hasher seed.
 pub(crate) fn same_computed_style(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    if std::ptr::eq(a, b) || a == b {
+        return true;
+    }
     if a.custom_properties != b.custom_properties {
         return false;
     }

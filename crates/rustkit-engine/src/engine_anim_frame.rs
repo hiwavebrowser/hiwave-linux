@@ -512,6 +512,21 @@ impl Engine {
                         }
                     }
                 }
+                // When a bulk script edit dirties at least half of a non-trivial
+                // document (e.g. toggling every item in a list), a clean Record build
+                // preserves full StyleShare hit rates and avoids a speculative splice
+                // that would rebuild most of the page anyway. Keep `untrusted_run = 0`
+                // so retained styles stay warm for subsequent incremental edits.
+                if !mode.verifies()
+                    && memo.styles.len() >= 128
+                    && memo.stale.len() >= 64
+                    && memo.stale.len().saturating_mul(2) >= memo.styles.len()
+                {
+                    memo.key = None;
+                    memo.styles.clear();
+                    memo.pseudos.clear();
+                    memo.stale.clear();
+                }
             }
             _ => {
                 memo.key = None;
