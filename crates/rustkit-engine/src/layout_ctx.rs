@@ -59,10 +59,14 @@ pub(crate) struct LayoutCtx {
     /// `drawImage` of an SVG `<img>` rasterizes its path list (STR-7
     /// slice 3).
     pub(crate) canvas_svgs: crate::canvas_paint::CanvasSvgs,
-    /// Moves whenever a `data:` SVG image enters `svg_cache`: an `<img>`'s
-    /// natural size can come from there, so a kept box tree built before it is stale
-    /// ([`Self::image_generation`]).
+    /// Moves whenever a `data:` SVG image used by an `<img>` enters `svg_cache`:
+    /// an `<img>`'s natural size can come from there, so a kept box tree built
+    /// before it is stale ([`Self::image_generation`]).
     pub(crate) svg_images: std::cell::Cell<u64>,
+    /// `data:` SVG URLs currently in `svg_cache` that were only cached for CSS
+    /// `background-image`/`mask-image` (never an `<img>`), so a later `<img>`
+    /// with the exact same URL still bumps `svg_images` on first paint.
+    pub(crate) svg_bg_only: RefCell<std::collections::HashSet<String>>,
     /// The SVG paint declarations (`fill`, `stroke`, `stop-color`, ...)
     /// author rules give each element inside an inline `<svg>`, by raw
     /// NodeId. Filled by `cache_svg_paint_styles` before each build (a
@@ -93,6 +97,7 @@ impl Default for LayoutCtx {
             svg_trim_at: Cell::default(),
             canvas_svgs: Default::default(),
             svg_images: std::cell::Cell::new(0),
+            svg_bg_only: RefCell::default(),
             svg_paint_styles: RefCell::default(),
             svg_prepass: RefCell::default(),
             nested_contexts: std::cell::Cell::new(false),

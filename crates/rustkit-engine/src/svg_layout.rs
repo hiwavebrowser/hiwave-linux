@@ -1235,8 +1235,14 @@ impl Engine {
     /// stand-in rasterizer drew only solid `<rect>`s (bing's gradient logo
     /// painted nothing). A data: url needs no request, so this runs at the
     /// splice: the first layout paints it, and so does any later one.
-    pub(crate) fn cache_data_svg(&self, url: &str) {
-        if !url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) || self.lctx.svg_cache.borrow().contains_key(url) {
+    pub(crate) fn cache_data_svg(&self, url: &str, for_img: bool) {
+        if !url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+            return;
+        }
+        if self.lctx.svg_cache.borrow().contains_key(url) {
+            if for_img && self.lctx.svg_bg_only.borrow_mut().remove(url) {
+                self.lctx.svg_images.set(self.lctx.svg_images.get() + 1);
+            }
             return;
         }
         let Ok((media_type, body)) = rustkit_net::decode_data_url(url) else {
@@ -1258,9 +1264,18 @@ impl Engine {
                 let mut cache = self.lctx.svg_cache.borrow_mut();
                 if cache.len() >= 512 {
                     cache.retain(|k, _| !k.starts_with("data:"));
+                    self.lctx.svg_bg_only.borrow_mut().clear();
                 }
                 cache.insert(url.to_string(), doc);
-                self.lctx.svg_images.set(self.lctx.svg_images.get() + 1);
+                // Only `<img>` boxes derive natural layout dimensions from `svg_cache`.
+                // CSS `background-image`/`mask-image` data: SVGs never change any `<img>`
+                // natural size and must not invalidate `script_unlaid`.
+                if for_img {
+                    self.lctx.svg_bg_only.borrow_mut().remove(url);
+                    self.lctx.svg_images.set(self.lctx.svg_images.get() + 1);
+                } else {
+                    self.lctx.svg_bg_only.borrow_mut().insert(url.to_string());
+                }
             }
             Err(e) => {
                 debug!(?e, "data: SVG image failed to parse; left to the raster lane");

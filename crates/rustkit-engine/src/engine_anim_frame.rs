@@ -407,14 +407,74 @@ impl Engine {
         if STYLE_MEMO.with(|m| m.borrow().is_some()) {
             return false;
         }
-        let controls = retained_controls_fingerprint(&view.lay);
         let mut memo = view
             .retained_styles
             .take()
             .unwrap_or_else(|| StyleMemo::retained(mode.verifies()));
         memo.verify = mode.verifies();
+        let (new_checked, new_values, changed_controls) = diff_retained_controls(&view.lay, &memo);
+        let controls_ok = if changed_controls.is_empty() {
+            true
+        } else if let (Some(dirty), Some(document)) = (dirty.filter(|d| d.full.is_none()), view.document.as_ref()) {
+            let has_cross_control_pseudo = |ix: &restyle_invalidation::InvalidationIndex| {
+                let p = &ix.pseudos;
+                p.contains_key("indeterminate")
+                    || p.contains_key("default")
+                    || p.contains_key("valid")
+                    || p.contains_key("invalid")
+                    || p.contains_key("in-range")
+                    || p.contains_key("out-of-range")
+                    || p.contains_key("user-valid")
+                    || p.contains_key("user-invalid")
+            };
+            let cross_pseudo = view
+                .lay
+                .rule_reads
+                .borrow()
+                .as_ref()
+                .is_none_or(|ix| has_cross_control_pseudo(&ix.reads.invalidation))
+                || (document.has_shadow_roots()
+                    && view.lay.tree_styles.borrow().any_invalidation(has_cross_control_pseudo));
+            let has_rules = view
+                .lay
+                .rule_reads
+                .borrow()
+                .as_ref()
+                .is_none_or(|ix| ix.reads.invalidation.has)
+                || (document.has_shadow_roots()
+                    && view.lay.tree_styles.borrow().any_invalidation(|ix| ix.has));
+            !cross_pseudo
+                && changed_controls.iter().all(|raw| {
+                    if dirty.nodes.contains_key(raw) {
+                        return true;
+                    }
+                    let Some(node) = document.get_node(rustkit_dom::NodeId::new(*raw)) else {
+                        return true;
+                    };
+                    let mut cur = restyle_plan::flat_parent(&node);
+                    let mut under_rebuilt_box = false;
+                    let mut connected = false;
+                    while let Some(p) = cur {
+                        if dirty
+                            .nodes
+                            .get(&p.id.raw())
+                            .is_some_and(|bits| bits & restyle_invalidation::BOX != 0)
+                        {
+                            under_rebuilt_box = true;
+                        }
+                        if Rc::ptr_eq(&p, &document.root()) {
+                            connected = true;
+                            break;
+                        }
+                        cur = restyle_plan::flat_parent(&p);
+                    }
+                    !connected || (!has_rules && under_rebuilt_box)
+                })
+        } else {
+            false
+        };
         let trusted = memo.key.is_some()
-            && memo.controls == controls
+            && controls_ok
             && dirty.is_some_and(|d| d.full.is_none())
             && !causes.counts.is_empty()
             && causes
@@ -436,6 +496,9 @@ impl Engine {
         }
         match (trusted, dirty, view.document.clone()) {
             (true, Some(dirty), Some(document)) => {
+                for &raw in &changed_controls {
+                    memo.stale.insert(rustkit_dom::NodeId::new(raw));
+                }
                 for (&raw, &bits) in &dirty.nodes {
                     let Some(node) = document.get_node(rustkit_dom::NodeId::new(raw)) else {
                         continue;
@@ -457,7 +520,8 @@ impl Engine {
                 memo.stale.clear();
             }
         }
-        memo.controls = controls;
+        memo.checked_controls = new_checked;
+        memo.value_controls = new_values;
         STYLE_MEMO.with(|m| *m.borrow_mut() = Some(memo));
         true
     }
@@ -954,7 +1018,7 @@ impl Engine {
                     if !self.may_paint(id, url, background) {
                         continue;
                     }
-                    self.cache_data_svg(url);
+                    self.cache_data_svg(url, !background);
                 }
                 _ => {}
             }

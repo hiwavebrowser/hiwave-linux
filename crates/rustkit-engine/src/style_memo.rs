@@ -107,8 +107,11 @@ pub(crate) struct StyleMemo {
     pub(crate) changed: rustkit_layout::hashers::FxHashSet<rustkit_dom::NodeId>,
     /// Elements this build cascaded: their `::before`/`::after` cascade too.
     pub(crate) recomputed: rustkit_layout::hashers::FxHashSet<rustkit_dom::NodeId>,
-    /// The script-set control state (checkedness, values) the entries were cascaded with.
-    pub(crate) controls: u64,
+    /// Per-node script-set control state (`:checked` and edit value hashes) the entries were
+    /// cascaded with (TREE-REUSE a). Comparing per node lets logged `FormValue` writes keep
+    /// retained styles and kept box trees for unaffected controls instead of discarding them.
+    pub(crate) checked_controls: rustkit_layout::hashers::FxHashMap<usize, bool>,
+    pub(crate) value_controls: rustkit_layout::hashers::FxHashMap<usize, u64>,
     /// Relayouts in a row the styles were not kept across (`RETAINED_IDLE`).
     pub(crate) untrusted_run: u32,
 }
@@ -119,23 +122,50 @@ pub(crate) struct StyleMemo {
 /// recording one costs every such build a copy of each.
 pub(crate) const RETAINED_IDLE: u32 = 8;
 
-/// The script-set control state a cascade reads (`:checked`, `:placeholder-shown`): retained
-/// styles cascaded under other control state are not replayed (TREE-REUSE a).
-pub(crate) fn retained_controls_fingerprint(lay: &layout_ctx::ViewLayout) -> u64 {
+/// Snapshot current script-set control state (`:checked`, text values) and return every raw
+/// `NodeId` whose checkedness or value was added, removed, or changed relative to `memo`.
+pub(crate) fn diff_retained_controls(
+    lay: &layout_ctx::ViewLayout,
+    memo: &StyleMemo,
+) -> (
+    rustkit_layout::hashers::FxHashMap<usize, bool>,
+    rustkit_layout::hashers::FxHashMap<usize, u64>,
+    Vec<usize>,
+) {
+    use std::hash::{Hash, Hasher};
     let checked_ref = lay.checked_states.borrow();
     let edit_ref = lay.edit_states.borrow();
-    if checked_ref.is_empty() && edit_ref.is_empty() {
-        return 0;
+    let mut new_checked: rustkit_layout::hashers::FxHashMap<usize, bool> =
+        rustkit_layout::hashers::FxHashMap::with_capacity_and_hasher(checked_ref.len(), Default::default());
+    let mut new_values: rustkit_layout::hashers::FxHashMap<usize, u64> =
+        rustkit_layout::hashers::FxHashMap::with_capacity_and_hasher(edit_ref.len(), Default::default());
+    let mut changed = Vec::new();
+    for (&k, &v) in checked_ref.iter() {
+        new_checked.insert(k, v);
+        if memo.checked_controls.get(&k) != Some(&v) {
+            changed.push(k);
+        }
     }
-    use std::hash::{Hash, Hasher};
-    let mut h = rustkit_layout::hashers::fingerprint_hasher();
-    let mut checked: Vec<(usize, bool)> = checked_ref.iter().map(|(k, v)| (*k, *v)).collect();
-    checked.sort_unstable();
-    checked.hash(&mut h);
-    let mut values: Vec<(usize, String)> = edit_ref.iter().map(|(k, v)| (*k, v.value())).collect();
-    values.sort_unstable();
-    values.hash(&mut h);
-    h.finish()
+    for &k in memo.checked_controls.keys() {
+        if !new_checked.contains_key(&k) {
+            changed.push(k);
+        }
+    }
+    for (&k, v) in edit_ref.iter() {
+        let mut h = rustkit_layout::hashers::fingerprint_hasher();
+        v.value().hash(&mut h);
+        let hv = h.finish();
+        new_values.insert(k, hv);
+        if memo.value_controls.get(&k) != Some(&hv) && !changed.contains(&k) {
+            changed.push(k);
+        }
+    }
+    for &k in memo.value_controls.keys() {
+        if !new_values.contains_key(&k) && !changed.contains(&k) {
+            changed.push(k);
+        }
+    }
+    (new_checked, new_values, changed)
 }
 
 impl StyleMemo {
@@ -159,7 +189,8 @@ impl StyleMemo {
             stale: Default::default(),
             changed: Default::default(),
             recomputed: Default::default(),
-            controls: 0,
+            checked_controls: Default::default(),
+            value_controls: Default::default(),
             untrusted_run: 0,
         }
     }
@@ -277,7 +308,8 @@ impl StyleMemoScope {
                 stale: Default::default(),
                 changed: Default::default(),
                 recomputed: Default::default(),
-                controls: 0,
+                checked_controls: Default::default(),
+                value_controls: Default::default(),
                 untrusted_run: 0,
             })
         });
