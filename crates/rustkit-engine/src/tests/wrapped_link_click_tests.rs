@@ -9,7 +9,8 @@ pub(super) fn page(css: &str, body: &str) -> (Engine, EngineViewId) {
     use base64::Engine as _;
     let face = base64::engine::general_purpose::STANDARD.encode(AHEM);
     // Elsewhere than on macOS a letter is half the font size wide, not Ahem's whole.
-    let size = if cfg!(target_os = "macos") { "10px/20px Ahem" } else { "20px/20px Ahem" };
+    // Linux: this tree measures Ahem itself, as macOS does.
+    let size = if cfg!(any(target_os = "macos", target_os = "linux")) { "10px/20px Ahem" } else { "20px/20px Ahem" };
     let css = css.replace("10px/20px Ahem", size);
     let mut engine = Engine::new(EngineConfig::default()).expect("engine");
     let view = engine.create_headless_view(Bounds::new(0, 0, 800, 600)).expect("view");

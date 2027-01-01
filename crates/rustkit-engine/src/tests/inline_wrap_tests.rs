@@ -18,7 +18,8 @@ fn same_as_chrome(group: &str) {
     let face = base64::engine::general_purpose::STANDARD.encode(AHEM);
     // Only macOS measures with Ahem. Elsewhere a letter is half the font size wide: at 20px it is
     // Ahem's 10 again, and only the baseline differs, so `y` counts by line there.
-    let mac = cfg!(target_os = "macos");
+    // Linux: this tree measures Ahem itself, as macOS does.
+    let mac = cfg!(any(target_os = "macos", target_os = "linux"));
     let size = if mac { "10px/20px Ahem" } else { "20px/20px Ahem" };
     let css = cases["css"].as_str().unwrap().replace("10px/20px Ahem", size);
     let mut wrong = Vec::new();

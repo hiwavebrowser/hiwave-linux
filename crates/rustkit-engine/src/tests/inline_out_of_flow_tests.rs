@@ -23,7 +23,8 @@ fn lines_of_a_box_out_of_the_flow_are_not_the_inlines_lines() {
     let css = cases["css"].as_str().unwrap();
     // Off macOS there is no font and a letter is half its size wide: 20px makes it 10px, as in Ahem.
     // The baseline differs then, so what follows is compared by the line it is on.
-    let css = if cfg!(target_os = "macos") { css.to_string() } else { css.replace("10px/20px", "20px/20px") };
+    // Linux: this tree measures Ahem itself, as macOS does, so it takes the recorded sizes as they are.
+    let css = if cfg!(any(target_os = "macos", target_os = "linux")) { css.to_string() } else { css.replace("10px/20px", "20px/20px") };
     let mut wrong = Vec::new();
     for case in cases["cases"].as_array().unwrap() {
         let mut engine = Engine::new(EngineConfig::default()).expect("engine");

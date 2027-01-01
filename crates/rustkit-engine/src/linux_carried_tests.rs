@@ -1696,7 +1696,10 @@ mod flexbox_45_automatic_minimum {
         // `hidden` alone would leave "not visible" tested through a single
         // keyword while the rule is written against every non-visible value.
         let floored = flex_item_width_with_text("", "Antidisestablishmentarianism");
-        for keyword in ["scroll", "auto", "clip"] {
+        // `clip` makes no scroll container (macOS 95fb4eea0, as Chrome has it), so it keeps the floor.
+        let clipped = flex_item_width_with_text("overflow:clip;", "Antidisestablishmentarianism");
+        assert!((clipped - floored).abs() < 0.01, "overflow:clip keeps the automatic minimum ({floored}), got {clipped}");
+        for keyword in ["scroll", "auto"] {
             let w = flex_item_width_with_text(&format!("overflow:{keyword};"), "Antidisestablishmentarianism");
             assert!(
                 (w - 40.0).abs() < 0.01,
