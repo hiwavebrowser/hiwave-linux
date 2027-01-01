@@ -77,6 +77,7 @@ fn sync_after_gc<H: JitHost>(ctx: &mut JitCtx, host: &H) {
     let (start, end) = host.jit_nursery_range();
     ctx.nursery_start = start;
     ctx.nursery_end = end;
+    ctx.string_proto = host.jit_string_proto();
 }
 
 extern "C" fn h_refuel<H: JitHost>(ctx: *mut JitCtx, pc: u32) -> u32 {

@@ -2,7 +2,7 @@
 
 use super::{
     emit_check_int32, emit_store_slot_with_wb, emit_sync_fuel_and_call, emit_unbox_object,
-    emit_unbox_string, OFF_HELPERS,
+    emit_unbox_string, OFF_HELPERS, OFF_STRING_PROTO,
 };
 use crate::compile::{
     ENV_KIND, OBJECT_KIND, OFF_ARRAY_LEN, OFF_ELEMENTS, OFF_ELEMS_LEN, OFF_ENV_OUTER, OFF_FN_ENV,
@@ -13,8 +13,8 @@ use crate::x86_64::*;
 use crate::{
     JitHelpers, PropIc, PropIcSlot, IC_ARRAY_LENGTH, IC_ELEM_DENSE, IC_ELEM_TYPED, IC_FLAG_OVERFLOW,
     IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW, IC_OWN_INLINE, IC_OWN_OVERFLOW,
-    IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER, IC_TRANSITION_INLINE,
-    IC_TRANSITION_OVERFLOW, IC_WAYS,
+    IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER, IC_STRING_PROTO_DATA,
+    IC_TRANSITION_INLINE, IC_TRANSITION_OVERFLOW, IC_WAYS,
 };
 use sg_bytecode::{Const, Function, Op};
 use std::mem::offset_of;
@@ -160,24 +160,9 @@ fn emit_get_prop(a: &mut Asm, pc: usize, d: u8, o: u8, name: u16, fb: u16, is_le
     let check_proto = a.label();
     let done = a.label();
 
+    let check_str = a.label();
     a.load64(R8, RBP, i32::from(o) * 8);
-    if is_length {
-        let check_str = a.label();
-        emit_unbox_object(a, R8, R9, check_str);
-        let is_obj = a.label();
-        a.jmp(is_obj);
-
-        a.bind(check_str);
-        emit_unbox_string(a, R8, R9, slow);
-        a.load32(RAX, R9, OFF_STRING_LEN as i32);
-        a.or64(RAX, R12);
-        a.store64(RBP, i32::from(d) * 8, RAX);
-        a.jmp(done);
-
-        a.bind(is_obj);
-    } else {
-        emit_unbox_object(a, R8, R9, slow);
-    }
+    emit_unbox_object(a, R8, R9, check_str);
 
     emit_probe_prop_ic(a, fb, matched, slow);
 
@@ -249,6 +234,28 @@ fn emit_get_prop(a: &mut Asm, pc: usize, d: u8, o: u8, name: u16, fb: u16, is_le
     // R8 already holds `getter_bits`.
     emit_sync_fuel_and_call(a, offset_of!(JitHelpers, call_getter), true, epilogue);
     a.jmp(done);
+
+    a.bind(check_str);
+    emit_unbox_string(a, R8, R9, slow);
+    if is_length {
+        a.load32(RAX, R9, OFF_STRING_LEN as i32);
+        a.or64(RAX, R12);
+        a.store64(RBP, i32::from(d) * 8, RAX);
+        a.jmp(done);
+    } else {
+        a.load64(R9, RBX, OFF_STRING_PROTO);
+        emit_unbox_object(a, R9, R9, slow);
+        let str_matched = a.label();
+        emit_probe_prop_ic(a, fb, str_matched, slow);
+        a.bind(str_matched);
+        a.load8(RDI, RSI, OFF_IC_KIND);
+        a.cmp32_imm(RDI, i32::from(IC_STRING_PROTO_DATA));
+        a.jcc(Cond::Ne, slow);
+        a.load32(RAX, RSI, OFF_IC_SLOT);
+        emit_proto_walk_and_load(a, slow);
+        a.store64(RBP, i32::from(d) * 8, RAX);
+        a.jmp(done);
+    }
 
     a.bind(slow);
     a.mov64(RDI, RBX);

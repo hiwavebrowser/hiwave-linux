@@ -1,7 +1,7 @@
 //! Inline-cache epoch synchronization, IC fast/slow ops, and ARM64 JIT tier-up entry for [`Vm`].
 
-use super::{jit_host::Host, realm::sync_realm, Bridge, Failure, Frame, Halt, Loaded, Vm, FUEL, JIT_TIER_THRESHOLD, MAX_FRAMES, RESERVE};
-use crate::store::{Attrs, PropIcSlot, Store, Word, IC_PROTO_GETTER, IC_PROTO_SETTER};
+use super::{intrinsic, jit_host::Host, realm::sync_realm, Bridge, Failure, Frame, Halt, Loaded, Vm, FUEL, JIT_TIER_THRESHOLD, MAX_FRAMES, RESERVE};
+use crate::store::{Attrs, Kind, PropIcSlot, Store, Word, IC_PROTO_GETTER, IC_PROTO_SETTER};
 use sg_bytecode::NEAR;
 use std::cell::Cell;
 
@@ -115,20 +115,32 @@ impl<S: Store> Vm<S> {
         if let Some(slots) = at.ic.get() {
             let bucket = slots[usize::from(fb)].get();
             let obj = r[usize::from(o)].get();
-            for entry in bucket.entries {
-                if entry.kind == 0 {
-                    break;
-                }
-                if let Some(v) = self.store.ic_get(obj, entry) {
-                    if entry.kind == IC_PROTO_GETTER {
-                        return if v.is_undefined() {
-                            Ok(v)
-                        } else {
-                            let _frame = self.accessor_frame(at, op);
-                            self.call(v, &r[usize::from(o)], &[])
-                        };
+            if obj.kind() == Kind::String {
+                let string_proto = self.store.registers()[intrinsic::STRING_PROTO].get();
+                for entry in bucket.entries {
+                    if entry.kind == 0 {
+                        break;
                     }
-                    return Ok(v);
+                    if let Some(v) = self.store.ic_get_string(obj, string_proto, entry) {
+                        return Ok(v);
+                    }
+                }
+            } else {
+                for entry in bucket.entries {
+                    if entry.kind == 0 {
+                        break;
+                    }
+                    if let Some(v) = self.store.ic_get(obj, entry) {
+                        if entry.kind == IC_PROTO_GETTER {
+                            return if v.is_undefined() {
+                                Ok(v)
+                            } else {
+                                let _frame = self.accessor_frame(at, op);
+                                self.call(v, &r[usize::from(o)], &[])
+                            };
+                        }
+                        return Ok(v);
+                    }
                 }
             }
         }
@@ -270,7 +282,9 @@ impl<S: Store> Vm<S> {
         self.sync_all_ics();
         let key_val = r[usize::from(k)].get();
         if let Some(i) = key_val.as_int32().filter(|&i| i >= 0) {
-            if self.store.ic_set_elem(r[usize::from(o)].get(), i as u32, r[usize::from(a)].get()) {
+            let obj = r[usize::from(o)].get();
+            let val = r[usize::from(a)].get();
+            if self.store.ic_set_elem(obj, i as u32, val) || self.store.ic_append_elem(obj, i as u32, val) {
                 return Ok(());
             }
             self.set_elem_noted(op, r, at, o, k, a, strict)?;
@@ -319,7 +333,13 @@ impl<S: Store> Vm<S> {
         let obj = &r[usize::from(o)];
         let v = self.get(obj, key)?;
         self.sync_all_ics();
-        if let Some(plan) = self.store.ic_plan_get(obj.get(), key) {
+        let recv = obj.get();
+        let plan = if recv.kind() == Kind::String {
+            self.store.ic_plan_string_get(self.store.registers()[intrinsic::STRING_PROTO].get(), key)
+        } else {
+            self.store.ic_plan_get(recv, key)
+        };
+        if let Some(plan) = plan {
             if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
                 let mut bucket = cell.get();
                 bucket.insert(plan);
