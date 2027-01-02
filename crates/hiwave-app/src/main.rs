@@ -79,10 +79,6 @@ mod webview;
 // is chosen at runtime by HIWAVE_RUSTKIT_CONTENT=1 on an X11 window (see rustkit_content.rs), WebKit otherwise.
 #[cfg(all(target_os = "linux", feature = "rustkit"))]
 mod webview_rustkit;
-// One live view per tab is not wired here yet; the RustKit view takes its mute script from it.
-#[cfg(all(target_os = "linux", feature = "rustkit"))]
-#[allow(dead_code)]
-mod tab_views;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
 mod rustkit_content;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]

@@ -2321,7 +2321,8 @@ impl RustKitView {
 
     /// The tab's mute: every media element on the page.
     pub fn mute_media(&self, muted: bool) {
-        let script = crate::tab_views::mute_script(muted);
+        // `tab_views` (one live view per tab) is not built on Linux yet.
+        let script = format!("document.querySelectorAll('video, audio').forEach(el => el.muted = {muted});");
         match &self.content {
             Some(thread) if muted => thread.mute(&script),
             _ => drop(self.execute_script_sync(&script)),
