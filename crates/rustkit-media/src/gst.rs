@@ -138,6 +138,18 @@ impl Feed {
         Arc::new(Feed { source, state: Mutex::default(), changed: Condvar::new() })
     }
 
+    /// Ask for the resource's start, which tells its length.
+    pub(crate) fn ask(&self) {
+        if !self.known() {
+            self.source.want(0, CHUNK);
+        }
+    }
+
+    /// The resource's length is known, or that it does not come.
+    pub(crate) fn known(&self) -> bool {
+        self.source.info().is_some() || self.source.failed()
+    }
+
     /// Bytes came, or the fetch failed: a waiting read goes on.
     pub fn bytes_changed(&self) {
         let _state = lock(&self.state);
@@ -418,8 +430,9 @@ impl Probe {
     /// Start loading the metadata of `source`'s resource. Nothing blocks: what GStreamer reads shows up as `source`'s
     /// wants, and [`Probe::poll`] reports.
     pub fn start(source: Arc<Source>) -> Probe {
-        source.want(0, CHUNK);
-        Probe { feed: Feed::new(source), pipeline: None, found: Arc::default(), sideways: false, state: None }
+        let feed = Feed::new(source);
+        feed.ask();
+        Probe { feed, pipeline: None, found: Arc::default(), sideways: false, state: None }
     }
 
     /// Bytes came, or the fetch failed.
@@ -452,7 +465,7 @@ impl Probe {
             return ProbeState::Failed;
         }
         // The first response says how long the resource is, which the source element has to know from the start.
-        if self.feed.source.info().is_none() {
+        if !self.feed.known() {
             return ProbeState::Pending;
         }
         if self.pipeline.is_none() {

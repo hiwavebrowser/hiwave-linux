@@ -110,6 +110,8 @@ struct Item {
 
 struct Player {
     shown: Arc<Shown>,
+    /// A feed whose resource's length is not known yet: a pipeline has to know it from the start.
+    coming: Option<Arc<Feed>>,
     item: Option<Item>,
     answered: u64,
     /// Whether script asked to play, at which rate and how loud.
@@ -202,6 +204,7 @@ impl Player {
         frames.attach(Box::new(Puller(Arc::clone(&shown))));
         Player {
             shown,
+            coming: None,
             item: None,
             answered: 0,
             playing: false,
@@ -217,17 +220,21 @@ impl Player {
 
     /// How long until it is read without being told anything; `None`: not at all.
     fn next_read(&self) -> Option<Duration> {
-        let item = self.item.as_ref()?;
-        let every = match item.status {
-            ItemStatus::Loading => POLL_FAST,
-            ItemStatus::Ready if self.seeking.is_some() => POLL_FAST,
-            ItemStatus::Ready if self.playing && !item.ended => POLL_PLAYING,
-            _ => return None,
+        let every = match &self.item {
+            None if self.coming.is_some() => POLL_FAST,
+            None => return None,
+            Some(item) => match item.status {
+                ItemStatus::Loading => POLL_FAST,
+                ItemStatus::Ready if self.seeking.is_some() => POLL_FAST,
+                ItemStatus::Ready if self.playing && !item.ended => POLL_PLAYING,
+                _ => return None,
+            },
         };
         Some(every.saturating_sub(self.read_at.elapsed()))
     }
 
     fn unload(&mut self) {
+        self.coming = None;
         if let Some(item) = self.item.take() {
             stop(item.pipeline, &item.feed);
         }
@@ -241,6 +248,11 @@ impl Player {
         // Seeks of the item that went are over.
         self.done = self.sent;
         (self.seeking, self.wanted) = (None, None);
+        feed.ask();
+        self.coming = Some(feed);
+    }
+
+    fn start(&mut self, feed: Arc<Feed>) {
         let shown = Arc::clone(&self.shown);
         let Some(pipeline) = pipeline(&feed, true, move |kind, caps| branch(kind, caps, &shown)) else {
             tracing::warn!("media: GStreamer's base plugins are missing, nothing plays");
@@ -263,6 +275,9 @@ impl Player {
 
     /// What the pipeline said since the last time.
     fn listen(&mut self) {
+        if let Some(feed) = self.coming.take_if(|feed| feed.known()) {
+            self.start(feed);
+        }
         let Some(item) = &mut self.item else { return };
         let Some(bus) = item.pipeline.bus() else { return };
         while let Some(message) = bus.pop() {
@@ -365,6 +380,9 @@ impl Player {
             seeks: self.done,
             ..Snapshot::default()
         };
+        if self.coming.is_some() {
+            snapshot.status = ItemStatus::Loading;
+        }
         let Some(item) = &self.item else { return snapshot };
         snapshot.status = item.status;
         if item.status != ItemStatus::Ready {
