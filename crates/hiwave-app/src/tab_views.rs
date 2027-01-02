@@ -345,7 +345,7 @@ impl TabViews {
         if waiting != url {
             return;
         }
-        let UnifiedContentWebView::RustKit(view) = &*self.current;
+        let UnifiedContentWebView::RustKit(view) = &*self.current else { return };
         view.arm_opener(&waiting, from);
         if let Some(post) = post {
             view.arm_open_post(&waiting, post);
@@ -475,7 +475,7 @@ impl TabViews {
 }
 
 fn show(content: &UnifiedContentWebView, shown: bool) {
-    let UnifiedContentWebView::RustKit(view) = content;
+    let UnifiedContentWebView::RustKit(view) = content else { return };
     view.set_tab_shown(shown);
 }
 

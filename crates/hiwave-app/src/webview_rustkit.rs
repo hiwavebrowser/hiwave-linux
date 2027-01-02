@@ -1781,9 +1781,10 @@ impl RustKitView {
     /// (R2 on #1842): the load's next safe point applies them, where
     /// [`Self::submit`] would drop them.
     pub fn set_tab_shown(&self, shown: bool) {
-        // Linux: no multi-view tabs yet, so there is no native view to hide; the page still hears it.
         #[cfg(target_os = "macos")]
         rustkit_viewhost::set_raw_view_hidden(self.host_view, !shown);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.with_x11_view(|surface| surface.set_shown(shown), |endpoint| endpoint.set_x11_shown(shown));
         if !self.is_open() {
             return;
         }
@@ -2331,8 +2332,7 @@ impl RustKitView {
 
     /// The tab's mute: every media element on the page.
     pub fn mute_media(&self, muted: bool) {
-        // `tab_views` (one live view per tab) is not built on Linux yet.
-        let script = format!("document.querySelectorAll('video, audio').forEach(el => el.muted = {muted});");
+        let script = crate::tab_views::mute_script(muted);
         match &self.content {
             Some(thread) if muted => thread.mute(&script),
             _ => drop(self.execute_script_sync(&script)),
