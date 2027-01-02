@@ -769,6 +769,12 @@ fn created_tab_event(url: Option<String>) -> UserEvent {
     }
 }
 
+/// The chrome asks for the shelf it shows, one workspace's or all: sent after what changes the shelf from outside.
+#[cfg(not(feature = "native-linux"))]
+fn shelf_list_again() -> UserEvent {
+    UserEvent::EvaluateScript("requestShelf();".to_string())
+}
+
 /// The active tab, a copy of another, loads its page.
 #[cfg(not(feature = "native-linux"))]
 fn active_tab_event(state: &Arc<Mutex<AppState>>) -> Option<UserEvent> {
@@ -4019,12 +4025,14 @@ fn main() {
                                             }
                                             IpcMessage::ClearBrowsingData { history, downloads, shelf, cookies } => {
                                                 let _ = settings_proxy.send_event(UserEvent::ClearBrowsingData { history, downloads, shelf, cookies });
+                                                let _ = settings_proxy.send_event(shelf_list_again());
                                             }
                                             IpcMessage::GetCellar => {
                                                 let _ = settings_proxy.send_event(UserEvent::GetCellar);
                                             }
                                             IpcMessage::RestoreFromCellar { id } => {
                                                 let _ = settings_proxy.send_event(UserEvent::RestoreFromCellar { id });
+                                                let _ = settings_proxy.send_event(shelf_list_again());
                                             }
                                             IpcMessage::ClearCellar => {
                                                 let _ = settings_proxy.send_event(UserEvent::ClearCellar);
@@ -4462,40 +4470,69 @@ fn main() {
                     }
                     UserEvent::ClearBrowsingData { history, downloads, shelf, cookies } => {
                         let mut state = state_for_events.lock().unwrap();
-                        let mut cleared = Vec::new();
+                        // Each item is reported cleared only once it is gone from disk too.
+                        let mut cleared: Vec<String> = Vec::new();
+                        let mut failed: Vec<String> = Vec::new();
 
-                        if history
-                            && state.clear_visit_history().is_ok() {
-                                cleared.push("history");
-                            }
-                        if downloads {
-                            state.clear_download_history();
-                            cleared.push("downloads");
-                        }
-                        if shelf {
-                            state.clear_shelf();
-                            cleared.push("shelf");
-                        }
-
-                        let _ = state.save_workspace_state();
-                        drop(state);
-
-                        // CLEAR-DATA-COOKIES: the RustKit content engine's jar. The WebKit page view keeps its
-                        // own store, which this does not clear, so "cookies" is reported only for RustKit.
-                        #[cfg(all(target_os = "linux", feature = "rustkit"))]
-                        if cookies {
-                            if let UnifiedContentWebView::RustKit(ref view) = content_for_events {
-                                if view.clear_cookies() {
-                                    cleared.push("cookies");
+                        if history {
+                            match state.clear_visit_history() {
+                                Ok(()) => cleared.push("history".into()),
+                                Err(error) => {
+                                    warn!(%error, "clear data: history not saved");
+                                    failed.push("history".into());
                                 }
                             }
                         }
-                        #[cfg(not(all(target_os = "linux", feature = "rustkit")))]
-                        let _ = cookies;
+                        if downloads {
+                            state.clear_download_history();
+                        }
+                        if shelf {
+                            state.clear_shelf();
+                        }
+                        let saved = state.save_workspace_state();
+                        if let Err(error) = &saved {
+                            warn!(%error, "clear data: downloads and shelf not saved");
+                        }
+                        for (asked, name) in [(downloads, "downloads"), (shelf, "shelf")] {
+                            if asked {
+                                if saved.is_ok() { cleared.push(name.into()) } else { failed.push(name.into()) }
+                            }
+                        }
+                        drop(state);
+
+                        // The shown page view's own store: WebKit's cookies and site data, or the RustKit engine's jar (in
+                        // memory on Linux) and the site data it keeps.
+                        if cookies {
+                            match &content_for_events {
+                                #[cfg(feature = "rustkit")]
+                                UnifiedContentWebView::RustKit(view) => {
+                                    if view.clear_cookies() {
+                                        cleared.push("cookies".into());
+                                    } else {
+                                        failed.push("cookies".into());
+                                    }
+                                    match rustkit_engine::clear_site_data() {
+                                        Ok(()) => cleared.push("site data".into()),
+                                        Err(error) => {
+                                            warn!(%error, "site storage: clearing site data failed");
+                                            failed.push(format!("site data ({error})"));
+                                        }
+                                    }
+                                }
+                                UnifiedContentWebView::Wry(view) => match view.clear_all_browsing_data() {
+                                    Ok(()) => cleared.push("cookies and site data".into()),
+                                    Err(error) => {
+                                        warn!(%error, "clear data: the page view's cookies and site data");
+                                        failed.push("cookies and site data".into());
+                                    }
+                                },
+                            }
+                        }
 
                         let result_json = serde_json::json!({
                             "type": "clear_data_result",
-                            "cleared": cleared
+                            "cleared": cleared,
+                            "failed": failed
                         }).to_string();
 
                         if let Some((_, ref settings_wv)) = *settings_window_for_events.lock().unwrap() {
