@@ -57,6 +57,10 @@ const SHELF_HEIGHT_EXPANDED: u32 = 280;
 const SIDEBAR_WIDTH: f64 = 220.0;
 
 // Core modules (needed by both modes)
+mod about_version;
+#[cfg(not(feature = "native-linux"))]
+mod crash_reports;
+mod disk_writer;
 mod import;
 mod state;
 
@@ -87,6 +91,9 @@ mod content_webview_trait;
 mod content_webview_enum;
 #[cfg(not(feature = "native-linux"))]
 mod chrome_ui;
+#[cfg(not(feature = "native-linux"))]
+#[allow(unused_imports)]
+use chrome_ui::ChromeUi;
 #[cfg(not(feature = "native-linux"))]
 mod inspector_panel;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
@@ -237,6 +244,38 @@ impl ShelfScope {
 }
 
 /// User events for cross-WebView communication
+/// Who started a navigation of the tab's page.
+#[cfg(not(feature = "native-linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum NavInitiator {
+    Browser,
+    Page,
+    OtherApp,
+    Shown,
+}
+
+#[cfg(all(not(feature = "native-linux"), feature = "rustkit"))]
+#[allow(dead_code)]
+impl NavInitiator {
+    /// Who the load's cookies are for.
+    pub(crate) fn load_by(self) -> rustkit_engine::LoadBy {
+        match self {
+            Self::Browser | Self::OtherApp => rustkit_engine::LoadBy::User,
+            Self::Page => rustkit_engine::LoadBy::Page,
+            Self::Shown => rustkit_engine::LoadBy::Again,
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "native-linux")))]
+#[allow(dead_code)]
+pub(crate) const EVENT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(all(test, not(feature = "native-linux")))]
+#[allow(dead_code)]
+pub(crate) const HELD_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 #[cfg(not(feature = "native-linux"))]
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -1113,6 +1152,21 @@ fn probe_10mib_stack_recursion(depth: usize) -> u8 {
     }
 }
 
+/// `--check-script-depth N`: what a script gets on this thread for `JSON.stringify` of arrays nested N deep,
+/// the length of the text or the name of the error. `main` runs it on the window thread after its own
+/// stack setup, so the answer is the one a page gets there (`tests/main_thread_stack.rs`).
+#[cfg(all(target_os = "linux", feature = "rustkit"))]
+fn script_depth_probe(depth: u32) -> String {
+    let source = format!(
+        "var a = []; for (var i = 0; i < {depth}; i++) a = [a]; \
+         var out; try {{ out = String(JSON.stringify(a).length); }} catch (e) {{ out = e.name; }} out"
+    );
+    match rustkit_js::JsRuntime::new().and_then(|mut runtime| runtime.evaluate_script(&source)) {
+        Ok(rustkit_js::JsValue::String(text)) => text,
+        other => format!("unexpected: {other:?}"),
+    }
+}
+
 // ---- Logging that never writes a secret (ported from hiwave-macos CH3.A6/#946, S3 sync 2026-11-06) ----
 // A URL in a log line is scheme, host and path only; an IPC message is its `cmd` and size unless
 // HIWAVE_DEBUG=1 / HIWAVE_TEST_HOOKS=1. Linux logged both whole before this.
@@ -1271,11 +1325,21 @@ fn main() {
     let dmabuf_renderer_disabled = apply_gpu_workarounds();
     #[cfg(target_os = "linux")]
     ensure_main_thread_stack_16mib();
+    // The window thread runs the page unless the content thread is asked for (HIWAVE_CONTENT_THREAD=1):
+    // half its real stack is the native-recursion budget, as on every other thread that runs script.
+    // Without this a script here gets the engine's 1 MiB fallback.
+    #[cfg(all(target_os = "linux", feature = "rustkit"))]
+    rustkit_engine::set_thread_native_stack_budget(Some(main_thread_stack_size() / 2));
 
     #[cfg(target_os = "linux")]
     if std::env::args().any(|a| a == "--check-stack") {
         let _ = probe_10mib_stack_recursion(10);
         println!("{}", main_thread_stack_size());
+        return;
+    }
+    #[cfg(all(target_os = "linux", feature = "rustkit"))]
+    if let Some(depth) = std::env::args().skip_while(|a| a != "--check-script-depth").nth(1) {
+        println!("{}", script_depth_probe(depth.parse().expect("--check-script-depth takes a number")));
         return;
     }
 
@@ -2187,10 +2251,13 @@ fn main() {
                 };
                 // The Settings "shield" switch reaches the RustKit page view, as upstream wires it; nothing reads
                 // this view's blocked count on Linux yet.
-                let shield = (
-                    Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    state.lock().unwrap().shield_switch(),
-                );
+                let shield = {
+                    let s = state.lock().unwrap();
+                    webview_rustkit::ContentShield {
+                        switch: s.shield_switch(),
+                        exceptions: s.shield_exceptions(),
+                    }
+                };
                 match rustkit_content::create(&window, b, shield) {
                     Ok(v) => Some(v),
                     Err(e) => {
@@ -4882,6 +4949,12 @@ fn main() {
                             .map(|t| t.id.0.to_string() == *id)
                             .unwrap_or(false);
                         drop(s);
+                        #[cfg(feature = "rustkit")]
+                        if let (true, UnifiedContentWebView::RustKit(view)) = (is_active, &content_for_events) {
+                            view.mute_media(new_muted);
+                            let _ = proxy.send_event(UserEvent::SyncTabs);
+                            return;
+                        }
                         if is_active {
                             let script = if new_muted {
                                 "document.querySelectorAll('video, audio').forEach(el => el.muted = true);"

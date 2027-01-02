@@ -11,7 +11,7 @@ use super::*;
 use rustkit_css::{FontStretch, FontStyle, FontWeight};
 
 fn chain(family: &str) -> crate::text::FontFamilyChain {
-    crate::text::FontFamilyChain { primary: family.into(), fallbacks: vec![] }
+    crate::text::FontFamilyChain { primary: family.into(), fallbacks: vec![], stand_ins: 0, options: None }
 }
 
 const FAMILIES: [&str; 9] =

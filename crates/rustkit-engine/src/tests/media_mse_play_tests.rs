@@ -137,10 +137,10 @@ const PLAY_THROUGH: &str = r#"
     r.ms.endOfStream();
     await sleep(100);
     r.mark('play()');
-    const t0 = performance.now();
+    const t0 = window.__clock_ms;
     await r.v.play();
     const ended = await r.until('ended', 8000);
-    const took = +((performance.now() - t0) / 1000).toFixed(1);
+    const took = (window.__clock_ms - t0) / 1000;
     await sleep(100);
     return { log: r.log, ended, took_s: took, t: +r.v.currentTime.toFixed(4), paused: r.v.paused, final: r.state() };
 "#;
@@ -159,10 +159,11 @@ fn it_plays_through_to_the_end_of_stream() {
         assert_eq!(got[key], want[key], "{key}: {got:#}");
     }
     assert!(timeupdate_before_pause(&got["log"]), "{got:#}");
-    // 4.05 s of media at rate 1 (Chrome 4.1 s); the upper bound leaves room for a
-    // loaded runner (rule 7).
+    // 4.05 s of media at rate 1 (Chrome 4.1 s), on the page's own clock: how fast the
+    // machine is has no part in it, so both limits are close.
     let took = got["took_s"].as_f64().unwrap();
-    assert!((3.8..8.0).contains(&took), "took {took} s");
+    println!("4.05 s of media took {took} s");
+    assert!((3.8..4.5).contains(&took), "took {took} s");
 }
 
 const PLAY_STARVE: &str = r#"
@@ -223,8 +224,10 @@ const PLAY_PAUSE_FRAME: &str = r#"
     await sleep(600);
     r.mark('pause()');
     r.v.pause();
+    await sleep(20);
+    const held = r.v.currentTime;
     await sleep(200);
-    return { log: r.log, t: +r.v.currentTime.toFixed(4), pixel: r.centre() };
+    return { log: r.log, held, later: r.v.currentTime, t: +r.v.currentTime.toFixed(4), pixel: r.centre() };
 "#;
 
 #[test]
@@ -246,6 +249,7 @@ fn a_paused_video_shows_the_frame_at_its_position() {
     let t = got["t"].as_f64().unwrap();
     // 600 ms of play (Chrome 0.5551); room for a loaded runner.
     assert!((0.4..1.5).contains(&t), "paused at {t}");
+    assert_eq!(got["held"], got["later"], "the page's currentTime moved after pause()");
     // The video at (8, 8) (the body's margin), 64x48: its centre, presented.
     let pixel = page.pixel(40, 32);
     assert_eq!(nearest(pixel), frame_at(t), "at {t}: pixel {pixel:?}");
@@ -360,4 +364,24 @@ fn a_seek_completes_once_its_target_is_buffered() {
     for key in ["unbuffered", "seeked", "t"] {
         assert_eq!(ours[key], theirs[key], "set_duration {key}: {got:#}");
     }
+}
+
+/// An element that plays on does not ask its MediaSource what it has at every step, and one that is given
+/// more asks.
+#[test]
+fn the_media_source_is_asked_only_after_a_change() {
+    let mut page = Page::open();
+    page.case(
+        "const r = window.r = new Rig(); await r.open(); r.add(AV); \
+         for (const p of ['init.mp4', 'seg1.m4s', 'seg2.m4s', 'seg3.m4s']) await r.append(0, '/av/' + p); await r.v.play(); return 1;",
+    );
+    let answers = || crate::mse_told::ANSWERS.with(|n| n.get());
+    let (before, at) = (answers(), page.case("return r.v.currentTime;").as_f64().unwrap());
+    let moved = page.case("await new Promise((d) => setTimeout(d, 1000)); return r.v.currentTime;").as_f64().unwrap() - at;
+    assert!(moved > 0.8, "played {moved} s");
+    assert!(answers() - before <= 2, "asked {} times while nothing changed", answers() - before);
+    let before = answers();
+    page.case("await r.append(0, '/av/seg4.m4s'); return 1;");
+    assert!(answers() > before);
+    assert!(page.case("return r.v.buffered.end(0);").as_f64().unwrap() > 3.5);
 }

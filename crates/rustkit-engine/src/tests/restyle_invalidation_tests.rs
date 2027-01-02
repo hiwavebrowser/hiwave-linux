@@ -72,9 +72,11 @@ fn index_reads_into_functional_pseudo_classes() {
     assert_eq!(flags(&ix.classes, "i"), SUBJECT);
     assert_eq!(flags(&ix.classes, "j"), IN_HAS, ":has() reaches the subjects above (LAT6)");
     assert!(ix.has);
+    let argument = crate::has_reach::PlainArgument::read("> .j");
+    assert!(argument.is_some());
     assert_eq!(
         ix.has_subjects,
-        vec![HasSubject { compound: ".i".to_string(), at: SUBJECT, tokens: vec![('.', "j".to_string())], beside: None }]
+        vec![HasSubject { compound: ".i".to_string(), at: SUBJECT, tokens: vec![('.', "j".to_string())], beside: None, argument }]
     );
     assert!(!ix.has_anywhere);
     assert_eq!(flags(&ix.classes, "k") & ANYWHERE, ANYWHERE);
@@ -1180,6 +1182,12 @@ fn a_root_or_body_full_names_the_write_that_caused_it() {
     let (set, _) = check(PAGE, "document.documentElement.style.color = 'red';");
     assert_eq!(set.full, Some("root_or_body"));
     assert_eq!(set.root_write.as_deref(), Some("html:style:style"), "{set:?}");
+    // A name the page made up is not written down.
+    for (name, printed) in [("jane-doe", "other"), ("data-jane", "data-*"), ("aria-label", "aria-*")] {
+        let css = "<!DOCTYPE html><html><head><style>body[NAME]{width:9px}</style></head><body><p>a</p></body></html>";
+        let (set, _) = check(&css.replace("NAME", name), &format!("document.body.setAttribute('{name}', '')"));
+        assert_eq!(set.root_write, Some(format!("body:attribute:{printed}")), "{set:?}");
+    }
     // No root write, no name.
     let (set, _) = check(PAGE, "document.getElementById('p1').textContent = 'x';");
     assert_eq!(set.root_write, None);
@@ -1216,6 +1224,53 @@ fn replacing_body_children_that_held_a_stylesheet_is_still_the_full_path() {
     }
 }
 
+/// BODY-CHILDLIST (c): only a `<link rel=stylesheet>` is a sheet owner. A body that held `<link rel=icon>`
+/// (or preload, dns-prefetch) and is replaced, or gains one, stays off the full path; a stylesheet link
+/// (also `alternate stylesheet`) takes it. Run by the headless engine suite.
+#[test]
+fn only_a_link_that_loads_a_sheet_makes_a_body_write_the_full_path() {
+    let held = |rel: &str| {
+        format!(
+            "<!DOCTYPE html><html><body><link rel=\"{rel}\" href=\"x.css\"><p id=\"p1\">old</p></body></html>"
+        )
+    };
+    for rel in ["icon", "preload", "dns-prefetch"] {
+        let (set, _) = check(&held(rel), "document.body.innerHTML = '<p id=\"n\">new</p>';");
+        assert_eq!(set.full, None, "held rel={rel}: {set:?}");
+    }
+    let plain = "<!DOCTYPE html><html><body><p id=\"p1\">old</p></body></html>";
+    let (set, _) = check(plain, "document.body.innerHTML = '<link rel=\"icon\" href=\"x.ico\"><p id=\"n\">new</p>';");
+    assert_eq!(set.full, None, "added rel=icon: {set:?}");
+    for rel in ["stylesheet", "alternate STYLESHEET"] {
+        let (set, _) = check(&held(rel), "document.body.textContent = 'x';");
+        assert_eq!(set.full, Some("sheet"), "held rel={rel}: {set:?}");
+    }
+}
+
+/// A link's `rel` changing is read after the write: gaining `stylesheet` is the full path; losing it (to `icon`, or
+/// `rel` removed) marks only the link, and the sheet leaving the cascade is `sync_stylesheet_links`' job (it sees the
+/// link list change after layout and relays out). Run by the headless engine suite.
+#[test]
+fn a_link_rel_change_is_the_full_path_only_when_it_gains_stylesheet() {
+    let page = |rel: &str| {
+        format!("<!DOCTYPE html><html><head><link id=\"l\" {rel} href=\"x.css\"></head><body><p>a</p></body></html>")
+    };
+    for write in [
+        "document.getElementById('l').rel = 'icon';",
+        "document.getElementById('l').removeAttribute('rel');",
+    ] {
+        let (set, _) = check(&page("rel=\"stylesheet\""), write);
+        assert_eq!(set.full, None, "{write}: {set:?}");
+    }
+    for (rel, write) in [
+        ("rel=\"icon\"", "document.getElementById('l').rel = 'stylesheet';"),
+        ("", "document.getElementById('l').setAttribute('rel', 'stylesheet');"),
+    ] {
+        let (set, _) = check(&page(rel), write);
+        assert_eq!(set.full, Some("sheet"), "{write}: {set:?}");
+    }
+}
+
 /// BODY-CHILDLIST (b): a rule that reads `:empty` on any element (`:empty{display:none}`) does not
 /// make an append to body the full path when body keeps a child this flush did not touch: it was
 /// not empty before and is not now. A body that was empty and gets its first child still restyles.
@@ -1240,7 +1295,7 @@ fn a_child_list_full_names_the_path_that_caused_it() {
     let page = |css: &str| {
         format!("<!DOCTYPE html><html><head><style>{css}</style></head><body><p id=\"p1\">a</p></body></html>")
     };
-    let add = "var x = document.createElement('div'); document.body.appendChild(x);";
+    let add = "document.body.insertAdjacentHTML('beforeend', '<div class=modal></div>');";
     let (set, _) = check(&page("body:has(.modal){overflow:hidden}"), add);
     assert_eq!((set.full, set.full_path), (Some("root_or_body"), Some("a")), "{set:?}");
     let (set, _) = check("<!DOCTYPE html><html><head><style>body:empty{display:none}</style></head><body></body></html>",

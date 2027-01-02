@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 pub(crate) const IN_STEP: f64 = 0.06;
 
 /// A host that runs nothing: the engine has one (as in the app), no `<video src>` here.
-struct NoPlayers;
+pub(crate) struct NoPlayers;
 
 impl MediaBackend for NoPlayers {
     fn send(&self, _: Command) {}
@@ -31,7 +31,7 @@ impl MediaBackend for NoPlayers {
 }
 
 thread_local! {
-    /// The engine this thread last pumped (its address), when, and the fraction of a
+    /// The engine this thread last pumped, when, and the fraction of a
     /// millisecond its page's clock is owed. Another engine starts afresh.
     static PUMPED: std::cell::Cell<Option<(usize, Instant, f64)>> = const { std::cell::Cell::new(None) };
 }
@@ -45,7 +45,8 @@ pub(crate) fn run(page: &mut Page, ms: u64) {
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(ms) {
         let now = Instant::now();
-        let engine = &page.engine as *const _ as usize;
+        // Of the engine, and the same after the page is moved.
+        let engine = Arc::as_ptr(&page.engine.page_sound) as usize;
         let owed = PUMPED.with(|p| match p.get() {
             Some((pumped, at, carry)) if pumped == engine => {
                 (now - at).as_secs_f64() * 1000.0 + carry
@@ -84,7 +85,7 @@ fn audio(page: &Page) -> Option<(f64, bool)> {
 /// The output's clock and the position, read in the same turn (the last feed): what is
 /// heard against what is shown. The clock read after the turn has run on by the time
 /// since, times the rate (R1 6298912453: 0.086 s at 2x, 43 ms after a turn at load 15).
-fn in_turn() -> (f64, f64) {
+pub(crate) fn in_turn() -> (f64, f64) {
     crate::media::MSE_AUDIO_TURN.with(|s| s.get()).expect("a turn fed a running output")
 }
 
@@ -250,7 +251,7 @@ fn play(page: &mut Page) {
 /// Pump until more than `before` start waits ended (heard or capped), for up to 5 s. A
 /// wait begins when the element can play, which under load is up to 0.7 s after
 /// `play()`: a fixed pump from `play()` can end inside the 0.5 s wait.
-fn until_start_ended(page: &mut Page, before: u32) {
+pub(crate) fn until_start_ended(page: &mut Page, before: u32) {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {
         run(page, 20);

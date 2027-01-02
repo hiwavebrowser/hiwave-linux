@@ -89,6 +89,7 @@ class Member:
     allow_no_r2: bool = False   # preflight and merge refuse a member with no R2 PASS review on its head unless this is set
     default_flip: bool = False  # switches a property on or flips a default (CLAUDE.md rule 3): the batch runs RS-PAIR
     gated_head: bool = False    # accept the file's head when it is an ancestor of the live pull head (nits pushed mid-batch)
+    tip: bool = False           # develop's tip itself (tip.py), not a PR: its landings were reviewed one by one
     resolve: dict[str, Path] = field(default_factory=dict)   # conflicted path -> file holding its resolved content
 
     @property
@@ -102,17 +103,22 @@ AB_INPUTS = ("live", "both", "replay")
 APPROVAL_LINK = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(pull|issues)/[0-9]+"
                            r"(#(issuecomment-[0-9]+|pullrequestreview-[0-9]+|discussion_r[0-9]+))?$")
 ACCEPTED_KEYS = {"case", "from", "to", "link"}
+ACCEPTED_STATUS_KEYS = {"from_status", "to_status"}   # both or none
+WPT_STATUSES = ("PASS", "FAIL", "UNPROVEN", "SKIP", "ERROR")   # scripts/wpt_tier1.py STATUSES
 
 
 @dataclass
 class AcceptedMove:
     """A WPT case's move away from the reference that an owner accepted for this batch only: the case, its diff
     before and after (percent, as wpt.json records them) and the link to the approval. The WPT stage passes only
-    an exact match (same case, same from -> to within the stage's tolerance) and reports it as accepted."""
+    an exact match (same case, same from -> to within the stage's tolerance) and reports it as accepted. The status
+    stays the same too, unless the entry names both the old and the new one; no entry takes a case out of PASS."""
     case: str
     from_pct: float
     to_pct: float
     link: str
+    from_status: str = ""
+    to_status: str = ""
 
 
 @dataclass
@@ -132,9 +138,8 @@ class Batch:
     disk_floor_gb: int = 60
     hid_idle_s: int = 180
     rw_passes: int = 2
-    rw_total: int = 573
-    # "smoke": one pass of scripts/gate/rw_smoke.txt; "full": every check, rw_passes passes; "auto" (the default,
-    # TEST-CADENCE): full when the batch's diff touches stages.RW_FULL_PATHS, else smoke. The full set runs nightly.
+    # "smoke": one pass of scripts/gate/rw_smoke.txt; "full": every check, rw_passes passes; "auto" is smoke (the full
+    # set runs nightly).
     rw_set: str = "auto"
     # TEST-CADENCE: whether the batch's job runs the live real-site pair (scripts/gate/rs_pair.py `need`):
     # "auto" (the default: on an A/B mover or candidate-only cut, a REQUEST_PATHS change or a default flip),
@@ -150,6 +155,7 @@ class Batch:
     # "both" (live judged, replay reported beside it) or "replay" (replay judged, live where replay cannot settle).
     ab_input: str = "live"
     stages_skip: list[str] = field(default_factory=list)
+    nightly_checks: bool = False   # run stages.NIGHTLY_ONLY (campaign, board) in this batch too
     accepted_moves: list[AcceptedMove] = field(default_factory=list)   # WPT moves accepted for this batch only
     # LINUX-HEADLESS-OFFLOAD (scripts/gate/linux.py): the seat whose `linux-verdict` replaces the Mac's
     # headless + r1 suites ("" = off), the exchange clone it is read from, how long to wait for it,
@@ -221,6 +227,7 @@ def parse(text: str, path: Path | None = None) -> Batch:
         mem.allow_no_r2 = bool(m.get("allow_no_r2", False))
         mem.gated_head = bool(m.get("gated_head", False))
         mem.default_flip = bool(m.get("default_flip", False))
+        mem.tip = bool(m.get("tip", False))
         members.append(mem)
     if not members:
         raise ConfigError("batch: no [[member]]")
@@ -232,7 +239,7 @@ def parse(text: str, path: Path | None = None) -> Batch:
               previous=int(d.get("previous", number - 1)), members=members, floors=floors, tier_override=tier,
               path=path, digest=hashlib.sha1(text.encode()).hexdigest()[:12])
     for k in ("gate0_warnings", "renderer_warnings", "test_build_warnings", "disk_floor_gb", "hid_idle_s",
-              "rw_passes", "rw_total", "linux_wait_s", "linux_mac_only_max"):
+              "rw_passes", "linux_wait_s", "linux_mac_only_max"):
         if k in d:
             setattr(b, k, int(d[k]))
     if "load_max" in d:
@@ -240,6 +247,8 @@ def parse(text: str, path: Path | None = None) -> Batch:
     for k in ("ab_flakes", "ab_skip", "stages_skip"):
         if k in d:
             setattr(b, k, list(d[k]))
+    if "nightly_checks" in d:
+        b.nightly_checks = bool(d["nightly_checks"])
     if "linux_announce" in d:
         b.linux_announce = bool(d["linux_announce"])
     if "rw_set" in d:
@@ -257,9 +266,9 @@ def parse(text: str, path: Path | None = None) -> Batch:
         where = "accepted_moves[%d]" % i
         if not isinstance(e, dict):
             raise ConfigError("%s: must be a table {case, from, to, link}" % where)
-        extra = sorted(set(e) - ACCEPTED_KEYS)
+        extra = sorted(set(e) - ACCEPTED_KEYS - ACCEPTED_STATUS_KEYS)
         if extra:
-            raise ConfigError("%s: unknown key(s) %s (only case, from, to, link)" % (where, ", ".join(extra)))
+            raise ConfigError("%s: unknown key(s) %s (only case, from, to, link, from_status, to_status)" % (where, ", ".join(extra)))
         case, link = _need(e, "case", str, where), _need(e, "link", str, where)
         if case in {m.case for m in b.accepted_moves}:
             raise ConfigError("%s: case %s is listed twice" % (where, case))
@@ -271,7 +280,12 @@ def parse(text: str, path: Path | None = None) -> Batch:
             nums.append(float(v))
         if not APPROVAL_LINK.match(link):
             raise ConfigError("%s: `link` must be the approval's GitHub PR, issue or comment URL" % where)
-        b.accepted_moves.append(AcceptedMove(case, nums[0], nums[1], link))
+        statuses = []
+        if ACCEPTED_STATUS_KEYS & set(e):
+            statuses = [_need(e, k, str, where) for k in ("from_status", "to_status")]
+            if not set(statuses) <= set(WPT_STATUSES) or statuses[0] == "PASS":
+                raise ConfigError("%s: from_status and to_status are of %s, and never out of PASS" % (where, ", ".join(WPT_STATUSES)))
+        b.accepted_moves.append(AcceptedMove(case, nums[0], nums[1], link, *statuses))
     if "ab_clock" in d:
         if d["ab_clock"] not in AB_CLOCKS:
             raise ConfigError("batch: ab_clock must be one of %s" % (AB_CLOCKS,))

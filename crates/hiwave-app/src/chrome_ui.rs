@@ -29,6 +29,15 @@ pub trait ChromeUi {
     fn compose(&self, _width: f64, _height: f64, _hole: (f64, f64, f64, f64)) {}
     /// Stay the frontmost of the window's views, over panels built after it. The WebKit view: nothing.
     fn keep_on_top(&self) {}
+    /// Deliver one state update (`key: json`) to the chrome document.
+    fn send_state(&self, key: &'static str, json: String) {
+        let script = format!(
+            "if (window.hiwaveState) window.hiwaveState({{{}:{}}});",
+            serde_json::to_string(key).unwrap_or_default(),
+            json
+        );
+        let _ = self.eval(&script);
+    }
 }
 
 impl ChromeUi for wry::WebView {
@@ -104,7 +113,7 @@ impl IWebView for ChromeView {
             ChromeView::WebKit(view) => IWebView::load_url(&**view, url),
             #[cfg(feature = "rustkit")]
             ChromeView::RustKit(view) => {
-                let _ = view.wry_load_url(url);
+                let _ = view.wry_load_url_by(url, crate::NavInitiator::Browser);
             }
         }
     }

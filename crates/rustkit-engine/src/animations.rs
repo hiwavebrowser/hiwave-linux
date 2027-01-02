@@ -435,10 +435,9 @@ fn expands_to(name: &str) -> &'static [&'static str] {
 /// names it, or `all`), with a combined duration above zero.
 fn spec_for<'a>(items: &'a [TransitionItem], prop: &str) -> Option<&'a TransitionItem> {
     items.iter().rev().find(|item| {
-        let name = item.property.trim();
-        name.eq_ignore_ascii_case("all")
-            || name.eq_ignore_ascii_case(prop)
-            || expands_to(&name.to_ascii_lowercase()).contains(&prop)
+        // `transition: -webkit-transform 1s` computes to the name as written and moves `transform`.
+        let name = rustkit_css::canonical_property(item.property.trim());
+        name == "all" || name == prop || expands_to(&name).contains(&prop)
     })
 }
 
@@ -465,7 +464,8 @@ pub(crate) fn split_top_level(value: &str, sep: char) -> Vec<&str> {
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
+    // At the end the value itself: the sum rounds.
+    if t == 1.0 { b } else { a + (b - a) * t }
 }
 
 /// `a` and `b` interpolated at `t`; `None` when they are not interpolable
@@ -519,6 +519,7 @@ fn interpolate_color(a: &Color, b: &Color, t: f32) -> Color {
 fn identity_of(op: &TransformOp) -> TransformOp {
     use TransformOp::*;
     match op {
+        Translate3d(_) => Translate3d(Box::new((Length::Zero, Length::Zero, Length::Zero))),
         Translate(..) => Translate(Length::Zero, Length::Zero),
         TranslateX(_) => TranslateX(Length::Zero),
         TranslateY(_) => TranslateY(Length::Zero),
@@ -536,6 +537,11 @@ fn identity_of(op: &TransformOp) -> TransformOp {
 fn interpolate_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
     use TransformOp::*;
     Some(match (a, b) {
+        (Translate3d(a), Translate3d(b)) => Translate3d(Box::new((
+            interpolate_length(&a.0, &b.0, t)?,
+            interpolate_length(&a.1, &b.1, t)?,
+            interpolate_length(&a.2, &b.2, t)?,
+        ))),
         (Translate(ax, ay), Translate(bx, by)) => Translate(
             interpolate_length(ax, bx, t)?,
             interpolate_length(ay, by, t)?,
@@ -844,11 +850,21 @@ fn interpolate_visibility(a: Visibility, b: Visibility, t: f32) -> Option<Visibi
     })
 }
 
-/// `line-height`: numbers and lengths each with their own kind.
+/// `line-height`: numbers and lengths each with their own kind. A percentage or
+/// an `em` is a length here still in terms of the font size, which it gets
+/// after the animations.
 fn interpolate_line_height(a: &LineHeight, b: &LineHeight, t: f32) -> Option<LineHeight> {
+    let length = |l: &LineHeight| match *l {
+        LineHeight::Px(px) => Some((0.0, px)),
+        LineHeight::Relative { em, px } => Some((em, px)),
+        _ => None,
+    };
+    if let (Some((em_a, px_a)), Some((em_b, px_b))) = (length(a), length(b)) {
+        let (em, px) = (lerp(em_a, em_b, t), lerp(px_a, px_b, t));
+        return Some(if em == 0.0 { LineHeight::Px(px) } else { LineHeight::Relative { em, px } });
+    }
     match (a, b) {
         (LineHeight::Number(x), LineHeight::Number(y)) => Some(LineHeight::Number(lerp(*x, *y, t))),
-        (LineHeight::Px(x), LineHeight::Px(y)) => Some(LineHeight::Px(lerp(*x, *y, t))),
         _ => None,
     }
 }
@@ -1195,6 +1211,8 @@ impl Transition {
 /// `animation*` one.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AnimationEvent {
+    /// The id of the transition or animation it is of.
+    record: u64,
     pub(crate) node: usize,
     pub(crate) kind: &'static str,
     pub(crate) property: String,
@@ -1214,15 +1232,20 @@ pub(crate) struct Animations {
     /// The transitionable values each element with a `transition` cascaded
     /// to at the last build, by raw NodeId and property index.
     base: HashMap<usize, Vec<(usize, AnimValue)>>,
+    /// Where those that may animate were then (`placed`).
+    places: HashMap<usize, u64>,
     transitions: Vec<Transition>,
     events: Vec<AnimationEvent>,
+    /// The records that began since the events were last taken, and those of them that were cancelled.
+    began: std::collections::HashSet<u64>,
+    unseen: std::collections::HashSet<u64>,
     /// The full build in progress (or the last one), and the build each
     /// element was last handed to `on_style` in. An element a full build
     /// did not visit (under a `display: none` ancestor, or gone) has no
     /// computed style any more: its transitions are cancelled at the end
     /// of that build and its base dropped.
     build_serial: u64,
-    seen: HashMap<usize, u64>,
+    seen: rustkit_layout::hashers::FxHashMap<usize, u64>,
     /// Property names a `transition` named that the engine cannot run,
     /// once each per document, for the Inspector's unsupported APIs.
     reported: std::collections::BTreeSet<String>,
@@ -1256,6 +1279,10 @@ pub(crate) struct Animations {
     /// The registered values the last overlay set, by element: the build
     /// cascades the element again with them (`take_custom_overlay`).
     custom_overlay: HashMap<usize, HashMap<String, String>>,
+    /// Incremented whenever script runs a CSS animation/transition control
+    /// (`pause`/`play`/`cancel`/`finish`), so a kept box tree built before
+    /// the control is not spliced into.
+    pub(crate) control_generation: u64,
 }
 
 /// TRANS-F: a transition's `prop` at or past this is a registered custom
@@ -1375,7 +1402,7 @@ impl Animations {
 
     fn note_unsupported(&mut self, specs: &[TransitionItem]) {
         for item in specs {
-            let name = item.property.trim().to_ascii_lowercase();
+            let name = rustkit_css::canonical_property(item.property.trim()).to_ascii_lowercase();
             // A custom property is no gap: an unregistered one is discrete
             // in Chrome too, and a registered one runs (TRANS-F).
             if name == "all"
@@ -1403,11 +1430,30 @@ impl Animations {
     }
 
     pub(crate) fn take_events(&mut self) -> Vec<AnimationEvent> {
-        std::mem::take(&mut self.events)
+        self.began.clear();
+        let mut events = std::mem::take(&mut self.events);
+        if !self.unseen.is_empty() {
+            let unseen = std::mem::take(&mut self.unseen);
+            events.retain(|e| !unseen.contains(&e.record));
+        }
+        events
+    }
+
+    /// The page is told of events once a frame. What began and was cancelled since the last frame is not told at all
+    /// (Chrome 148).
+    fn queue(&mut self, event: AnimationEvent) {
+        if matches!(event.kind, "transitionrun" | "animationstart") {
+            self.began.insert(event.record);
+        } else if event.kind.ends_with("cancel") && self.began.contains(&event.record) {
+            self.unseen.insert(event.record);
+            return;
+        }
+        self.events.push(event);
     }
 
     fn push_event(&mut self, t: &Transition, kind: &'static str, elapsed_s: f32) {
-        self.events.push(AnimationEvent {
+        self.queue(AnimationEvent {
+            record: t.id,
             node: t.node,
             kind,
             property: self.prop_label(t.prop).to_string(),
@@ -1427,6 +1473,34 @@ impl Animations {
 
     pub(crate) fn running(&self) -> bool {
         !self.transitions.is_empty() || self.css.iter().any(CssAnimation::moving)
+    }
+
+    /// The animation keys (including `::before`/`::after` pseudo bits) of every
+    /// running transition and moving CSS `@keyframes` animation.
+    pub(crate) fn moving_keys(&self) -> Vec<usize> {
+        let mut keys: Vec<usize> = self
+            .transitions
+            .iter()
+            .map(|t| t.node)
+            .chain(self.css.iter().filter(|a| a.moving()).map(|a| a.node))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// The originating DOM element raw NodeIds of every running transition and
+    /// moving CSS `@keyframes` animation.
+    pub(crate) fn moving_originating_nodes(&self) -> Vec<usize> {
+        let mut nodes: Vec<usize> = self
+            .transitions
+            .iter()
+            .map(|t| split_key(t.node).0)
+            .chain(self.css.iter().filter(|a| a.moving()).map(|a| split_key(a.node).0))
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
     }
 
     /// A full build of the view starts: what it visits is noted.
@@ -1449,7 +1523,7 @@ impl Animations {
             return;
         }
         let serial = self.build_serial;
-        let seen = |node: usize, seen: &HashMap<usize, u64>| seen.get(&node) == Some(&serial);
+        let seen = |node: usize, seen: &rustkit_layout::hashers::FxHashMap<usize, u64>| seen.get(&node) == Some(&serial);
         let mut gone = Vec::new();
         self.transitions.retain(|t| {
             if seen(t.node, &self.seen) {
@@ -1464,6 +1538,7 @@ impl Animations {
             self.push_event(&t, "transitioncancel", t.elapsed_at(now));
         }
         self.base.retain(|node, _| seen(*node, &self.seen));
+        self.places.retain(|node, _| seen(*node, &self.seen));
         let mut gone = Vec::new();
         self.css.retain(|a| {
             if seen(a.node, &self.seen) {
@@ -1493,6 +1568,15 @@ impl Animations {
             .copied()
             .filter(|node| self.seen.get(node) != Some(&serial))
             .collect()
+    }
+
+    /// Where `node` is, before its style is handed over (`Node::place_generation`). One that was taken out of the
+    /// document since its last style, if only to be put in elsewhere, has nothing to go on from.
+    pub(crate) fn placed(&mut self, node: usize, place: u64) {
+        if self.places.insert(node, place).is_some_and(|was| was != place) {
+            self.cancel_node(node);
+            self.base.remove(&node);
+        }
     }
 
     /// Whether the build in progress has handed `node` to `on_style`.
@@ -1625,9 +1709,12 @@ impl Animations {
         resolve: &dyn Fn(&str, &ComputedStyle) -> Option<Vec<Frame>>,
     ) {
         self.seen.insert(node, self.build_serial);
-        // `display: none`: no computed style to animate (its subtree is not
-        // visited at all); nothing to transition from when shown, and an
-        // animation starts over then (Chrome).
+        if style.transitions.is_empty() && style.animations.is_empty()
+            && self.transitions.is_empty() && self.css.is_empty() && self.base.is_empty()
+        {
+            crate::zero_width_of_borderless_sides(style);
+            return;
+        }
         if style.display == Display::None {
             self.cancel_node(node);
             return;
@@ -1635,48 +1722,51 @@ impl Animations {
         self.transitions_update(node, style);
         self.animations_update(node, style, resolve);
         self.transitions_overlay(node, style);
-        // CH2.B18b: an animated or transitioning width on a `none` side
-        // (no style, or `none`/`hidden`) is still a 0 used width (Chromium
-        // 143: `@keyframes { border-width: 5px }` on an unstyled div is 0).
         crate::zero_width_of_borderless_sides(style);
     }
 
-    /// Start the transitions this element's changed values call for.
-    fn transitions_update(&mut self, node: usize, style: &mut ComputedStyle) {
-        let now = self.clock_ms;
-        let has_running = self.transitions.iter().any(|t| t.node == node);
-        if style.transitions.is_empty() && !has_running {
+    /// [`Self::on_style`] for an element with nothing to run: no transition or animation named, no
+    /// record, no script entry. The build still visited it (`visited`, `end_build`), and it has no
+    /// before-change values: a transition named later starts from the style of that time, so
+    /// `transition: none`, a change, `transition: opacity 1s` jumps (css-transitions-1 §3).
+    pub(crate) fn on_plain_style(&mut self, node: usize) {
+        self.seen.insert(node, self.build_serial);
+        if !self.base.is_empty() {
             self.base.remove(&node);
+        }
+        if !self.captured.is_empty() {
+            self.captured.remove(&node);
+        }
+    }
+
+    /// Start the transitions this element's changed values call for.
+    fn transitions_update(&mut self, node: usize, style: &ComputedStyle) {
+        let now = self.clock_ms;
+        let has_running = !self.transitions.is_empty() && self.transitions.iter().any(|t| t.node == node);
+        if style.transitions.is_empty() && !has_running {
+            if !self.base.is_empty() { self.base.remove(&node); }
             return;
         }
-        let specs = style.transitions.clone();
-        self.note_unsupported(&specs);
-        let mut covered: Vec<usize> = (0..PROPS.len())
-            .filter(|&i| spec_for(&specs, PROPS[i].name).is_some())
+        let specs = &style.transitions;
+        self.note_unsupported(specs);
+        let mut new_vals: Vec<(usize, AnimValue)> = (0..PROPS.len())
+            .filter(|&i| spec_for(specs, PROPS[i].name).is_some())
+            .map(|i| (i, (PROPS[i].get)(style)))
             .collect();
-        let mut new_vals: Vec<(usize, AnimValue)> = covered
-            .iter()
-            .map(|&i| (i, (PROPS[i].get)(style)))
-            .collect();
-        for (i, v) in self.custom_values(&specs, style) {
-            covered.push(i);
-            new_vals.push((i, v));
-        }
-        let prev = self.base.insert(node, new_vals.clone());
+        new_vals.extend(self.custom_values(specs, style));
+        let prev = self.base.remove(&node);
 
-        // The transition's spec went away (`transition: none`, or the
-        // property is no longer named): the running ones are cancelled.
-        let mut cancelled = Vec::new();
-        self.transitions.retain(|t| {
-            if t.node == node && !covered.contains(&t.prop) {
-                cancelled.push(t.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for t in cancelled {
-            self.push_event(&t, "transitioncancel", t.elapsed_at(now));
+        if has_running {
+            let mut cancelled = Vec::new();
+            self.transitions.retain(|t| {
+                if t.node == node && !new_vals.iter().any(|(p, _)| *p == t.prop) {
+                    cancelled.push(t.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for t in cancelled { self.push_event(&t, "transitioncancel", t.elapsed_at(now)); }
         }
 
         if let Some(prev) = prev.filter(|_| !self.disabled) {
@@ -1689,7 +1779,7 @@ impl Animations {
                         let name = self.prop_label(*i);
                         specs.iter().rev().find(|item| item.property.trim() == name)
                     }
-                    None => spec_for(&specs, PROPS[*i].name),
+                    None => spec_for(specs, PROPS[*i].name),
                 };
                 let Some(spec) = spec else {
                     continue;
@@ -1723,6 +1813,7 @@ impl Animations {
                 self.transitions.push(t);
             }
         }
+        self.base.insert(node, new_vals);
     }
 
     /// A transition of `node`'s property `prop` from `from` to `new` under
@@ -1932,6 +2023,37 @@ pub(crate) fn set_transition_component<T: Clone>(
     }
 }
 
+/// `from`'s value of a `transition` property (`inherit`, `initial`, ...).
+/// False for a name that is none.
+pub(crate) fn copy_transition(style: &mut ComputedStyle, from: &ComputedStyle, property: &str) -> bool {
+    let items = &from.transitions;
+    fn list<T: Default>(items: &[TransitionItem], get: fn(&TransitionItem) -> T) -> Vec<T> {
+        if items.is_empty() { vec![T::default()] } else { items.iter().map(get).collect() }
+    }
+    match property {
+        "transition" => style.transitions = items.clone(),
+        "transition-property" if items.is_empty() => {
+            style.transitions.clear();
+            style.transition_property = from.transition_property.clone();
+        }
+        "transition-property" => {
+            let names: Vec<&str> = items.iter().map(|item| item.property.as_str()).collect();
+            set_transition_properties(style, &names.join(","));
+        }
+        // No item to change, and the initial value makes none.
+        _ if style.transitions.is_empty() && items.is_empty() => {}
+        "transition-duration" => set_transition_component(style, list(items, |i| i.duration), |i, v| i.duration = v),
+        "transition-delay" => set_transition_component(style, list(items, |i| i.delay), |i, v| i.delay = v),
+        "transition-timing-function" => {
+            set_transition_component(style, list(items, |i| i.timing.clone()), |i, v| i.timing = v)
+        }
+        _ => return false,
+    }
+    let none = style.transitions.is_empty() && from.transition_property == "none";
+    sync_transition_scalars(style, none);
+    true
+}
+
 /// The scalar transition fields follow the first item (what
 /// `getComputedStyle` serializes).
 pub(crate) fn sync_transition_scalars(style: &mut ComputedStyle, none: bool) {
@@ -1982,6 +2104,19 @@ pub(crate) fn prop_indices(name: &str) -> Vec<usize> {
         .iter()
         .filter_map(|n| PROPS.iter().position(|p| p.name == *n))
         .collect()
+}
+
+const _: () = assert!(PROPS.len() <= 64, "ComputedStyle::explicit_inherits has a bit for each");
+
+/// The animatable properties `name` sets, as bits by index.
+pub(crate) fn prop_mask(name: &str) -> u64 {
+    let bits = |name: &str| prop_indices(name).into_iter().fold(0, |mask, i| mask | 1u64 << i);
+    match name {
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            bits(&format!("{name}-color")) | bits(&format!("{name}-width"))
+        }
+        _ => bits(name),
+    }
 }
 
 /// The value of animatable property `index` in `style`.
@@ -2223,7 +2358,8 @@ impl CssAnimation {
 
 impl Animations {
     fn push_animation_event(&mut self, a: &CssAnimation, kind: &'static str, elapsed_s: f32) {
-        self.events.push(AnimationEvent {
+        self.queue(AnimationEvent {
+            record: a.id,
             node: a.node,
             kind,
             property: String::new(),
@@ -2509,6 +2645,37 @@ pub(crate) fn set_animation_component<T: Clone>(
     }
 }
 
+/// `from`'s value of an `animation` property, as `copy_transition`.
+pub(crate) fn copy_animation(style: &mut ComputedStyle, from: &ComputedStyle, property: &str) -> bool {
+    let initial = [AnimationItem::default()];
+    let items = if from.animations.is_empty() { &initial[..] } else { &from.animations[..] };
+    macro_rules! component {
+        ($($field:ident).+) => {
+            set_animation_component(style, items.iter().map(|i| i.$($field).+.clone()).collect(), |i, v| i.$($field).+ = v)
+        };
+    }
+    match property {
+        "animation" => style.animations = from.animations.clone(),
+        "animation-name" if from.animations.is_empty() => style.animations.clear(),
+        "animation-name" => {
+            let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+            set_animation_names(style, &names.join(","));
+        }
+        // No item to change, and the initial value makes none.
+        _ if style.animations.is_empty() && from.animations.is_empty() => {}
+        "animation-duration" => component!(duration),
+        "animation-delay" => component!(delay),
+        "animation-timing-function" => component!(timing),
+        "animation-iteration-count" => component!(iteration_count),
+        "animation-direction" => component!(direction),
+        "animation-fill-mode" => component!(fill_mode),
+        "animation-play-state" => component!(play_state),
+        _ => return false,
+    }
+    sync_animation_scalars(style);
+    true
+}
+
 /// The scalar animation fields follow the first item, and `animation_name`
 /// joins every name (what `getComputedStyle` serializes, and what the
 /// parity capture's settle reads: it declines a list).
@@ -2624,24 +2791,16 @@ impl Animations {
         out
     }
 
-    /// The properties the running transitions and animations set, per
-    /// element (what a computed read keeps the published row for).
-    pub(crate) fn animated_props(&self) -> HashMap<usize, Vec<String>> {
-        let mut out: HashMap<usize, Vec<String>> = HashMap::new();
-        // A pseudo-element's are not its element's (its reads come from
-        // the pseudo styles, which the frames keep).
-        for t in self.transitions.iter().filter(|t| split_key(t.node).1.is_none()) {
-            out.entry(t.node)
-                .or_default()
-                .push(self.prop_label(t.prop).to_string());
-        }
-        for a in self.css.iter().filter(|a| !a.cancelled && split_key(a.node).1.is_none()) {
-            let props = out.entry(a.node).or_default();
-            for prop in a.props() {
-                props.push(PROPS[prop].name.to_string());
-            }
-        }
-        out
+    /// Whether a running transition or an animation of the element sets
+    /// `property`. A pseudo-element's are not its element's (its reads come
+    /// from the pseudo styles, which the frames keep).
+    pub(crate) fn animates(&self, node: usize, property: &str) -> bool {
+        self.transitions.iter().any(|t| t.node == node && self.prop_label(t.prop) == property)
+            || self
+                .css
+                .iter()
+                .filter(|a| a.node == node && !a.cancelled)
+                .any(|a| a.props().into_iter().any(|prop| PROPS[prop].name == property))
     }
 
     /// Script's `pause()`/`play()`/`cancel()`/`finish()` on one of them,
@@ -2649,6 +2808,7 @@ impl Animations {
     /// dropped, replaced by a same-name restart) does nothing, and never
     /// reaches the record that took its place.
     pub(crate) fn control(&mut self, c: &CssAnimationControl) {
+        self.control_generation = self.control_generation.wrapping_add(1);
         let now = self.clock_ms;
         if c.kind == "transition" {
             if let Some(at) = self.svg_transitions.iter().position(|t| t.t.id == c.id) {
@@ -2769,6 +2929,11 @@ pub(crate) fn compose(underlying: &AnimValue, value: &AnimValue, composite: &str
                     .zip(&v.ops)
                     .map(|(a, b)| {
                         Some(match (a, b) {
+                            (Translate3d(a), Translate3d(b)) => Translate3d(Box::new((
+                                add_length(&a.0, &b.0)?,
+                                add_length(&a.1, &b.1)?,
+                                add_length(&a.2, &b.2)?,
+                            ))),
                             (Translate(ax, ay), Translate(bx, by)) => {
                                 Translate(add_length(ax, bx)?, add_length(ay, by)?)
                             }
@@ -2901,23 +3066,19 @@ mod tests {
         let mut a = Animations::default();
         svg_pass(&mut a, 0.0, Paint::Color(SVG_BLUE), linear_100ms("fill"));
         svg_pass(&mut a, 0.0, Paint::Color(SVG_RED), linear_100ms("fill"));
+        assert_eq!(kinds(&mut a), ["transitionrun", "transitionstart"]);
         assert!(svg_pass(&mut a, 20.0, Paint::Color(SVG_RED), None).is_empty());
-        assert_eq!(
-            kinds(&mut a),
-            vec!["transitionrun", "transitionstart", "transitioncancel"]
-        );
+        assert_eq!(kinds(&mut a), ["transitioncancel"]);
         assert!(a.svg_lane_empty());
 
         let mut a = Animations::default();
         svg_pass(&mut a, 0.0, Paint::Color(SVG_BLUE), linear_100ms("fill"));
         svg_pass(&mut a, 0.0, Paint::Color(SVG_RED), linear_100ms("fill"));
+        assert_eq!(kinds(&mut a), ["transitionrun", "transitionstart"]);
         a.clock_ms = 20.0;
         a.svg_update(&[]);
         assert!(a.svg_lane_empty());
-        assert_eq!(
-            kinds(&mut a),
-            vec!["transitionrun", "transitionstart", "transitioncancel"]
-        );
+        assert_eq!(kinds(&mut a), ["transitioncancel"]);
     }
 
     /// Back to where it started midway: the running one is cancelled and
@@ -2928,6 +3089,7 @@ mod tests {
         let mut a = Animations::default();
         svg_pass(&mut a, 0.0, Paint::Color(SVG_BLUE), linear_100ms("fill"));
         svg_pass(&mut a, 0.0, Paint::Color(SVG_RED), linear_100ms("fill"));
+        assert_eq!(kinds(&mut a), ["transitionrun", "transitionstart"]);
         let back = svg_pass(&mut a, 40.0, Paint::Color(SVG_BLUE), linear_100ms("fill"));
         assert_eq!(back.len(), 1);
         assert_eq!(
@@ -2939,14 +3101,7 @@ mod tests {
         assert!(svg_pass(&mut a, 80.0, Paint::Color(SVG_BLUE), linear_100ms("fill")).is_empty());
         assert_eq!(
             kinds(&mut a),
-            vec![
-                "transitionrun",
-                "transitionstart",
-                "transitioncancel",
-                "transitionrun",
-                "transitionstart",
-                "transitionend"
-            ]
+            ["transitioncancel", "transitionrun", "transitionstart", "transitionend"]
         );
     }
 
@@ -3199,6 +3354,7 @@ mod tests {
         anims.clock_ms = 40.0;
         style.opacity = 1.0;
         anims.on_style(1, &mut style, &no_frames);
+        assert_eq!(anims.take_events().len(), 2, "a frame");
         assert!((style.opacity - 0.4).abs() < 1e-4);
         // Back to 0 at 40 ms: from 0.4, over 40 ms.
         style.opacity = 0.0;
@@ -3219,14 +3375,7 @@ mod tests {
         let kinds: Vec<&str> = anims.take_events().iter().map(|e| e.kind).collect();
         assert_eq!(
             kinds,
-            [
-                "transitionrun",
-                "transitionstart",
-                "transitioncancel",
-                "transitionrun",
-                "transitionstart",
-                "transitionend"
-            ]
+            ["transitioncancel", "transitionrun", "transitionstart", "transitionend"]
         );
     }
 
@@ -3275,6 +3424,11 @@ impl Animations {
         self.svg_base.is_empty() && self.svg_transitions.is_empty()
     }
 
+    /// Whether any svg paint transition is currently active or waiting out its delay.
+    pub(crate) fn has_svg_transitions(&self) -> bool {
+        !self.svg_transitions.is_empty()
+    }
+
     /// Whether the svg lane holds anything for `node`'s `prop`.
     pub(crate) fn svg_holds(&self, node: usize, prop: &'static str) -> bool {
         self.svg_base.contains_key(&(node, prop))
@@ -3284,8 +3438,22 @@ impl Animations {
                 .any(|t| t.t.node == node && t.prop == prop)
     }
 
+    /// Raw node IDs currently tracked by the svg paint transition lane.
+    pub(crate) fn svg_held_nodes(&self) -> Vec<usize> {
+        let mut nodes: Vec<usize> = self
+            .svg_base
+            .keys()
+            .map(|(n, _)| *n)
+            .chain(self.svg_transitions.iter().map(|t| t.t.node))
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
+    }
+
     fn push_svg_event(&mut self, t: &SvgTransition, kind: &'static str, elapsed_s: f32) {
-        self.events.push(AnimationEvent {
+        self.queue(AnimationEvent {
+            record: t.t.id,
             node: t.t.node,
             kind,
             property: t.prop.to_string(),

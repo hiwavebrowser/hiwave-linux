@@ -82,6 +82,16 @@ pub fn clip_vector_command(
                 out.push(C::GradientPolygon { points, colors });
             }
         }
+        // The renderer clips these against its stack: one across the edge keeps its outline, and with it
+        // the coverage already worked out for it.
+        C::FillPath { ref shape, .. } => {
+            let b = shape.bounds();
+            match place((b.x, b.y, b.x + b.width, b.y + b.height)) {
+                Some(true) => out.push(command),
+                Some(false) => out.extend([C::PushClip(clip), command, C::PopClip]),
+                None => {}
+            }
+        }
         C::FillRect { rect, color } => {
             let (x0, y0) = (rect.x.max(left), rect.y.max(top));
             let (x1, y1) = ((rect.x + rect.width).min(right), (rect.y + rect.height).min(bottom));
@@ -544,6 +554,16 @@ impl DisplayList {
         .fitted(border_rect.width, border_rect.height)
     }
 
+    /// A list to ask for a box's corners outside of painting.
+    pub(crate) fn for_hit_test() -> Self {
+        DisplayList { root_font_size: rustkit_css::root_font_px(), ..DisplayList::new() }
+    }
+
+    /// Whether the point is inside the box's border box, corners rounded.
+    pub(crate) fn rounded_border_contains(&self, layout_box: &LayoutBox, x: f32, y: f32) -> bool {
+        rounded_rect_contains(layout_box.dimensions.border_box(), &self.border_radius_px(layout_box), x, y)
+    }
+
     /// The clip a `clip-path` basic shape puts on the box and everything it
     /// paints, as the rounded rect the painter already clips to (CSS Masking
     /// 1 §5.1). `inset()` (with `round`), `circle()` and `ellipse()` are all
@@ -939,7 +959,7 @@ impl DisplayList {
     /// and neither does `body` while the root's overflow is `visible`, because
     /// then body's is what propagates (CSS 2.1 §11.1.1). Clipping either to its
     /// own padding box would cut the page at the first screen of content.
-    pub(super) fn overflow_clip(&self, layout_box: &LayoutBox) -> Option<(Rect, BorderRadius)> {
+    pub(crate) fn overflow_clip(&self, layout_box: &LayoutBox) -> Option<(Rect, BorderRadius)> {
         let s = &layout_box.style;
         let clips = s.overflow_x != rustkit_css::Overflow::Visible
             || s.overflow_y != rustkit_css::Overflow::Visible;

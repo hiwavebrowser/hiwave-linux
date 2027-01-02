@@ -3,9 +3,9 @@
         return;
     }
 
-    const matchClass = 'hiwave-find-match';
+    const matchClass = 'zen-find-match';
     const activeClass = 'active';
-    const styleId = 'hiwave-find-style';
+    const styleId = 'zen-find-style';
     const skipTags = ['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TEXTAREA', 'INPUT'];
 
     function installStyle() {
@@ -16,13 +16,14 @@
         style.id = styleId;
         style.textContent = `
             .${matchClass} {
-                background: rgba(6, 182, 212, 0.35);
+                background: rgba(56, 189, 248, 0.32);
                 border-radius: 3px;
                 padding: 0 1px;
             }
             .${matchClass}.${activeClass} {
-                background: rgba(6, 182, 212, 0.9);
-                box-shadow: 0 0 0 2px rgba(6, 182, 212, 0.5);
+                background: rgba(251, 191, 36, 0.85);
+                color: #020611;
+                box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.45);
             }
         `;
         document.head.appendChild(style);
@@ -128,7 +129,7 @@
         element.scrollIntoView({ block: 'center', behavior: 'auto' });
     }
 
-    const hiwaveFind = {
+    const zenFind = {
         matches: [],
         currentIndex: -1,
         lastQuery: '',
@@ -195,5 +196,5 @@
         },
     };
 
-    window.__hiwaveFind = hiwaveFind;
+    window.__hiwaveFind = zenFind;
 })();

@@ -36,7 +36,7 @@ impl IWebView for ContentWebView {
             ContentWebView::Wry(v) => IWebView::load_url(v, url),
             #[cfg(feature = "rustkit")]
             ContentWebView::RustKit(v) => {
-                let _ = v.wry_load_url(url);
+                let _ = v.wry_load_url_by(url, crate::NavInitiator::Browser);
             }
         }
     }
@@ -124,11 +124,14 @@ impl IWebView for ContentWebView {
 
 #[cfg(target_os = "linux")]
 impl ContentWebViewOps for ContentWebView {
-    fn load_url(&self, url: &str) -> Result<(), String> {
+    fn load_url(&self, url: &str, by: crate::NavInitiator) -> Result<(), String> {
         match self {
             #[cfg(feature = "rustkit")]
-            ContentWebView::RustKit(v) => v.wry_load_url(url),
-            ContentWebView::Wry(v) => wry::WebView::load_url(v, url).map_err(|e| e.to_string()),
+            ContentWebView::RustKit(v) => v.wry_load_url_by(url, by),
+            ContentWebView::Wry(v) => {
+                let _ = by;
+                wry::WebView::load_url(v, url).map_err(|e| e.to_string())
+            }
         }
     }
 
@@ -153,6 +156,68 @@ impl ContentWebViewOps for ContentWebView {
             #[cfg(feature = "rustkit")]
             ContentWebView::RustKit(v) => v.wry_set_bounds(rect),
             ContentWebView::Wry(v) => wry::WebView::set_bounds(v, rect).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn report_console_error(&self, message: &str) {
+        match self {
+            #[cfg(feature = "rustkit")]
+            ContentWebView::RustKit(v) => v.report_console_error(message),
+            ContentWebView::Wry(_) => {
+                let _ = message;
+            }
+        }
+    }
+
+    fn take_keyboard(&self) {
+        match self {
+            #[cfg(feature = "rustkit")]
+            ContentWebView::RustKit(v) => v.grab_keyboard(),
+            ContentWebView::Wry(_) => {}
+        }
+    }
+
+    fn set_storage_tab(&self, tab: u64) -> bool {
+        match self {
+            #[cfg(feature = "rustkit")]
+            ContentWebView::RustKit(v) => v.set_storage_tab(tab),
+            ContentWebView::Wry(_) => {
+                let _ = tab;
+                false
+            }
+        }
+    }
+
+    fn set_close_rights(&self, opened_by_page: bool) {
+        match self {
+            #[cfg(feature = "rustkit")]
+            ContentWebView::RustKit(v) => {
+                v.set_close_rights(opened_by_page);
+            }
+            ContentWebView::Wry(_) => {
+                let _ = opened_by_page;
+            }
+        }
+    }
+
+    fn unload_to_blank(&self) {
+        match self {
+            #[cfg(feature = "rustkit")]
+            ContentWebView::RustKit(v) => v.unload_to_blank(),
+            ContentWebView::Wry(v) => {
+                let _ = wry::WebView::load_url(v, "about:blank");
+            }
+        }
+    }
+
+    fn load_asked_by(&self, url: &str, by: rustkit_engine::AskedBy) {
+        match self {
+            #[cfg(feature = "rustkit")]
+            ContentWebView::RustKit(v) => v.load_asked_by(url, by),
+            ContentWebView::Wry(v) => {
+                let _ = by;
+                let _ = wry::WebView::load_url(v, url);
+            }
         }
     }
 }

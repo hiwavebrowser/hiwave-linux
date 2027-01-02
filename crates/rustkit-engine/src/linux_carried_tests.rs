@@ -84,6 +84,7 @@ fn selector_matches_compat(
 fn shim_engine() -> Engine {
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     Engine {
+        page_sound: Default::default(),
         live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
         clipboard: MemoryClipboard::shared(),
         clipboard_readers: Default::default(),
@@ -92,6 +93,7 @@ fn shim_engine() -> Engine {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -551,6 +553,7 @@ mod box_shadow_paint_tests {
     fn engine() -> Engine {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -559,6 +562,7 @@ mod box_shadow_paint_tests {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -740,6 +744,7 @@ mod box_shorthand_and_auto_margins {
             <body><div id=c>x</div></body></html>"#;
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -748,6 +753,7 @@ mod box_shorthand_and_auto_margins {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -783,6 +789,7 @@ mod canvas_background_propagation {
     fn first_command(html: &str) -> String {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -791,6 +798,7 @@ mod canvas_background_propagation {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -826,19 +834,15 @@ mod canvas_background_propagation {
     }
 
     #[test]
-    fn a_backgroundless_document_gets_the_ua_white_canvas() {
+    fn a_backgroundless_document_does_not_paint_an_opaque_body_over_the_canvas() {
         let _gpu = gpu_serial();
-        // First written asserting NO canvas fill — wrong premise, caught by the
-        // test itself: the UA default sheet paints `body` white, so a document
-        // with no author background donates UA-white to the canvas, exactly as
-        // real browsers do. The assertion now states the true contract, and
-        // still catches both failure directions: no canvas at all, and a
-        // non-white donor leaking through.
+        // Since S39 (canvas_background_tests / transparent_frame_tests), the UA
+        // stylesheet no longer gives `body` an opaque white background: the
+        // compositor clears the canvas white for opaque views (or transparent
+        // for transparent frames) while letting `html` backgrounds show through.
         let cmd = first_command(
             r#"<html><body><div style="width:100px;height:50px;background:#00a3a3">x</div></body></html>"#);
-        assert!(cmd.contains("r: 255, g: 255, b: 255"), "canvas must be UA white, got {cmd}");
-        assert!(cmd.contains("width: 1024") && cmd.contains("height: 768"),
-                "UA white must fill the viewport too, got {cmd}");
+        assert!(cmd.contains("r: 0, g: 163, b: 163"), "first painted box should be the div, got {cmd}");
     }
 }
 
@@ -964,6 +968,7 @@ mod child_combinator_tests {
         // would pass every test above and change nothing on screen.
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -972,6 +977,7 @@ mod child_combinator_tests {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -1010,22 +1016,15 @@ mod child_combinator_tests {
     }
 
     #[test]
-    fn known_limit_greedy_matching_does_not_backtrack() {
+    fn child_combinator_backtracks_past_inner_non_matching_ancestor() {
         let _gpu = gpu_serial();
-        // DOCUMENTED, NOT ASSERTED-CORRECT. The nearest matching ancestor is
-        // taken and never reconsidered, so a chain that needs backtracking
-        // gives a FALSE NEGATIVE: here .b matches the inner div, and .a is not
-        // its parent, so the walk fails - though matching the OUTER .b would
-        // have succeeded.
-        //
-        // This is inherited from the reference implementation, which uses the
-        // same forward cursor. Kept identical on purpose: an independently
-        // more-correct matcher would be a DIVERGENCE and would make parity
-        // comparisons meaningless. Filed as a cross-tree follow-up instead.
+        // S39 landed backtracking in descendant/child selector matching:
+        // `.a > .b .c` now backtracks from the inner `.b` to the outer `.b`
+        // whose parent is `.a`.
         assert!(
             m(".a > .b .c", "span", &["c"],
-              &[("div", "a"), ("div", "b"), ("div", "b")]).is_none(),
-            "if this now MATCHES, backtracking landed - retire this test"
+              &[("div", "a"), ("div", "b"), ("div", "b")]).is_some(),
+            "backtracking selector matcher should match `.a > .b .c` via outer `.b`"
         );
     }
 }
@@ -1127,6 +1126,7 @@ mod external_stylesheet_tests {
         // specificity because external is placed first.
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -1135,6 +1135,7 @@ mod external_stylesheet_tests {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -1180,6 +1181,7 @@ mod external_stylesheet_tests {
     fn engine_for_test() -> Engine {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -1188,6 +1190,7 @@ mod external_stylesheet_tests {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -1244,6 +1247,7 @@ mod external_stylesheet_tests {
 
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -1252,6 +1256,7 @@ mod external_stylesheet_tests {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -1285,6 +1290,7 @@ mod flex_column_cross_stretch {
     fn laid_out(html: &str, w: f32) -> Vec<(bool, f32, f32)> {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -1293,6 +1299,7 @@ mod flex_column_cross_stretch {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -1546,6 +1553,7 @@ mod flexbox_45_automatic_minimum {
         );
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -1554,6 +1562,7 @@ mod flexbox_45_automatic_minimum {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -1589,6 +1598,7 @@ mod flexbox_45_automatic_minimum {
         );
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -1597,6 +1607,7 @@ mod flexbox_45_automatic_minimum {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -1696,7 +1707,10 @@ mod flexbox_45_automatic_minimum {
         // `hidden` alone would leave "not visible" tested through a single
         // keyword while the rule is written against every non-visible value.
         let floored = flex_item_width_with_text("", "Antidisestablishmentarianism");
-        for keyword in ["scroll", "auto", "clip"] {
+        // `clip` makes no scroll container (macOS 95fb4eea0, as Chrome has it), so it keeps the floor.
+        let clipped = flex_item_width_with_text("overflow:clip;", "Antidisestablishmentarianism");
+        assert!((clipped - floored).abs() < 0.01, "overflow:clip keeps the automatic minimum ({floored}), got {clipped}");
+        for keyword in ["scroll", "auto"] {
             let w = flex_item_width_with_text(&format!("overflow:{keyword};"), "Antidisestablishmentarianism");
             assert!(
                 (w - 40.0).abs() < 0.01,
@@ -1733,6 +1747,7 @@ mod font_size_cascade_absolutise {
     fn engine() -> Engine {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -1741,6 +1756,7 @@ mod font_size_cascade_absolutise {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -2002,6 +2018,7 @@ mod grid_intrinsic_track_sizing {
         );
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -2010,6 +2027,7 @@ mod grid_intrinsic_track_sizing {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -2110,6 +2128,7 @@ mod html_root_inheritance {
     fn text_style(html: &str) -> ComputedStyle {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -2118,6 +2137,7 @@ mod html_root_inheritance {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -2199,6 +2219,7 @@ mod inheritance_tests {
     fn engine() -> Engine {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -2207,6 +2228,7 @@ mod inheritance_tests {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -2394,6 +2416,7 @@ mod l1_live_relative_units_reach_flex_and_grid {
     fn element_xs(html: &str) -> Vec<f32> {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -2402,6 +2425,7 @@ mod l1_live_relative_units_reach_flex_and_grid {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -2815,6 +2839,7 @@ mod position_wire_tests {
         // resting on my own helper being called.
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -2823,6 +2848,7 @@ mod position_wire_tests {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -3029,6 +3055,7 @@ mod rounded_rect_tests {
     fn engine() -> Engine {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -3037,6 +3064,7 @@ mod rounded_rect_tests {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -3265,6 +3293,7 @@ mod text_decoration_tests {
     fn engine() -> Engine {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         Engine {
+            page_sound: Default::default(),
             live_timer_cap: MAX_LIVE_TIMER_CALLBACKS,
             clipboard: MemoryClipboard::shared(),
             clipboard_readers: Default::default(),
@@ -3273,6 +3302,7 @@ mod text_decoration_tests {
             presenter: Some(Presenter::layout_only(test_compositor())),
             page_commits: HashMap::new(),
             media_backend: None,
+            script_filter: None,
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_reentry_override: None,
             loader: Arc::new(ResourceLoader::new(LoaderConfig::default()).expect("loader")),
@@ -3636,13 +3666,16 @@ mod x11_content_path {
 
         assert_ne!(surface.raw_view(), 0, "raw_view must be non-zero");
 
-        let images = rustkit_image::ImageManager::new();
+        let images = Arc::new(rustkit_image::ImageManager::new());
         let commit = FrameCommit {
             modal_popup: false,
             web_fonts: Default::default(),
             generation: 1,
             nav_generation: 1,
+            document: 1,
             list: Some(Arc::new(DisplayList::new())),
+            zoom: 1.0,
+            backing: 1.0,
             scroll_offset: (0.0, 0.0),
             max_scroll_offset: (0.0, 0.0),
             laid_out_for: (800, 600),
@@ -3650,11 +3683,12 @@ mod x11_content_path {
             inputs_unpresented: 0,
             visit: crate::VisitTag::none(),
             canvas: [1.0, 1.0, 1.0, 1.0],
+            images: Some(images),
             page_work: None,
             root_scrollbar: None,
             wheel: Default::default(),
         };
-        surface.present_commit(&commit, &images).expect("present_commit must succeed");
+        surface.present_commit(&commit).expect("present_commit must succeed");
     }
 }
 

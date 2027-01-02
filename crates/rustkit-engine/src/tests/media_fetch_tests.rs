@@ -8,7 +8,7 @@
 
 use super::*;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use crate::test_server::TcpListener;
 use std::sync::{Arc, Mutex};
 
 const COLOR_STEPS: &[u8] = include_bytes!("../../../../fixtures/media/color-steps.mp4");
@@ -55,7 +55,7 @@ pub(crate) fn serve_media(routes: Vec<(&'static str, &'static str, Vec<u8>)>) ->
     let routes = Arc::new(routes);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let log = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::new(Mutex::new(Vec::<Served>::new()));
     let logged = log.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -88,6 +88,14 @@ pub(crate) fn serve_media(routes: Vec<(&'static str, &'static str, Vec<u8>)>) ->
                     .collect();
                 if path.starts_with("/slow") {
                     std::thread::sleep(std::time::Duration::from_millis(1000));
+                }
+                if path == "/requests" {
+                    // What was asked for of the file (media_new_source_log.mjs answers the same).
+                    let log = logged.lock().unwrap();
+                    let asked: std::collections::BTreeSet<&str> = log.iter().map(|s| s.path.as_str()).filter(|p| p.starts_with("/color-steps.mp4")).collect();
+                    let body = serde_json::to_string(&asked).unwrap();
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    return;
                 }
                 let Some((_, content_type, body)) = routes.iter().find(|(p, _, _)| *p == path)
                 else {
@@ -154,7 +162,21 @@ fn read(engine: &mut Engine, view: EngineViewId, expr: &str) -> String {
         .to_string()
 }
 
+/// Every test that plays or probes media calls this, through its file's helper, before it starts. It asks the
+/// engine's own `canPlayType`, so a build that learns to decode runs them with no change here. Without an answer
+/// the test fails at once; only on Linux does `scripts/ci/remote_suites.py` read [`NO_DECODER`] as "not judged".
+/// On macOS it is a failure like any other: there the engine has to decode.
+#[track_caller]
+pub(crate) fn needs_decoder() {
+    let mime = "video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"";
+    assert!(!crate::media::can_play_type(mime).is_empty(), "{NO_DECODER}: canPlayType refuses {mime}");
+}
+
+/// How [`needs_decoder`] says so; remote_suites.py looks for the same words.
+const NO_DECODER: &str = "NO MEDIA DECODER IN THIS BUILD";
+
 fn open(server: &MediaServer) -> (Engine, EngineViewId, tokio::runtime::Runtime) {
+    needs_decoder();
     let mut engine = Engine::new(EngineConfig::default()).expect("engine");
     let view = engine
         .create_headless_view(Bounds {

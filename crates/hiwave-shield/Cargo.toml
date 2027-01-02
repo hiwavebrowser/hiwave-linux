@@ -12,4 +12,5 @@ adblock = { workspace = true }
 log = { workspace = true }
 url = { workspace = true }
 rustkit-http = { path = "../rustkit-http" }
+psl = "2"
 dirs = { workspace = true }

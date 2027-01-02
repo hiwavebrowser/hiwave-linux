@@ -37,7 +37,12 @@ def test_helpers_called_with_the_style_are_part_of_the_applier():
 
 
 def test_engine_state_is_a_short_named_table_not_an_open_door():
-    assert set(cm.ENGINE_STATE) == {"abspos_was_inline_level", "animation_settled_opacity", "webkit_scrollbar"}
+    assert set(cm.ENGINE_STATE) == {
+        "abspos_was_inline_level",
+        "animation_settled_opacity",
+        "webkit_scrollbar",
+        "logical_flow",
+    }
     assert all(reason for reason in cm.ENGINE_STATE.values())
 
 

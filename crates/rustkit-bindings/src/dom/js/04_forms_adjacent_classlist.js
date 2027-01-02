@@ -59,26 +59,6 @@
         var e = engineSelection ? engineSelection(el, s.start, s.end, s.dir) : null;
         if (e) { s.start = e.start; s.end = e.end; s.dir = e.dir; }
     }
-    // Validity (HTML §4.10.20.3) for the constraints this rung models.
-    var customValidity = new WeakMap();
-    function validityOf(el) {
-        var v = el.value, min = el.minLength, max = el.maxLength, pat = el.getAttribute('pattern');
-        var patternMismatch = false;
-        if (pat !== null && v !== '') {
-            try { patternMismatch = !new RegExp('^(?:' + pat + ')$').test(v); } catch (e) {}
-        }
-        var r = {
-            valueMissing: el.required && v === '',
-            tooShort: min > 0 && v !== '' && v.length < min,
-            tooLong: max >= 0 && v.length > max,
-            patternMismatch: patternMismatch,
-            typeMismatch: false, stepMismatch: false, rangeUnderflow: false,
-            rangeOverflow: false, badInput: false,
-            customError: !!customValidity.get(el)
-        };
-        r.valid = !Object.keys(r).some(function (k) { return r[k]; });
-        return r;
-    }
     [HTMLInputElement, HTMLTextAreaElement].forEach(function (C) {
         var P = C.prototype;
         getter(P, 'selectionStart', function () { return selectionOf(this).start; });
@@ -86,16 +66,6 @@
         getter(P, 'selectionDirection', function () { return selectionOf(this).dir; });
         P.setSelectionRange = function (start, end, dir) { setSelection(this, start, end, dir); };
         P.select = function () { setSelection(this, 0, this.value.length); };
-        getter(P, 'validity', function () { return validityOf(this); });
-        getter(P, 'willValidate', function () { return !this.disabled && !this.readOnly; });
-        getter(P, 'validationMessage', function () { return customValidity.get(this) || ''; });
-        P.setCustomValidity = function (msg) { customValidity.set(this, String(msg)); };
-        P.checkValidity = function () {
-            if (!this.willValidate || validityOf(this).valid) return true;
-            this.dispatchEvent(new Event('invalid', { cancelable: true }));
-            return false;
-        };
-        P.reportValidity = P.checkValidity;
         [['maxLength', 'maxlength'], ['minLength', 'minlength']].forEach(function (p) {
             accessor(P, p[0], function () {
                 var n = parseInt(this.getAttribute(p[1]), 10);
@@ -181,14 +151,10 @@
     HTMLFormElement.prototype.reset = function reset() { resetForm(this); };
     // Navigation from script is not wired; submission stays engine-side.
     HTMLFormElement.prototype.submit = function () {};
-    // `action` is web_reflect.js's: the attribute resolved against the
-    // document's base URL.
+    // `action` (resolved against the document's base URL) and `method` are web_reflect.js's.
     [['name', 'name'], ['target', 'target']].forEach(function (p) {
         accessor(HTMLFormElement.prototype, p[0], function () { return this.getAttribute(p[1]) || ''; },
             function (v) { this.setAttribute(p[1], v); });
-    });
-    getter(HTMLFormElement.prototype, 'method', function () {
-        return (this.getAttribute('method') || '').toLowerCase() === 'post' ? 'post' : 'get';
     });
     // A static snapshot, like the other collections here.
     getter(HTMLFormElement.prototype, 'elements', function () {
@@ -221,6 +187,12 @@
             __rk.imageWritten(el);
         }
     }
+    // A write to a media element's `src` starts a load; that it is removed stops none that has begun.
+    function sourceWritten(el, name, removed) {
+        if (name.length !== 3 || name.toLowerCase() !== 'src') return;
+        var tag = el.tagName;
+        if (tag === 'VIDEO' || tag === 'AUDIO') __rk.mediaSourceWritten(el, removed);
+    }
     Element.prototype.setAttribute = function (name, value) {
         if (arguments.length < 2) {
             throw new TypeError("Failed to execute 'setAttribute' on 'Element': 2 arguments required.");
@@ -231,6 +203,7 @@
         if (c0 === 'o' || c0 === 's' || c0 === 'a' || c0 === 'O' || c0 === 'S' || c0 === 'A') {
             setData(this, 'setAttr', n, String(value), 'setAttribute');
             imageWritten(this, n);
+            sourceWritten(this, n);
         } else {
             putAttr(this, 'setAttr', n, String(value), 'setAttribute');
         }
@@ -240,6 +213,7 @@
         if (c0 === 'o' || c0 === 's' || c0 === 'a' || c0 === 'O' || c0 === 'S' || c0 === 'A') {
             setData(this, 'removeAttr', n, null, 'removeAttribute');
             imageWritten(this, n);
+            sourceWritten(this, n, true);
         } else {
             putAttr(this, 'removeAttr', n, null, 'removeAttribute');
         }
@@ -319,6 +293,7 @@
     var tlStr = String, tlSlice = uncurry(String.prototype.slice), tlCode = uncurry(String.prototype.charCodeAt);
     var tlTest = uncurry(RegExp.prototype.test), tlJoin = uncurry(Array.prototype.join), tlGet = Reflect.get;
     var tlCall = uncurry(Function.prototype.call), tlValues = uncurry(Array.prototype.values);
+    var tlKeys = uncurry(Array.prototype.keys), tlEntries = uncurry(Array.prototype.entries);
     var TL_SPACE = /[\t\n\f\r ]/, TL_INDEX = /^(0|[1-9][0-9]*)$/;
     function tlOf(list) {
         var st = mapGet(tlState, list);
@@ -463,7 +438,10 @@
     };
     // The iterator walks the cached token array itself. Safe only while that array is never
     // mutated after it is stored: every update builds a new array (tlWith/tlWithout/tlParse).
-    DOMTokenList.prototype[Symbol.iterator] = function () { return tlValues(tokens(tlOf(this))); };
+    DOMTokenList.prototype.values = function values() { return tlValues(tokens(tlOf(this))); };
+    DOMTokenList.prototype.keys = function keys() { return tlKeys(tokens(tlOf(this))); };
+    DOMTokenList.prototype.entries = function entries() { return tlEntries(tokens(tlOf(this))); };
+    DOMTokenList.prototype[Symbol.iterator] = DOMTokenList.prototype.values;
     var classLists = new WeakMap();
     getter(Element.prototype, 'classList', function () {
         slotOf(this);

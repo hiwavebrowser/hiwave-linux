@@ -102,6 +102,11 @@ impl CanvasSource {
         self.0.borrow().snapshot(node)
     }
 
+    /// Whether the canvas element `node`'s recording holds text.
+    pub fn has_text(&self, node: usize) -> bool {
+        self.0.borrow().contexts.get(&node).is_some_and(|c| c.has_text())
+    }
+
     /// The canvas element `node`'s recording generation
     /// (`CanvasRenderingContext2D::generation`); `None` with no 2D context.
     /// A reader that cached what it built from a snapshot rebuilds only
@@ -583,7 +588,7 @@ pub(crate) fn install(
                         let (w, hh) = store.contexts.get(&(*n as usize)).map(|c| (c.width, c.height)).unwrap_or((0, 0));
                         store.contexts.get(&(*n as usize)).and_then(|c| c.bitmap()).or_else(|| {
                             // A canvas nothing was drawn on: transparent, its size.
-                            CanvasBitmap::from_rgba(w, hh, &vec![0; w as usize * hh as usize * 4])
+                            CanvasBitmap::transparent(w, hh)
                         })
                     }
                     (Some("image" | "pattern"), _) => {

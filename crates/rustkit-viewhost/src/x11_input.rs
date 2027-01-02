@@ -164,6 +164,7 @@ pub fn key_input(keysym: u32, text: &str, state: u32, up: bool) -> InputKind {
         cmd: false,
         shift: state & SHIFT_MASK != 0,
         alt,
+        dead: None,
     })
 }
 
