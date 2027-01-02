@@ -189,8 +189,12 @@ impl Output {
             .format(gst::Format::Time)
             .stream_type(AppStreamType::Stream)
             .is_live(true)
-            .handle_segment_change(true)
             .build();
+        // Since 1.18: each start has a segment of its own.
+        if !source.has_property("handle-segment-change", None) {
+            return Err(VtError::Os("appsrc", 0));
+        }
+        source.set_property("handle-segment-change", true);
         source.set_property("max-bytes", 0u64);
         if source.has_property("max-time", None) {
             source.set_property("max-time", AHEAD.nseconds());
