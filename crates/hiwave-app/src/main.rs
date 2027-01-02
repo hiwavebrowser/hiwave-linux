@@ -4519,7 +4519,7 @@ fn main() {
                                         }
                                     }
                                 }
-                                UnifiedContentWebView::Wry(view) => match view.clear_all_browsing_data() {
+                                UnifiedContentWebView::Wry(view) => match wry::WebView::clear_all_browsing_data(view) {
                                     Ok(()) => cleared.push("cookies and site data".into()),
                                     Err(error) => {
                                         warn!(%error, "clear data: the page view's cookies and site data");
