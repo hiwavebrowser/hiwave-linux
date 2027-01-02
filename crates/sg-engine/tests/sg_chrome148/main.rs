@@ -182,7 +182,10 @@ fn against_recorded_in_browsers_store(list: &str, file: &str, programs: Vec<Stri
     }
 }
 
-const MACHINE_CODE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+const MACHINE_CODE: bool = cfg!(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+));
 
 #[test]
 fn a_short_program_can_run_as_machine_code() {
