@@ -94,6 +94,8 @@ struct Item {
     pipeline: gst::Pipeline,
     feed: Arc<Feed>,
     status: ItemStatus,
+    /// Its first picture or sound is there.
+    prerolled: bool,
     /// The state the pipeline was last asked for.
     asked: gst::State,
     /// The rate its segment has.
@@ -249,6 +251,7 @@ impl Player {
             pipeline,
             feed,
             status: if started { ItemStatus::Loading } else { ItemStatus::Failed },
+            prerolled: false,
             asked: gst::State::Paused,
             rate: 1.0,
             sideways: false,
@@ -269,9 +272,7 @@ impl Player {
                     item.status = ItemStatus::Failed;
                 }
                 gst::MessageView::AsyncDone(_) => {
-                    if item.status == ItemStatus::Loading {
-                        item.status = ItemStatus::Ready;
-                    }
+                    item.prerolled = true;
                     if let Some((settles, _)) = self.seeking.take() {
                         self.done += settles;
                     }
@@ -286,6 +287,14 @@ impl Player {
                     let _ = item.pipeline.recalculate_latency();
                 }
                 _ => {}
+            }
+        }
+        if item.status == ItemStatus::Loading {
+            // Ready with its duration known, which can come a moment after the first picture.
+            if item.prerolled && item.pipeline.query_duration::<gst::ClockTime>().is_some() {
+                item.status = ItemStatus::Ready;
+            } else if item.feed.stuck() {
+                item.status = if item.prerolled { ItemStatus::Ready } else { ItemStatus::Failed };
             }
         }
         // It may ask for more than a resource has left to give: with nothing to wait for it goes on.

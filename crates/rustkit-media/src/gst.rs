@@ -16,6 +16,7 @@ use gstreamer_base::subclass::base_src::CreateSuccess;
 use gstreamer_base::subclass::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Whether GStreamer runs here.
 fn ready() -> bool {
@@ -116,7 +117,13 @@ struct FeedState {
     cancelled: bool,
     /// The pipeline waits for bytes that are not here.
     waiting: bool,
+    /// When it last asked for some.
+    asked: Option<Instant>,
 }
+
+/// A pipeline that has not settled, waits for nothing and has read nothing for this long never will: a demuxer may come
+/// to the end of a broken file without a word.
+const STUCK: Duration = Duration::from_secs(5);
 
 /// What a read from a [`Feed`] gave.
 enum Read {
@@ -145,6 +152,12 @@ impl Feed {
 
     pub(crate) fn waiting(&self) -> bool {
         lock(&self.state).waiting
+    }
+
+    /// Whether the pipeline that reads from here, which has not settled, never will.
+    pub(crate) fn stuck(&self) -> bool {
+        let state = lock(&self.state);
+        !state.waiting && state.asked.is_some_and(|asked| asked.elapsed() >= STUCK)
     }
 
     /// Exactly the `length` bytes from `offset`, fewer only at the resource's end. Waits for them, until `stopped`.
@@ -178,6 +191,7 @@ impl Feed {
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         };
         state.waiting = false;
+        state.asked = Some(Instant::now());
         read
     }
 }
@@ -478,6 +492,10 @@ impl Probe {
                 _ => {}
             }
         }
+        if self.feed.stuck() {
+            tracing::info!("media: not played (the file ends before its media does)");
+            return ProbeState::Failed;
+        }
         ProbeState::Pending
     }
 }
@@ -486,7 +504,6 @@ impl Probe {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use std::time::{Duration, Instant};
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!("{}/../../fixtures/media/{name}", env!("CARGO_MANIFEST_DIR"))).expect("fixture")
