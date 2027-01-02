@@ -138,8 +138,6 @@ pub(crate) fn engine_test_turn() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(not(feature = "native-linux"))]
 #[allow(unused_imports)]
 use content_webview_enum::ContentWebView as UnifiedContentWebView;
-#[cfg(not(feature = "native-linux"))]
-use chrome_ui::ChromeUi;
 #[cfg(all(target_os = "linux", feature = "rustkit"))]
 pub(crate) use page_tabs::{chrome_title, chrome_url, RELEASE_ADDRESS_BAR_JS};
 // mod shield_adapter;
