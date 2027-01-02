@@ -821,7 +821,7 @@ fn find_in_page_mid_load_then_a_hydrating_script() {
     let page = r#"<!doctype html><body style="margin:0">
 <div id="main" style="width:400px;height:200px;background:rgb(0,160,0)">Main text hello</div>
 <script src="/hydrate.js"></script>"#;
-    let hydrate = "window.sawMark = document.getElementById('main').innerHTML.indexOf('hiwave-find-match') >= 0;
+    let hydrate = "window.sawMark = document.getElementById('main').innerHTML.indexOf('zen-find-match') >= 0;
 document.getElementById('main').textContent = 'hydrated hello world';";
     let fixture = serve(vec![("/page", html(page)), ("/hydrate.js", slow_js(hydrate, 2_000))]);
     let mut load = Load::start(&fixture, "/page");
