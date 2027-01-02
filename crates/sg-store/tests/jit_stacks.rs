@@ -261,14 +261,17 @@ fn compiled_calls_get_as_deep_as_interpreted_ones() {
     std::thread::Builder::new().stack_size(64 << 20).spawn(run).expect("a thread").join().expect("ends");
 }
 
+/// What one compiled call takes on the native stack: its frame, 112 bytes on ARM64 and 80 on x86-64, and 48 for the caller's.
+const CALL_BYTES: usize = if cfg!(target_arch = "x86_64") { 128 } else { 160 };
+
 /// Compiled code uses the native stack for its calls, so there the VM's share of it is a limit too.
 #[test]
 fn compiled_calls_keep_to_the_native_stack_limit() {
     for (down, bytes) in [
-        ("function down() { if (++n < end) down(); }", 160),
-        ("function down() { if (++n < end) other(); }\nfunction other() { if (++n < end) down(); }", 160),
-        ("function down() { if (++n < end) [1].forEach(down); }", 160),
-        ("var o = { get g() { down(); return 1; } };\nfunction down() { if (++n < end) o.g; }", 160),
+        ("function down() { if (++n < end) down(); }", CALL_BYTES),
+        ("function down() { if (++n < end) other(); }\nfunction other() { if (++n < end) down(); }", CALL_BYTES),
+        ("function down() { if (++n < end) [1].forEach(down); }", CALL_BYTES),
+        ("var o = { get g() { down(); return 1; } };\nfunction down() { if (++n < end) o.g; }", CALL_BYTES),
     ] {
         const SHARE: usize = 256 << 10;
         let mut vm = vm(true, 0);
