@@ -40,7 +40,8 @@ use wry::{Rect, WebViewBuilder, WebViewBuilderExtUnix};
 use tracing::{error, info};
 #[cfg(not(feature = "native-linux"))]
 use tracing::{error, info, warn};
-use tracing_subscriber::FmtSubscriber;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
 // Constants used by hybrid mode
 #[cfg(not(feature = "native-linux"))]
@@ -61,6 +62,10 @@ mod about_version;
 #[cfg(not(feature = "native-linux"))]
 mod crash_reports;
 mod disk_writer;
+#[cfg(unix)]
+mod log_file;
+#[cfg(not(feature = "native-linux"))]
+mod window_stall;
 mod import;
 mod state;
 
@@ -79,6 +84,14 @@ mod webview;
 // is chosen at runtime by HIWAVE_RUSTKIT_CONTENT=1 on an X11 window (see rustkit_content.rs), WebKit otherwise.
 #[cfg(all(target_os = "linux", feature = "rustkit"))]
 mod webview_rustkit;
+#[cfg(all(target_os = "linux", feature = "rustkit"))]
+mod downloads;
+#[cfg(all(target_os = "linux", feature = "rustkit"))]
+mod page_dialog;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+mod context_menu_tests;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+mod page_ids_tests;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
 mod rustkit_content;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
@@ -146,6 +159,8 @@ const INSPECTOR_INJECT: &str = include_str!("ui/inspector_inject.js");
 const REPORT_HTML: &str = include_str!("ui/report.html");
 #[cfg(not(feature = "native-linux"))]
 const REPORT_URL: &str = "hiwave://report";
+/// The crash reports saved on this computer.
+const CRASH_REPORT_URL: &str = "hiwave://crash-report";
 #[cfg(not(feature = "native-linux"))]
 const FIND_IN_PAGE_HELPER: &str = include_str!("ui/find_in_page.js");
 #[cfg(not(feature = "native-linux"))]
@@ -280,7 +295,8 @@ pub(crate) const HELD_LIMIT: std::time::Duration = std::time::Duration::from_sec
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 enum UserEvent {
-    Navigate(String),
+    /// A URL for the content view, and who asked for it.
+    Navigate(String, NavInitiator),
     ShowSelectedTab(u64),
     PersistTabSelection(u64),
     GoBack,
@@ -304,6 +320,13 @@ enum UserEvent {
     SyncTabs,
     SyncWorkspaces,
     SyncDownloads,
+    /// A page's file to save (`downloads.rs`), and what became of one.
+    #[cfg(feature = "rustkit")]
+    SaveFile(rustkit_engine::PageDownload, Option<u64>),
+    #[cfg(feature = "rustkit")]
+    Download { event: rustkit_engine::download::DownloadEvent, tab: Option<hiwave_core::types::TabId>, by_user: bool },
+    /// The window thread answers the stall meter (window_stall.rs, off by default).
+    WindowThreadPing,
     SyncShieldStats,
     FindInPage {
         query: String,
@@ -384,6 +407,8 @@ enum UserEvent {
     SaveFocusModeConfigFromSettings(serde_json::Value),
     AddToFocusBlocklistFromSettings(String),
     RemoveFromFocusBlocklistFromSettings(String),
+    SetShieldSiteFromSettings { site: String, allowed: bool },
+    GetShieldExceptionsForSettings,
     // Script evaluation (for IPC responses that need to send data back to chrome)
     EvaluateScript(String),
     // Script evaluation on content webview
@@ -733,14 +758,85 @@ fn sync_workspaces_to_chrome(state: &Arc<Mutex<AppState>>, chrome: &impl IWebVie
     }
 }
 
+/// The load of a tab the chrome made for `url`: a menu's link, image or search in a new tab, whose URL is the
+/// page's choice, or one of the browser's own pages.
+#[cfg(not(feature = "native-linux"))]
+fn created_tab_event(url: Option<String>) -> UserEvent {
+    match url {
+        Some(url) if tab_shows_a_browser_page(&url) => UserEvent::Navigate(url, NavInitiator::Browser),
+        Some(url) => UserEvent::Navigate(url, NavInitiator::Page),
+        None => UserEvent::NewTab,
+    }
+}
+
+/// The chrome asks for the shelf it shows, one workspace's or all: sent after what changes the shelf from outside.
+#[cfg(not(feature = "native-linux"))]
+fn shelf_list_again() -> UserEvent {
+    UserEvent::EvaluateScript("requestShelf();".to_string())
+}
+
+/// The active tab, a copy of another, loads its page.
+#[cfg(not(feature = "native-linux"))]
+fn active_tab_event(state: &Arc<Mutex<AppState>>) -> Option<UserEvent> {
+    state.lock().ok()?.shell.get_active_tab().map(|tab| UserEvent::Navigate(tab.url.to_string(), NavInitiator::Shown))
+}
+
+/// The user lets everything through on this page: the address, or the shown tab it is loaded for, is of a site in the
+/// shield's exceptions. For the WebKit view; the RustKit view's interceptor reads the list itself.
+#[cfg(not(feature = "native-linux"))]
+fn shield_excepted(state: &AppState, url: &url::Url) -> bool {
+    let exceptions = state.shield_exceptions();
+    let shown = state.shell.get_active_tab().is_some_and(|tab| exceptions.allows_page(&tab.url));
+    shown || exceptions.allows_page(url)
+}
+
+/// What follows a per-site exception change: the shield button's new state, and a reload of the
+/// shown tab when the change is for its site (a page loaded under the old rule keeps what it got).
+#[cfg(not(feature = "native-linux"))]
+fn shield_exception_events(state: &Arc<Mutex<AppState>>, response: &ipc::IpcResponse) -> Vec<UserEvent> {
+    let mut events = vec![UserEvent::SyncShieldStats];
+    let ipc::IpcResponse::Success { data } = response else { return events };
+    let changed = data.get("changed").and_then(|c| c.as_bool()).unwrap_or(false);
+    let site = data.get("site").and_then(|s| s.as_str());
+    let shown = state
+        .lock()
+        .ok()
+        .and_then(|s| s.shell.get_active_tab().and_then(|tab| hiwave_shield::site_of_url(&tab.url)));
+    if changed && site.is_some() && site == shown.as_deref() {
+        events.push(UserEvent::Reload);
+    }
+    events
+}
+
+/// The settings page's `save_settings` payload applied to `state` and written
+/// to settings.json; the value is the reply posted back to the page, whose
+/// `ok` says whether the file was written (`error` says why not).
+#[cfg(not(feature = "native-linux"))]
+fn save_settings_reply(state: &mut AppState, payload: serde_json::Value) -> serde_json::Value {
+    let result = serde_json::from_value::<crate::state::UserSettings>(payload)
+        .map_err(|e| format!("invalid settings: {e}"))
+        .and_then(|s| state.update_settings(s).map_err(|e| e.to_string()));
+    match result {
+        Ok(()) => serde_json::json!({ "type": "settings_saved", "ok": true }),
+        Err(e) => {
+            warn!("Settings not saved: {}", e);
+            serde_json::json!({ "type": "settings_saved", "ok": false, "error": e })
+        }
+    }
+}
+
 #[cfg(not(feature = "native-linux"))]
 fn sync_shield_to_chrome(state: &Arc<Mutex<AppState>>, chrome: &impl IWebView) {
     if let Ok(s) = state.lock() {
         let stats = s.shield.get_stats();
+        // The shown page's site, for the shield panel's per-site choice (none on the app's pages).
+        let site = s.shell.get_active_tab().and_then(|tab| hiwave_shield::site_of_url(&tab.url));
+        let site_allowed = site.as_deref().is_some_and(|site| s.shield_exceptions().contains_site(site));
         let payload = serde_json::json!({
             "enabled": s.shield.is_enabled(),
-            "requests_blocked": stats.requests_blocked,
-            "trackers_blocked": stats.trackers_blocked
+            "requests_blocked": stats.requests_blocked + s.page_blocked(),
+            "site": site,
+            "site_allowed": site_allowed
         });
         let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
         let script = format!(
@@ -828,6 +924,18 @@ pub(crate) fn tab_storage_closed(tab: u64) {
     let _ = tab;
 }
 
+/// A document of the app's own, as the tests load one into a RustKit view.
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+fn load_app_document(view: &webview_rustkit::RustKitView, document: &str) -> hiwave_core::HiWaveResult<()> {
+    view.set_app_owned();
+    view.load_html_internal(document)
+}
+
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+fn html_with_bridge(html: &str, tail: &str) -> String {
+    rustkit_chrome::html_with_bridge(html, JS_BRIDGE, tail)
+}
+
 #[cfg(not(feature = "native-linux"))]
 fn load_new_tab(content: &impl IWebView) {
     mark_app_load();
@@ -838,6 +946,13 @@ fn load_new_tab(content: &impl IWebView) {
 fn load_about_page(content: &impl IWebView) {
     mark_app_load();
     content.load_html(ABOUT_HTML);
+}
+
+#[cfg(not(feature = "native-linux"))]
+fn load_crash_report_page(content: &impl IWebView, state: &Mutex<AppState>) {
+    let dir = state.lock().map(|s| crash_reports::dir(&s.config.data_dir)).unwrap_or_default();
+    mark_app_load();
+    content.load_html(&crash_reports::page(&hiwave_crash::Reports::open(&dir)));
 }
 
 #[cfg(not(feature = "native-linux"))]
@@ -880,14 +995,35 @@ fn sync_page_visibility(
     }
 }
 
-/// `RUST_LOG` when it is set to a directive this process can parse. Unset, blank, and unparseable
-/// values stay at info, which is what the app logged before `RUST_LOG` was read (upstream's).
-fn rust_log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
-    use tracing_subscriber::EnvFilter;
-    match rust_log.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) => EnvFilter::try_new(value).unwrap_or_else(|_| EnvFilter::new("info")),
-        None => EnvFilter::new("info"),
+/// `RUST_LOG` when it is set to a directive this process can parse.
+/// Unset, blank, and unparseable values stay at info, which is what the
+/// app logged before `RUST_LOG` was read.
+fn rust_log_filter(rust_log: Option<&str>) -> EnvFilter {
+    asked_filter(rust_log).unwrap_or_else(|| EnvFilter::new("info"))
+}
+
+/// What `RUST_LOG` asks for; `None` if it is unset, blank or not a directive.
+fn asked_filter(rust_log: Option<&str>) -> Option<EnvFilter> {
+    let value = rust_log.map(str::trim).filter(|value| !value.is_empty())?;
+    EnvFilter::try_new(value).ok()
+}
+
+/// Sets up logging, with log compatibility. `RUST_LOG` selects the level when it is set; otherwise
+/// info. The log goes to stdout, or to a file when stdout goes nowhere (log_file.rs).
+fn init_logging() {
+    tracing_log::LogTracer::init().expect("Failed to set log tracer");
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let subscriber = FmtSubscriber::builder().with_env_filter(rust_log_filter(rust_log.as_deref()));
+    // The file's lines are scrubbed unless `RUST_LOG` really asks for something.
+    if let Some(file) = log_file::open_if_unseen(asked_filter(rust_log.as_deref()).is_none()) {
+        use tracing_subscriber::fmt::writer::MakeWriterExt;
+        file.record_panics();
+        let writer = (move || file.clone()).with_filter(log_file::may_go_to_the_file);
+        let subscriber = subscriber.with_ansi(false).with_writer(writer).finish().with(hiwave_crash::LogTail);
+        tracing::subscriber::set_global_default(subscriber).expect("Failed to set subscriber");
+        return;
     }
+    tracing::subscriber::set_global_default(subscriber.finish().with(hiwave_crash::LogTail)).expect("Failed to set subscriber");
 }
 
 /// A shortcut the app takes at window level, before the focused view (a page included) sees the
@@ -959,7 +1095,7 @@ enum TabUrlUpdate {
 /// about:blank and must keep their URL)?
 #[cfg(not(feature = "native-linux"))]
 fn tab_shows_a_browser_page(url: &str) -> bool {
-    is_about_url(url) || is_report_url(url) || url == NEW_TAB_URL
+    is_about_url(url) || is_report_url(url) || url == CRASH_REPORT_URL || url == NEW_TAB_URL
 }
 
 /// How many of the app's own page loads (load_html of the new-tab, About or Report page, or the
@@ -1343,13 +1479,9 @@ fn main() {
         return;
     }
 
-    // Initialize logging with log compatibility. `RUST_LOG` selects the
-    // level when it is set; otherwise info, as before.
-    tracing_log::LogTracer::init().expect("Failed to set log tracer");
-    let subscriber = FmtSubscriber::builder()
-        .with_env_filter(rust_log_filter(std::env::var("RUST_LOG").ok().as_deref()))
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("Failed to set subscriber");
+    init_logging();
+    #[cfg(not(feature = "native-linux"))]
+    let crash_reports = crash_reports::start();
 
     info!("Starting HiWave...");
     #[cfg(target_os = "linux")]
@@ -1579,7 +1711,7 @@ fn main() {
             match serde_json::from_str::<IpcMessage>(body) {
                 Ok(msg) => match &msg {
                     IpcMessage::Navigate { url } => {
-                        let _ = chrome_proxy.send_event(UserEvent::Navigate(url.clone()));
+                        let _ = chrome_proxy.send_event(UserEvent::Navigate(url.clone(), NavInitiator::Browser));
                     }
                     IpcMessage::GoBack => {
                         let _ = chrome_proxy.send_event(UserEvent::GoBack);
@@ -1610,11 +1742,7 @@ fn main() {
                         info!("IPC response: {}", ipc_log_shape(&body, &response));
                         let _ = chrome_proxy.send_event(UserEvent::SyncTabs);
                         let _ = chrome_proxy.send_event(UserEvent::SyncWorkspaces);
-                        if let Some(u) = nav_url {
-                            let _ = chrome_proxy.send_event(UserEvent::Navigate(u));
-                        } else {
-                            let _ = chrome_proxy.send_event(UserEvent::NewTab);
-                        }
+                        let _ = chrome_proxy.send_event(created_tab_event(nav_url));
                     }
                     IpcMessage::CloseTab { .. } => {
                         let response = ipc::commands::handle_message(&chrome_state, msg);
@@ -1657,7 +1785,7 @@ fn main() {
                                                 result.get("url").and_then(|u| u.as_str())
                                             {
                                                 let _ = chrome_proxy.send_event(
-                                                    UserEvent::Navigate(url.to_string()),
+                                                    UserEvent::Navigate(url.to_string(), NavInitiator::Shown),
                                                 );
                                             } else {
                                                 let _ = chrome_proxy.send_event(UserEvent::NewTab);
@@ -1713,7 +1841,7 @@ fn main() {
                             .ok()
                             .and_then(|s| s.shell.get_active_tab().map(|tab| tab.url.to_string()));
                         if let Some(url) = active_url {
-                            let _ = chrome_proxy.send_event(UserEvent::Navigate(url));
+                            let _ = chrome_proxy.send_event(UserEvent::Navigate(url, NavInitiator::Shown));
                         }
                     }
                     IpcMessage::DeleteWorkspace { .. } => {
@@ -1762,7 +1890,7 @@ fn main() {
                             if let Some(restored) = data.get("restored") {
                                 if let Some(url) = restored.get("url").and_then(|v| v.as_str()) {
                                     let _ = chrome_proxy
-                                        .send_event(UserEvent::Navigate(url.to_string()));
+                                        .send_event(UserEvent::Navigate(url.to_string(), NavInitiator::Browser));
                                 }
                             }
                         }
@@ -1976,6 +2104,31 @@ fn main() {
                         info!("Trigger autofill requested");
                         let _ = chrome_proxy.send_event(UserEvent::TriggerAutofill);
                     }
+                    IpcMessage::DuplicateTab { .. } => {
+                        let response = ipc::commands::handle_message(&chrome_state, msg);
+                        info!("Duplicate tab response: {}", ipc_log_shape(&body, &response));
+                        let _ = chrome_proxy.send_event(UserEvent::SyncTabs);
+                        let _ = chrome_proxy.send_event(UserEvent::SyncWorkspaces);
+                        if matches!(response, ipc::IpcResponse::Success { .. }) {
+                            if let Some(event) = active_tab_event(&chrome_state) {
+                                let _ = chrome_proxy.send_event(event);
+                            }
+                        }
+                    }
+                    IpcMessage::SetShieldSiteException { .. } => {
+                        let response = ipc::commands::handle_message(&chrome_state, msg);
+                        info!("Shield site exception response: {}", ipc_log_shape(&body, &response));
+                        for event in shield_exception_events(&chrome_state, &response) {
+                            let _ = chrome_proxy.send_event(event);
+                        }
+                    }
+                    IpcMessage::DeleteCrashReports => {
+                        let response = ipc::commands::handle_message(&chrome_state, msg);
+                        info!("Delete crash reports response: {}", ipc_log_shape(&body, &response));
+                        if matches!(response, ipc::IpcResponse::Error { .. }) {
+                            let _ = chrome_proxy.send_event(UserEvent::EvaluateScript("hiwaveChrome.showCrashNotice('failed');".into()));
+                        }
+                    }
                     _ => {
                         let response = ipc::commands::handle_message(&chrome_state, msg);
                         info!("IPC response: {}", ipc_log_shape(&body, &response));
@@ -2101,7 +2254,7 @@ fn main() {
                         let _ = content_proxy_ipc.send_event(UserEvent::SyncTabs);
                         let _ = content_proxy_ipc.send_event(UserEvent::SyncWorkspaces);
                         if let Some(u) = url {
-                            let _ = content_proxy_ipc.send_event(UserEvent::Navigate(u.clone()));
+                            let _ = content_proxy_ipc.send_event(UserEvent::Navigate(u.clone(), NavInitiator::Page));
                         }
                     }
                     IpcMessage::AddToShelf { tab_id } => {
@@ -2249,8 +2402,7 @@ fn main() {
                     width: content_bounds.size.to_logical::<f64>(1.0).width as u32,
                     height: content_bounds.size.to_logical::<f64>(1.0).height as u32,
                 };
-                // The Settings "shield" switch reaches the RustKit page view, as upstream wires it; nothing reads
-                // this view's blocked count on Linux yet.
+                // The Settings "shield" switch and the per-site exceptions reach the RustKit page view.
                 let shield = {
                     let s = state.lock().unwrap();
                     webview_rustkit::ContentShield {
@@ -2302,7 +2454,7 @@ fn main() {
             if let Ok(s) = content_state.lock() {
                 if s.shield.is_enabled() {
                     if let Ok(parsed_url) = url::Url::parse(&url) {
-                        if s.shield
+                        if !shield_excepted(&s, &parsed_url) && s.shield
                             .should_block(&parsed_url, &parsed_url, ResourceType::Document)
                         {
                             // Track blocked navigation as both tracker and ad
@@ -2470,7 +2622,7 @@ fn main() {
                 if s.shield.is_enabled() {
                     if let Ok(parsed_url) = url::Url::parse(&url) {
                         // Use SubDocument type for popups/iframes
-                        if s.shield
+                        if !shield_excepted(&s, &parsed_url) && s.shield
                             .should_block(&parsed_url, &parsed_url, ResourceType::Other)
                         {
                             // Track blocked popup in analytics as popup, tracker, and ad
@@ -2515,7 +2667,7 @@ fn main() {
             );
             info!("New window redirected to tab: {}", if matches!(response, ipc::IpcResponse::Success { .. }) { "success" } else { "error" });
             let _ = content_proxy4.send_event(UserEvent::SyncTabs);
-            let _ = content_proxy4.send_event(UserEvent::Navigate(url));
+            let _ = content_proxy4.send_event(UserEvent::Navigate(url, NavInitiator::Page));
             false
         })
         .with_ipc_handler({
@@ -2613,7 +2765,7 @@ fn main() {
                                                         result.get("url").and_then(|u| u.as_str())
                                                     {
                                                         let _ = shelf_proxy.send_event(
-                                                            UserEvent::Navigate(url.to_string()),
+                                                            UserEvent::Navigate(url.to_string(), NavInitiator::Shown),
                                                         );
                                                     } else {
                                                         let _ =
@@ -2642,7 +2794,7 @@ fn main() {
                                 }
                             }
                             IpcMessage::Navigate { url } => {
-                                let _ = shelf_proxy.send_event(UserEvent::Navigate(url.clone()));
+                                let _ = shelf_proxy.send_event(UserEvent::Navigate(url.clone(), NavInitiator::Browser));
                                 let _ = shelf_proxy.send_event(UserEvent::CollapseShelf);
                             }
                             _ => {}
@@ -2699,6 +2851,7 @@ fn main() {
     let shelf_webview: Option<chrome_ui::ChromeView> = shelf_webview.map(|v| chrome_ui::ChromeView::WebKit(Arc::new(v)));
 
     let chrome_for_events: chrome_ui::ChromeView = chrome_webview.clone();
+    crash_reports::announce(&crash_reports, &chrome_for_events);
     #[cfg(all(target_os = "linux", feature = "rustkit"))]
     if let chrome_ui::ChromeView::RustKit(ref view) = chrome_webview {
         rustkit_chrome::install_pump(Arc::clone(view), Rc::clone(&chrome_ipc));
@@ -2742,13 +2895,24 @@ fn main() {
         let inspector_turn = Rc::clone(&inspector_for_events);
         let devtools_pick = Rc::clone(&devtools);
         let inspector_pick = Rc::clone(&inspector_for_events);
+        let (blocks_state, blocks_proxy) = (Arc::clone(&state), proxy.clone());
         rustkit_content::install_pump(
             Arc::clone(view),
             proxy.clone(),
+            {
+                use gtk::prelude::Cast;
+                use tao::platform::unix::WindowExtUnix;
+                window.gtk_window().clone().upcast()
+            },
             std::rc::Rc::clone(&content_ipc),
             content_created_at.unwrap_or_else(std::time::Instant::now),
             rustkit_content::PumpHooks {
-                on_turn: Box::new(move |view| devtools_turn.borrow_mut().pump(view, &*inspector_turn)),
+                on_turn: Box::new(move |view| {
+                    devtools_turn.borrow_mut().pump(view, &*inspector_turn);
+                    if blocks_state.lock().is_ok_and(|mut s| s.set_page_blocked(view.blocked_on_page())) {
+                        let _ = blocks_proxy.send_event(UserEvent::SyncShieldStats);
+                    }
+                }),
                 input_filter: Box::new(move |view, delivery| {
                     use webview_rustkit::X11Delivery;
                     let mut dev = devtools_pick.borrow_mut();
@@ -2775,6 +2939,11 @@ fn main() {
     let right_sidebar_open_for_events = Arc::clone(&right_sidebar_open);
     let _chrome_ready_flag_for_events = Arc::clone(&chrome_ready_flag);
     let focus_state_for_events = Arc::clone(&state);
+
+    let stall_log = window_stall::enabled().then(|| {
+        let ping_proxy = proxy.clone();
+        window_stall::start(move || ping_proxy.send_event(UserEvent::WindowThreadPing).is_ok())
+    });
 
     // Trigger initial state sync
     let init_proxy = proxy.clone();
@@ -2914,7 +3083,7 @@ fn main() {
                         // An intervening shortcut or close may already have selected another tab.
                         let url = state_for_events.lock().ok().and_then(|mut s| s.take_selected_tab_url(id));
                         if let Some(url) = url {
-                            let _ = proxy.send_event(UserEvent::Navigate(url));
+                            let _ = proxy.send_event(UserEvent::Navigate(url, NavInitiator::Shown));
                         }
                     }
                     UserEvent::PersistTabSelection(id) => {
@@ -2926,7 +3095,7 @@ fn main() {
                             }
                         }
                     }
-                    UserEvent::Navigate(url) => {
+                    UserEvent::Navigate(url, by) => {
                         info!("Navigating content to: {}", crate::page_url_for_log(&url));
                         if is_new_tab_url(&url) {
                             load_new_tab(&content_for_events);
@@ -2961,6 +3130,16 @@ fn main() {
                             chrome_for_events.evaluate_script(
                                 "if(window.hiwaveChrome) { hiwaveChrome.updateUrl('hiwave://report'); }",
                             );
+                        } else if url == CRASH_REPORT_URL {
+                            if let Ok(mut s) = state_for_events.lock() {
+                                if let Some(tab_id) = s.shell.get_active_tab().map(|tab| tab.id) {
+                                    if let Ok(parsed_url) = url::Url::parse(CRASH_REPORT_URL) {
+                                        let _ = s.shell.update_tab_url(tab_id, parsed_url);
+                                    }
+                                }
+                            }
+                            load_crash_report_page(&content_for_events, &state_for_events);
+                            chrome_for_events.evaluate_script(&chrome_update_script("updateUrl", CRASH_REPORT_URL));
                         } else if !url.starts_with("about:") && !url.starts_with("hiwave://") {
                             // Skip about: URLs (about:blank, about:srcdoc, etc.)
                             // Skip hiwave:// protocol URLs (handled above if recognized, otherwise ignore)
@@ -2971,7 +3150,15 @@ fn main() {
                             } else {
                                 format!("https://duckduckgo.com/?q={}", urlencoding::encode(&url))
                             };
-                            content_for_events.load_url(&full_url);
+                            match &content_for_events {
+                                #[cfg(feature = "rustkit")]
+                                UnifiedContentWebView::RustKit(view) => {
+                                    if let Err(error) = view.wry_load_url_by(&full_url, by) {
+                                        warn!("Not loaded: {error}");
+                                    }
+                                }
+                                view => view.load_url(&full_url),
+                            }
                             let script = chrome_update_script("updateUrl", &full_url);
                             chrome_for_events.evaluate_script(&script);
                         }
@@ -3147,11 +3334,29 @@ fn main() {
                     UserEvent::SyncShelf(scope) => {
                         sync_shelf_to_chrome(&state_for_events, &chrome_for_events, scope);
                     }
+                    UserEvent::WindowThreadPing => {
+                        if let Some((answered, clock)) = stall_log.as_ref() {
+                            answered.now(clock);
+                        }
+                    }
                     UserEvent::SyncBlocklist => {
                         sync_blocklist_to_chrome(&state_for_events, &chrome_for_events);
                     }
                     UserEvent::SyncHistory => {
                         sync_history_to_chrome(&state_for_events, &chrome_for_events);
+                    }
+                    #[cfg(feature = "rustkit")]
+                    UserEvent::SaveFile(file, tab) => downloads::save(file, tab, &state_for_events, &proxy),
+                    #[cfg(feature = "rustkit")]
+                    UserEvent::Download { event, tab, by_user } => {
+                        if let Some(url) = downloads::note(&state_for_events, event, tab) {
+                            // A link that led to another origin: the view asks for it as that link.
+                            if let UnifiedContentWebView::RustKit(view) = &content_for_events {
+                                view.load_asked_by(&url, rustkit_engine::AskedBy::Link { by_user });
+                            }
+                            chrome_for_events.evaluate_script(&chrome_update_script("updateUrl", &url));
+                        }
+                        sync_downloads_to_chrome(&state_for_events, &chrome_for_events);
                     }
                     UserEvent::SyncShieldStats => {
                         sync_shield_to_chrome(&state_for_events, &chrome_for_events);
@@ -3820,12 +4025,14 @@ fn main() {
                                             }
                                             IpcMessage::ClearBrowsingData { history, downloads, shelf, cookies } => {
                                                 let _ = settings_proxy.send_event(UserEvent::ClearBrowsingData { history, downloads, shelf, cookies });
+                                                let _ = settings_proxy.send_event(shelf_list_again());
                                             }
                                             IpcMessage::GetCellar => {
                                                 let _ = settings_proxy.send_event(UserEvent::GetCellar);
                                             }
                                             IpcMessage::RestoreFromCellar { id } => {
                                                 let _ = settings_proxy.send_event(UserEvent::RestoreFromCellar { id });
+                                                let _ = settings_proxy.send_event(shelf_list_again());
                                             }
                                             IpcMessage::ClearCellar => {
                                                 let _ = settings_proxy.send_event(UserEvent::ClearCellar);
@@ -3841,6 +4048,12 @@ fn main() {
                                             }
                                             IpcMessage::RemoveFromFocusBlocklist { domain } => {
                                                 let _ = settings_proxy.send_event(UserEvent::RemoveFromFocusBlocklistFromSettings(domain));
+                                            }
+                                            IpcMessage::SetShieldSiteException { site, allowed } => {
+                                                let _ = settings_proxy.send_event(UserEvent::SetShieldSiteFromSettings { site, allowed });
+                                            }
+                                            IpcMessage::GetShieldExceptions => {
+                                                let _ = settings_proxy.send_event(UserEvent::GetShieldExceptionsForSettings);
                                             }
                                             // Vault IPC commands
                                             IpcMessage::GetVaultStatus => {
@@ -4090,17 +4303,13 @@ fn main() {
                         }
                     }
                     UserEvent::SaveSettings(settings_value) => {
-                        let settings: Result<crate::state::UserSettings, _> = serde_json::from_value(settings_value);
-                        let result_json = match settings {
-                            Ok(s) => {
-                                let mut state = state_for_events.lock().unwrap();
-                                match state.update_settings(s) {
-                                    Ok(_) => serde_json::json!({ "type": "settings_saved" }),
-                                    Err(e) => serde_json::json!({ "type": "settings_saved", "error": e.to_string() }),
-                                }
-                            }
-                            Err(e) => serde_json::json!({ "type": "settings_saved", "error": e.to_string() }),
-                        }.to_string();
+                        let result_json = {
+                            let mut state = state_for_events.lock().unwrap();
+                            save_settings_reply(&mut state, settings_value)
+                        }
+                        .to_string();
+                        // The shield switch may have changed: the toolbar's shield state follows it.
+                        sync_shield_to_chrome(&state_for_events, &chrome_for_events);
 
                         if let Some((_, ref settings_wv)) = *settings_window_for_events.lock().unwrap() {
                             let script = format!("window.postMessage({}, '*');", result_json);
@@ -4261,40 +4470,69 @@ fn main() {
                     }
                     UserEvent::ClearBrowsingData { history, downloads, shelf, cookies } => {
                         let mut state = state_for_events.lock().unwrap();
-                        let mut cleared = Vec::new();
+                        // Each item is reported cleared only once it is gone from disk too.
+                        let mut cleared: Vec<String> = Vec::new();
+                        let mut failed: Vec<String> = Vec::new();
 
-                        if history
-                            && state.clear_visit_history().is_ok() {
-                                cleared.push("history");
-                            }
-                        if downloads {
-                            state.clear_download_history();
-                            cleared.push("downloads");
-                        }
-                        if shelf {
-                            state.clear_shelf();
-                            cleared.push("shelf");
-                        }
-
-                        let _ = state.save_workspace_state();
-                        drop(state);
-
-                        // CLEAR-DATA-COOKIES: the RustKit content engine's jar. The WebKit page view keeps its
-                        // own store, which this does not clear, so "cookies" is reported only for RustKit.
-                        #[cfg(all(target_os = "linux", feature = "rustkit"))]
-                        if cookies {
-                            if let UnifiedContentWebView::RustKit(ref view) = content_for_events {
-                                if view.clear_cookies() {
-                                    cleared.push("cookies");
+                        if history {
+                            match state.clear_visit_history() {
+                                Ok(()) => cleared.push("history".into()),
+                                Err(error) => {
+                                    warn!(%error, "clear data: history not saved");
+                                    failed.push("history".into());
                                 }
                             }
                         }
-                        #[cfg(not(all(target_os = "linux", feature = "rustkit")))]
-                        let _ = cookies;
+                        if downloads {
+                            state.clear_download_history();
+                        }
+                        if shelf {
+                            state.clear_shelf();
+                        }
+                        let saved = state.save_workspace_state();
+                        if let Err(error) = &saved {
+                            warn!(%error, "clear data: downloads and shelf not saved");
+                        }
+                        for (asked, name) in [(downloads, "downloads"), (shelf, "shelf")] {
+                            if asked {
+                                if saved.is_ok() { cleared.push(name.into()) } else { failed.push(name.into()) }
+                            }
+                        }
+                        drop(state);
+
+                        // The shown page view's own store: WebKit's cookies and site data, or the RustKit engine's jar (in
+                        // memory on Linux) and the site data it keeps.
+                        if cookies {
+                            match &content_for_events {
+                                #[cfg(feature = "rustkit")]
+                                UnifiedContentWebView::RustKit(view) => {
+                                    if view.clear_cookies() {
+                                        cleared.push("cookies".into());
+                                    } else {
+                                        failed.push("cookies".into());
+                                    }
+                                    match rustkit_engine::clear_site_data() {
+                                        Ok(()) => cleared.push("site data".into()),
+                                        Err(error) => {
+                                            warn!(%error, "site storage: clearing site data failed");
+                                            failed.push(format!("site data ({error})"));
+                                        }
+                                    }
+                                }
+                                UnifiedContentWebView::Wry(view) => match wry::WebView::clear_all_browsing_data(view) {
+                                    Ok(()) => cleared.push("cookies and site data".into()),
+                                    Err(error) => {
+                                        warn!(%error, "clear data: the page view's cookies and site data");
+                                        failed.push("cookies and site data".into());
+                                    }
+                                },
+                            }
+                        }
 
                         let result_json = serde_json::json!({
                             "type": "clear_data_result",
-                            "cleared": cleared
+                            "cleared": cleared,
+                            "failed": failed
                         }).to_string();
 
                         if let Some((_, ref settings_wv)) = *settings_window_for_events.lock().unwrap() {
@@ -4440,6 +4678,36 @@ fn main() {
                         if let Some((_, ref settings_wv)) = *settings_window_for_events.lock().unwrap() {
                             let script = format!("window.postMessage({}, '*');", result_json);
                             let _ = settings_wv.evaluate_script(&script);
+                        }
+                    }
+                    UserEvent::SetShieldSiteFromSettings { site, allowed } => {
+                        let response = ipc::commands::handle_message(
+                            &state_for_events,
+                            IpcMessage::SetShieldSiteException { site, allowed },
+                        );
+                        let reply = match &response {
+                            ipc::IpcResponse::Success { data } => serde_json::json!({
+                                "type": "shield_exceptions_updated",
+                                "exceptions": data.get("exceptions").cloned().unwrap_or_default(),
+                            }),
+                            ipc::IpcResponse::Error { message } => serde_json::json!({
+                                "type": "shield_exceptions_updated",
+                                "error": message,
+                            }),
+                        }
+                        .to_string();
+                        if let Some((_, ref settings_wv)) = *settings_window_for_events.lock().unwrap() {
+                            let _ = settings_wv.evaluate_script(&format!("window.postMessage({}, '*');", reply));
+                        }
+                        for event in shield_exception_events(&state_for_events, &response) {
+                            let _ = proxy.send_event(event);
+                        }
+                    }
+                    UserEvent::GetShieldExceptionsForSettings => {
+                        let list = state_for_events.lock().unwrap().user_settings.shield_site_exceptions.clone();
+                        let reply = serde_json::json!({ "type": "shield_exceptions_updated", "exceptions": list }).to_string();
+                        if let Some((_, ref settings_wv)) = *settings_window_for_events.lock().unwrap() {
+                            let _ = settings_wv.evaluate_script(&format!("window.postMessage({}, '*');", reply));
                         }
                     }
                     UserEvent::RemoveFromFocusBlocklistFromSettings(domain) => {
@@ -5390,7 +5658,7 @@ mod content_ipc_scope_2_tests {
     /// Every way the app loads its own page into the content view marks the load first.
     #[test]
     fn every_app_page_load_is_marked() {
-        for loader in ["fn load_new_tab(", "fn load_about_page(", "fn load_report_page("] {
+        for loader in ["fn load_new_tab(", "fn load_about_page(", "fn load_report_page(", "fn load_crash_report_page("] {
             let at = MAIN_RS.find(loader).unwrap_or_else(|| panic!("{loader}"));
             let body = &MAIN_RS[at..at + MAIN_RS[at..].find("\n}\n").expect("its end")];
             assert!(body.contains("mark_app_load();"), "{loader} does not mark its load");
@@ -5452,10 +5720,10 @@ mod content_ipc_scope_2_tests {
     #[cfg(all(target_os = "linux", feature = "rustkit"))]
     #[test]
     fn a_rustkit_page_navigation_to_a_browser_page_becomes_a_refusal() {
-        use super::UserEvent;
+        use super::{NavInitiator, UserEvent};
         use crate::rustkit_content::page_navigation_event;
         assert!(matches!(page_navigation_event("hiwave://report".into()), UserEvent::ReportRefusedNavigation(u) if u == "hiwave://report"));
-        assert!(matches!(page_navigation_event("https://a.test/".into()), UserEvent::Navigate(u) if u == "https://a.test/"));
+        assert!(matches!(page_navigation_event("https://a.test/".into()), UserEvent::Navigate(u, NavInitiator::Page) if u == "https://a.test/"));
     }
 
     #[test]
@@ -5637,6 +5905,158 @@ mod script_string_tests {
             ("InspectorConsoleMessage", "inspector_payload::console_entry("),
         ] {
             assert!(arm(name).contains(reader), "{name} must go through {reader}");
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "native-linux")))]
+mod settings_save_tests {
+    use super::*;
+
+    /// The keys `collectSettingsFromUI()` in settings.html puts in the
+    /// `save_settings` payload, read from the page the app ships.
+    fn page_save_keys() -> Vec<String> {
+        let start = SETTINGS_HTML
+            .find("function collectSettingsFromUI()")
+            .expect("settings.html has collectSettingsFromUI");
+        let body = &SETTINGS_HTML[start..];
+        let open = body.find("return {").expect("collectSettingsFromUI returns an object literal") + "return {".len();
+        let close = open + body[open..].find("};").expect("the object literal ends");
+        body[open..close]
+            .lines()
+            .filter_map(|line| {
+                let key = line.trim().split(':').next()?.trim();
+                (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| key.to_string())
+            })
+            .collect()
+    }
+
+    fn state_in(dir: &std::path::Path) -> AppState {
+        let config = crate::state::AppConfig {
+            data_dir: dir.to_path_buf(),
+            download_dir: dir.join("downloads"),
+            ..Default::default()
+        };
+        AppState::new(config).expect("app state in a temp dir")
+    }
+
+    /// CH2.B11: 'Save Settings' with the payload the page sends writes
+    /// settings.json (it was rejected for missing focus_* fields while the
+    /// page said 'Settings saved!').
+    #[test]
+    fn the_settings_pages_save_payload_is_written() {
+        let keys = page_save_keys();
+        assert!(keys.contains(&"sidebar_default_open".to_string()), "page keys {keys:?}");
+        // The page's payload: its keys, each with a value of the field's type,
+        // and the toggle the person flipped.
+        let defaults = serde_json::to_value(crate::state::UserSettings::default()).unwrap();
+        let mut payload = serde_json::Map::new();
+        for key in &keys {
+            if let Some(value) = defaults.get(key) {
+                payload.insert(key.clone(), value.clone());
+            }
+        }
+        payload.insert("sidebar_default_open".into(), serde_json::Value::Bool(false));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_in(dir.path());
+        let _ = std::fs::remove_file(state.settings_path());
+        let reply = save_settings_reply(&mut state, serde_json::Value::Object(payload));
+        assert_eq!(reply["type"], "settings_saved");
+        assert!(reply.get("error").is_none(), "the save was rejected: {reply}");
+        assert_eq!(reply["ok"], true);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(state.settings_path()).expect("settings.json written")).unwrap();
+        assert_eq!(written["sidebar_default_open"], false);
+    }
+
+    /// A save the app cannot apply is answered with ok:false and the reason,
+    /// so the page does not say 'Settings saved!'; nothing is written.
+    #[test]
+    fn a_rejected_save_replies_not_ok_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_in(dir.path());
+        let _ = std::fs::remove_file(state.settings_path());
+        let reply = save_settings_reply(&mut state, serde_json::json!({ "theme": "dark" }));
+        assert_eq!(reply["type"], "settings_saved");
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains("missing field")), "{reply}");
+        assert!(!state.settings_path().exists());
+    }
+
+    /// Every field the app's settings need is in the page's payload, so a
+    /// field added to one side and not the other fails here.
+    #[test]
+    fn the_page_sends_every_settings_field() {
+        let keys = page_save_keys();
+        let defaults = serde_json::to_value(crate::state::UserSettings::default()).unwrap();
+        let fields: Vec<&String> = defaults.as_object().unwrap().keys().collect();
+        let missing: Vec<&&String> = fields.iter().filter(|f| !keys.contains(f)).collect();
+        let unknown: Vec<&String> = keys.iter().filter(|k| !fields.contains(k)).collect();
+        assert!(missing.is_empty() && unknown.is_empty(), "page omits {missing:?}, sends unknown {unknown:?}");
+    }
+}
+
+#[cfg(all(test, not(feature = "native-linux")))]
+mod page_command_tests {
+    use super::*;
+
+    fn state_at(url: &str) -> (tempfile::TempDir, Arc<Mutex<AppState>>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = crate::state::AppConfig {
+            data_dir: dir.path().to_path_buf(),
+            download_dir: dir.path().join("downloads"),
+            ..Default::default()
+        };
+        let state = Arc::new(Mutex::new(AppState::new(config).expect("app state")));
+        let _ = ipc::commands::handle_message(&state, IpcMessage::CreateTab { url: Some(url.into()) });
+        (dir, state)
+    }
+
+    /// Excepting the shown page's site reloads it, and from then on nothing on it is blocked by the WebKit view's
+    /// handlers; another site's exception leaves the page alone.
+    #[test]
+    fn an_exception_for_the_shown_site_reloads_it_and_lets_it_through() {
+        let (_dir, state) = state_at("https://www.shown.test/a");
+        let tracker = url::Url::parse("https://tracker.test/t.js").unwrap();
+        let set = |site: &str, allowed| {
+            let response = ipc::commands::handle_message(&state, IpcMessage::SetShieldSiteException { site: site.into(), allowed });
+            shield_exception_events(&state, &response).iter().any(|event| matches!(event, UserEvent::Reload))
+        };
+        let excepted = || shield_excepted(&state.lock().unwrap(), &tracker);
+        assert!(!excepted());
+        assert!(!set("other.test", true), "another site's page is not reloaded");
+        assert!(!excepted());
+        assert!(set("shown.test", true));
+        assert!(excepted());
+        assert!(set("shown.test", false));
+        assert!(!excepted());
+    }
+
+    /// The copy of a tab is the active tab, and its page is what the view loads.
+    #[test]
+    fn the_copy_of_a_tab_loads_its_page() {
+        let (_dir, state) = state_at("https://copied.test/a");
+        let (id, tabs) = {
+            let s = state.lock().unwrap();
+            (s.shell.get_active_tab().expect("a tab").id, s.shell.list_tabs(None).len())
+        };
+        let response = ipc::commands::handle_message(&state, IpcMessage::DuplicateTab { id: id.0.to_string() });
+        assert!(matches!(response, ipc::IpcResponse::Success { .. }), "{response:?}");
+        assert_eq!(state.lock().unwrap().shell.list_tabs(None).len(), tabs + 1);
+        assert_ne!(state.lock().unwrap().shell.get_active_tab().map(|tab| tab.id), Some(id));
+        let event = active_tab_event(&state);
+        assert!(matches!(&event, Some(UserEvent::Navigate(url, NavInitiator::Shown)) if url == "https://copied.test/a"), "{event:?}");
+    }
+
+    /// Every command the app's own pages send has an arm of its own here or is answered by the shared dispatcher alone.
+    /// The ones below need the shell to act as well: each was once sent and dropped.
+    #[test]
+    fn what_the_pages_ask_of_the_shell_has_an_arm() {
+        let main = include_str!("main.rs");
+        let arms = &main[..main.find("mod page_command_tests").unwrap()];
+        for command in ["DuplicateTab { .. } =>", "SetShieldSiteException { .. } =>", "SetShieldSiteException { site, allowed } =>", "GetShieldExceptions =>", "DeleteCrashReports =>"] {
+            assert!(arms.contains(&format!("IpcMessage::{command}")), "{command}");
         }
     }
 }

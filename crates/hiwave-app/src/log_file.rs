@@ -1,4 +1,5 @@
-//! The log of an app nobody started from a terminal: `~/Library/Logs/HiWave`, one file per start.
+//! The log of an app nobody started from a terminal: `~/Library/Logs/HiWave` (on Linux
+//! `~/.local/state/hiwave/logs`), one file per start.
 //!
 //! Finder and the Dock give an app `/dev/null` as its output, so its log was lost. Only then is a
 //! file written: a terminal, a pipe or a file on stdout gets the log there, as before. People attach
@@ -25,8 +26,18 @@ pub fn open_if_unseen(scrubbed: bool) -> Option<LogFile> {
     if !is_null_device(&out) {
         return None;
     }
-    let dir = dirs::home_dir()?.join("Library/Logs/HiWave");
-    LogFile::create(&dir, &start_name(), CAP, scrubbed).ok()
+    LogFile::create(&folder()?, &start_name(), CAP, scrubbed).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn folder() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join("Library/Logs/HiWave"))
+}
+
+/// `~/.local/state/hiwave/logs`, or under `XDG_STATE_HOME`.
+#[cfg(not(target_os = "macos"))]
+fn folder() -> Option<PathBuf> {
+    Some(dirs::state_dir()?.join("hiwave/logs"))
 }
 
 fn is_null_device(file: &File) -> bool {
