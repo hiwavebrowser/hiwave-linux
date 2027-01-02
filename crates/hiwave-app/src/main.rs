@@ -159,6 +159,9 @@ const INSPECTOR_INJECT: &str = include_str!("ui/inspector_inject.js");
 const REPORT_HTML: &str = include_str!("ui/report.html");
 #[cfg(not(feature = "native-linux"))]
 const REPORT_URL: &str = "hiwave://report";
+/// How long the first page waits for saved cookies another HiWave is about to let go of. The window is up meanwhile.
+#[cfg(feature = "rustkit")]
+const COOKIE_WAIT_AT_START: std::time::Duration = std::time::Duration::from_secs(3);
 /// The crash reports saved on this computer.
 const CRASH_REPORT_URL: &str = "hiwave://crash-report";
 #[cfg(not(feature = "native-linux"))]
@@ -325,6 +328,9 @@ enum UserEvent {
     SaveFile(rustkit_engine::PageDownload, Option<u64>),
     #[cfg(feature = "rustkit")]
     Download { event: rustkit_engine::download::DownloadEvent, tab: Option<hiwave_core::types::TabId>, by_user: bool },
+    /// Where the saved cookies are, for the chrome's notice: `held` by another HiWave, `free` again, or kept in
+    /// `memory` only.
+    SavedCookies(&'static str),
     /// The window thread answers the stall meter (window_stall.rs, off by default).
     WindowThreadPing,
     SyncShieldStats,
@@ -2410,6 +2416,15 @@ fn main() {
                         exceptions: s.shield_exceptions(),
                     }
                 };
+                // The saved cookies reach the engine's jar before the view asks for a page. Only for this view: the
+                // WebKit one has its own store, and nobody is asked to unlock a keyring for it.
+                let (data_dir, persist) = {
+                    let s = state.lock().unwrap();
+                    (s.config.data_dir.clone(), s.get_settings().persist_cookies)
+                };
+                if webview_rustkit::init_cookie_profile(&data_dir, persist) {
+                    let _ = proxy.send_event(UserEvent::SavedCookies("memory"));
+                }
                 match rustkit_content::create(&window, b, shield) {
                     Ok(v) => Some(v),
                     Err(e) => {
@@ -2711,6 +2726,24 @@ fn main() {
             let _ = proxy.send_event(UserEvent::UpdateUrl(REPORT_URL.to_string()));
             let _ = proxy.send_event(UserEvent::LoadReportPage);
         }
+        #[cfg(feature = "rustkit")]
+        StartPage::Url if matches!(content_webview, UnifiedContentWebView::RustKit(_)) => {
+            // Right after a quick quit and reopen the saved cookies are free a moment later. The first page waits for
+            // them, or it would be shown signed out.
+            let (first, later, url) = (proxy.clone(), proxy.clone(), initial_url.clone());
+            webview_rustkit::when_cookies_are_ready(
+                COOKIE_WAIT_AT_START,
+                move |ready| {
+                    if !ready {
+                        let _ = first.send_event(UserEvent::SavedCookies("held"));
+                    }
+                    let _ = first.send_event(UserEvent::Navigate(url, NavInitiator::Shown));
+                },
+                move || {
+                    let _ = later.send_event(UserEvent::SavedCookies("free"));
+                },
+            );
+        }
         StartPage::Url => content_webview.load_url(&initial_url),
     }
     info!("Content WebView created (content area)");
@@ -3010,6 +3043,9 @@ fn main() {
                             error!("Failed to persist workspace state: {}", e);
                         }
                     }
+                    // What is pending is written and the cookie file closed, so that a HiWave started right away has it.
+                    #[cfg(feature = "rustkit")]
+                    webview_rustkit::close_profile_on_exit();
                     *control_flow = ControlFlow::Exit;
                 } else {
                     // Secondary window close (settings, vault) - just hide it
@@ -3333,6 +3369,11 @@ fn main() {
                     }
                     UserEvent::SyncShelf(scope) => {
                         sync_shelf_to_chrome(&state_for_events, &chrome_for_events, scope);
+                    }
+                    UserEvent::SavedCookies(what) => {
+                        use chrome_ui::ChromeUi as _;
+                        info!(what, "Saved cookies: telling the person");
+                        chrome_for_events.send_state("cookies", serde_json::json!(what).to_string());
                     }
                     UserEvent::WindowThreadPing => {
                         if let Some((answered, clock)) = stall_log.as_ref() {
@@ -4303,11 +4344,26 @@ fn main() {
                         }
                     }
                     UserEvent::SaveSettings(settings_value) => {
-                        let result_json = {
+                        #[allow(unused_mut)]
+                        let mut reply = {
                             let mut state = state_for_events.lock().unwrap();
                             save_settings_reply(&mut state, settings_value)
+                        };
+                        // The cookie switch: off removes what is saved, whichever page view runs; on is for the RustKit
+                        // view, the one whose cookies are saved. What did not happen as asked, Settings says.
+                        #[cfg(feature = "rustkit")]
+                        {
+                            let (data_dir, persist) = {
+                                let s = state_for_events.lock().unwrap();
+                                (s.config.data_dir.clone(), s.get_settings().persist_cookies)
+                            };
+                            if !persist || matches!(content_for_events, UnifiedContentWebView::RustKit(_)) {
+                                if let Some(notice) = webview_rustkit::set_cookie_persistence_enabled(&data_dir, persist) {
+                                    reply["notice"] = notice.into();
+                                }
+                            }
                         }
-                        .to_string();
+                        let result_json = reply.to_string();
                         // The shield switch may have changed: the toolbar's shield state follows it.
                         sync_shield_to_chrome(&state_for_events, &chrome_for_events);
 
@@ -4500,16 +4556,20 @@ fn main() {
                         }
                         drop(state);
 
-                        // The shown page view's own store: WebKit's cookies and site data, or the RustKit engine's jar (in
-                        // memory on Linux) and the site data it keeps.
+                        // The shown page view's own store: WebKit's cookies and site data, or the RustKit engine's jar and the
+                        // site data it keeps, in memory and on disk.
                         if cookies {
                             match &content_for_events {
                                 #[cfg(feature = "rustkit")]
                                 UnifiedContentWebView::RustKit(view) => {
-                                    if view.clear_cookies() {
-                                        cleared.push("cookies".into());
-                                    } else {
-                                        failed.push("cookies".into());
+                                    view.clear_cookies();
+                                    let data_dir = state_for_events.lock().unwrap().config.data_dir.clone();
+                                    match webview_rustkit::clear_saved_cookies(&data_dir) {
+                                        Ok(()) => cleared.push("cookies".into()),
+                                        Err(error) => {
+                                            warn!(%error, "clear data: cookies");
+                                            failed.push("cookies".into());
+                                        }
                                     }
                                     match rustkit_engine::clear_site_data() {
                                         Ok(()) => cleared.push("site data".into()),
