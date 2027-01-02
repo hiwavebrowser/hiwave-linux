@@ -435,7 +435,7 @@ fn settled(b: &LayoutBox) -> String {
     fn strip(b: &mut LayoutBox) {
         for c in &mut b.children {
             if c.awaits_containing_block {
-                *c = LayoutBox { dimensions: c.dimensions.clone(), ..LayoutBox::new(BoxType::Block, ComputedStyle::default()) };
+                *c = LayoutBox { dimensions: c.dimensions.clone(), ..LayoutBox::new(BoxType::Block, ComputedStyle::new()) };
             } else {
                 strip(c);
             }
