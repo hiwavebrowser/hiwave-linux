@@ -50,6 +50,14 @@ mod source;
 #[cfg(target_os = "linux")]
 #[path = "gst.rs"]
 pub mod avf;
+/// Decode of MediaSource's coded video frames, under the names `vt` has on macOS.
+#[cfg(target_os = "linux")]
+#[path = "gst_video.rs"]
+pub mod vt;
+/// AAC output under the media clock for MediaSource, under the names `audio_sync` has on macOS.
+#[cfg(target_os = "linux")]
+#[path = "gst_audio.rs"]
+pub mod audio_sync;
 /// The `MediaHost` on GStreamer.
 #[cfg(target_os = "linux")]
 pub mod gst_host;

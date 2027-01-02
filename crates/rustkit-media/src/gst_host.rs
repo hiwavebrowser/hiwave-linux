@@ -2,7 +2,7 @@
 //! [`Command`]s and answers with [`Snapshot`]s; the contract is [`crate::host`]'s, and so is the rule that the engine
 //! decides and the host only reads and obeys.
 
-use crate::avf::{display_size, log_error, on_its_side, pipeline, stop, Feed, Kind};
+use crate::avf::{display_size, lock, log_error, on_its_side, pipeline, stop, Feed, Kind};
 use crate::host::{copy_bgra_tight, Command, FramePuller, ItemStatus, MediaBackend, PlayerId, RgbaFrame, Snapshot, VideoFrames};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -10,7 +10,7 @@ use gstreamer_app::{AppSink, AppSinkCallbacks};
 use gstreamer_video::{VideoFrameRef, VideoInfo};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How often a player is read while it loads or seeks, and while it plays.
@@ -20,10 +20,6 @@ const POLL_PLAYING: Duration = Duration::from_millis(50);
 const BUFFERING_PATIENCE: Duration = Duration::from_millis(500);
 
 type Outbox = Arc<Mutex<HashMap<PlayerId, Vec<Snapshot>>>>;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// The host. Its players stop with the last handle to it.
 pub struct GstHost {
@@ -76,17 +72,22 @@ struct Puller(Arc<Shown>);
 impl FramePuller for Puller {
     fn pull(&self) -> Option<RgbaFrame> {
         let sample = lock(&self.0.picture).take()?;
-        let info = VideoInfo::from_caps(sample.caps()?).ok()?;
-        let frame = VideoFrameRef::from_buffer_ref_readable(sample.buffer()?, &info).ok()?;
-        let (width, height) = (info.width() as usize, info.height() as usize);
-        let stride = usize::try_from(*frame.plane_stride().first()?).ok()?;
-        let bytes = frame.plane_data(0).ok()?;
-        // The last row may end without its padding.
-        if width == 0 || height == 0 || stride < width * 4 || bytes.len() < stride * (height - 1) + width * 4 {
-            return None;
-        }
-        Some(RgbaFrame { width: info.width(), height: info.height(), rgba: copy_bgra_tight(bytes, width, height, stride), bgra: true })
+        picture(&sample)
     }
+}
+
+/// The pixels of a BGRA `sample`.
+pub(crate) fn picture(sample: &gst::Sample) -> Option<RgbaFrame> {
+    let info = VideoInfo::from_caps(sample.caps()?).ok()?;
+    let frame = VideoFrameRef::from_buffer_ref_readable(sample.buffer()?, &info).ok()?;
+    let (width, height) = (info.width() as usize, info.height() as usize);
+    let stride = usize::try_from(*frame.plane_stride().first()?).ok()?;
+    let bytes = frame.plane_data(0).ok()?;
+    // The last row may end without its padding.
+    if width == 0 || height == 0 || stride < width * 4 || bytes.len() < stride * (height - 1) + width * 4 {
+        return None;
+    }
+    Some(RgbaFrame { width: info.width(), height: info.height(), rgba: copy_bgra_tight(bytes, width, height, stride), bgra: true })
 }
 
 /// An item: a pipeline over its feed.

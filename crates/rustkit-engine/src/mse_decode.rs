@@ -3,14 +3,14 @@
 use rustkit_media::fmp4::Codec;
 use rustkit_media::host::RgbaFrame;
 use rustkit_media::mse::CodedFrame;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use rustkit_media::pictures::{Next, Pictures, MOST_BYTES, NONE_AHEAD};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use rustkit_media::vt::{VideoDecoder, VtError};
 
 /// An attached MediaSource's video decoder, kept across frames: a run from the same sync frame decodes
 /// only its new frames, and a new run reuses the session while the stream's configuration stays the same.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) struct MseDecoder {
     config: Codec,
     vt: rustkit_media::vt::VideoDecoder,
@@ -20,7 +20,7 @@ pub(crate) struct MseDecoder {
     decoded: usize,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl MseDecoder {
     /// How many bytes the pictures take that are decoded and not shown yet.
     pub(crate) fn held(&self) -> usize {
@@ -73,10 +73,10 @@ impl MseDecoder {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) struct MseDecoder;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl MseDecoder {
     pub(crate) fn held(&self) -> usize {
         0
@@ -95,7 +95,7 @@ pub(crate) struct Undecodable;
 /// `now`, decoded with `decoder` (made, or remade for a new configuration). `held`: the bytes the page's
 /// other videos have decoded. `Ok(None)`: nothing new to show ([`MseDecoder::shows`]: it is shown already); `Err`: the configuration or a frame does
 /// not decode.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn decode_shown(
     decoder: &mut Option<MseDecoder>,
     codec: &Codec,
@@ -120,7 +120,7 @@ pub(crate) fn decode_shown(
     Ok(shown.map(|(_, picture)| picture))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn decode_shown(
     _: &mut Option<MseDecoder>,
     _: &Codec,
@@ -131,6 +131,6 @@ pub(crate) fn decode_shown(
     Ok(None)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "tests/mse_decode_tests.rs"]
 mod tests;

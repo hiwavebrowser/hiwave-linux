@@ -152,13 +152,13 @@ pub(crate) fn frame_to_upload(key: &str, has_texture: bool) -> Option<Arc<RgbaFr
 }
 
 use crate::mse_told::{Asked, Told};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::mse_audio::MSE_AUDIO_AHEAD;
 use crate::mse_audio::{AudioStart, MseAudio};
 #[cfg(all(test, feature = "headless"))]
 pub(crate) use crate::mse_audio::{AUDIO_FLUSHES, AUDIO_START_ENDS, FROZEN_AUDIO_CLOCK, MSE_AUDIO_TURN};
 use crate::mse_decode::{decode_shown, MseDecoder, Undecodable};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::mse_sound_queue::{Queue, SoundQueue};
 
 /// The outputs [`MediaElements::feed_mse_audio`] made, by element.
@@ -893,7 +893,7 @@ impl MediaElements {
     }
 
     /// The first attached element's audio output: its clock and whether it renders.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn mse_audio(&self) -> Option<(f64, bool)> {
         self.elements.values().find_map(|e| match &e.stage {
             Stage::Mse { audio: Some(a), .. } => Some((a.out.time(), a.out.rendering())),
@@ -903,7 +903,7 @@ impl MediaElements {
 
     /// Up to where the first output has sound queued, whether its clock runs, and whether it is
     /// muted.
-    #[cfg(all(test, feature = "headless", target_os = "macos"))]
+    #[cfg(all(test, feature = "headless", any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn mse_audio_queue(&self) -> Option<(f64, bool, bool)> {
         self.elements.values().find_map(|e| match &e.stage {
             Stage::Mse { audio: Some(a), .. } => Some((a.fed_to, a.out.rate() != 0.0, a.out.muted())),
@@ -912,14 +912,14 @@ impl MediaElements {
     }
 
     /// No sound that the page took away is in an output.
-    #[cfg(all(test, feature = "headless", target_os = "macos"))]
+    #[cfg(all(test, feature = "headless", any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn mse_audio_settled(&self) -> bool {
         self.elements.values().all(|e| !matches!(&e.stage, Stage::Mse { audio: Some(a), .. } if !a.queue.settled()))
     }
 
     /// The AudioSpecificConfig of the MSE audio output playing now (tests: which side of
     /// an audio quality switch is heard).
-    #[cfg(all(test, feature = "headless", target_os = "macos"))]
+    #[cfg(all(test, feature = "headless", any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn mse_audio_config(&self) -> Option<Vec<u8>> {
         self.elements.values().find_map(|e| match &e.stage {
             Stage::Mse { audio: Some(a), .. } => Some(a.asc.clone()),
@@ -936,7 +936,7 @@ impl MediaElements {
     /// removed or replaced (`cut`, [`rustkit_media::mse::SourceBuffer::take_audio_cut`]), and
     /// set to the position again if it drifts more than 0.25 s from it. Muted and volume
     /// follow the element. Returns the outputs made.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn feed_mse_audio(
         &mut self,
         page: &Arc<PageSound>,
@@ -1105,7 +1105,7 @@ impl MediaElements {
         made
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn feed_mse_audio(
         &mut self,
         _: &Arc<PageSound>,
@@ -2698,6 +2698,14 @@ pub(crate) async fn settle_keyed<T>(
     done
 }
 
+/// Whether a MediaSource plays here: on Linux that takes the decoders for what every one is made of.
+pub(crate) fn decodes_media_source() -> bool {
+    #[cfg(target_os = "linux")]
+    return rustkit_media::vt::decodes_h264() && rustkit_media::audio_sync::decodes_aac();
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
 /// `canPlayType` (HTML §4.8.11.3) from AVFoundation: `"probably"` for a type with
 /// `codecs` AVFoundation plays, `"maybe"` for a container type it plays, `""`
 /// otherwise. Chrome 148's answers for the pinned strings are in
@@ -2725,7 +2733,7 @@ pub(crate) fn can_play_type(mime: &str) -> &'static str {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "tests/media_picture_room_tests.rs"]
 mod picture_room_tests;
 

@@ -1,9 +1,9 @@
 //! An attached MediaSource's sound as the element sees it: the output, what is queued in it, and how far it is
 //! heard. `media::MediaElements::feed_mse_audio` feeds it, and `play_mse` takes the position from it.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::mse_sound_queue::SoundQueue;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::rc::Rc;
 
 /// How far ahead of the position audio is queued, in seconds of play. It is all the sound there
@@ -11,12 +11,12 @@ use std::rc::Rc;
 /// seconds (8.7 s seen while a video played), and Chrome's sound does not depend on it. As coded
 /// AAC, 10 s are at most about 0.4 MB. What it must not do is outlive what the page wants:
 /// [`MseAudio::must_refill`], [`rustkit_media::mse::Sound`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const MSE_AUDIO_AHEAD: f64 = 10.0;
 
 /// An attached MediaSource's sound: its AAC through an `AVSampleBufferAudioRenderer`
 /// under a render synchronizer (`rustkit_media::audio_sync`), fed ahead of the position.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) struct MseAudio {
     pub(crate) out: Rc<rustkit_media::audio_sync::AacOutput>,
     /// The AudioSpecificConfig it was made for.
@@ -79,10 +79,10 @@ pub(crate) enum AudioStart {
 
 /// How long the position waits for an output that does not start (no device, a rate
 /// the output does not run at) before it moves on its own.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MSE_AUDIO_START_WAIT: std::time::Duration = std::time::Duration::from_millis(180);
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl MseAudio {
     /// Whether the output started since [`MseAudio::starting`] was set.
     pub(crate) fn start(&mut self) -> AudioStart {
@@ -141,7 +141,7 @@ impl MseAudio {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Drop for MseAudio {
     fn drop(&mut self) {
         // No sound after the element lets go of its MediaSource.
@@ -149,10 +149,10 @@ impl Drop for MseAudio {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) struct MseAudio;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl MseAudio {
     pub(crate) fn start(&mut self) -> AudioStart {
         AudioStart::Free

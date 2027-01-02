@@ -30,7 +30,7 @@ pub(crate) trait Output {
     fn enqueue(&self, frames: &[&CodedFrame], queued: &mut dyn FnMut(f64, f64)) -> bool;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Output for rustkit_media::audio_sync::AacOutput {
     fn time(&self) -> f64 {
         self.time()
@@ -117,7 +117,7 @@ impl SoundQueue {
     }
 
     /// Tests: nothing the page took away is in the output.
-    #[cfg(all(test, feature = "headless", target_os = "macos"))]
+    #[cfg(all(test, feature = "headless", any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn settled(&self) -> bool {
         self.gone.is_none() && self.asked.as_ref().is_none_or(|a| a.emptied)
     }
