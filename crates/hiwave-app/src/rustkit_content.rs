@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 /// the page's console.
 pub(crate) fn page_navigation_event(url: String) -> UserEvent {
     if crate::page_navigation_allowed(&url) {
-        UserEvent::Navigate(url)
+        UserEvent::Navigate(url, crate::NavInitiator::Page)
     } else {
         info!("Page navigation to a browser page: refused");
         UserEvent::ReportRefusedNavigation(url)
@@ -120,6 +120,7 @@ pub struct PumpHooks {
 pub fn install_pump(
     view: Arc<RustKitView>,
     proxy: EventLoopProxy<UserEvent>,
+    window: gtk::Window,
     ipc: Rc<dyn Fn(&str)>,
     created: Instant,
     mut hooks: PumpHooks,
@@ -133,6 +134,10 @@ pub fn install_pump(
         view.pump_x11_input_filtered(&mut |delivery| (hooks.input_filter)(&view, delivery));
         let _ = view.process_events();
         (hooks.on_turn)(&view);
+        crate::page_dialog::pump(&view, &window);
+        for file in view.take_downloads() {
+            let _ = proxy.send_event(UserEvent::SaveFile(file, None));
+        }
 
         for body in view.take_ipc_messages() {
             ipc(&body);

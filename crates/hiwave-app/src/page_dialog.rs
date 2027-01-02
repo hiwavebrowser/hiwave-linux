@@ -344,6 +344,142 @@ mod sheet {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use gtk_dialog::pump;
+
+/// The same dialogs as GTK windows over the browser window.
+#[cfg(target_os = "linux")]
+mod gtk_dialog {
+    use super::*;
+    use crate::webview::IWebContent as _;
+    use crate::webview_rustkit::RustKitView;
+    use gtk::prelude::*;
+    use rustkit_engine::DialogReply;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use tracing::info;
+
+    struct Shown {
+        /// The X11 window of the view whose page asked.
+        host: isize,
+        kind: DialogKind,
+        reply: DialogReply,
+        dialog: gtk::MessageDialog,
+        field: Option<gtk::Entry>,
+        stop: Option<gtk::CheckButton>,
+        /// Set by its answer: whether that was OK.
+        response: Rc<Cell<Option<bool>>>,
+    }
+
+    thread_local! {
+        static SHOWN: RefCell<Vec<Shown>> = const { RefCell::new(Vec::new()) };
+        static PAGES: RefCell<HashMap<isize, PageDialogs>> = RefCell::new(HashMap::new());
+    }
+
+    /// Once a turn, on the window thread: take down the dialogs that were answered or whose page gave up on them, then
+    /// show `view`'s next one over `parent`. Nothing here waits for an answer.
+    pub(crate) fn pump(view: &RustKitView, parent: &gtk::Window) {
+        finish();
+        let host = view.host_view();
+        if SHOWN.with(|shown| shown.borrow().iter().any(|s| s.host == host)) {
+            return;
+        }
+        let Some((request, reply)) = view.take_dialog() else {
+            return;
+        };
+        let page = view.get_url().map(|url| url.to_string());
+        let checkbox = PAGES.with(|pages| {
+            let mut pages = pages.borrow_mut();
+            let dialogs = pages.entry(host).or_default();
+            dialogs.on_page(page.as_deref());
+            (!dialogs.suppressed()).then(|| dialogs.note_shown())
+        });
+        let Some(checkbox) = checkbox else {
+            info!(kind = ?request.kind, "Dialog cancelled: the user stopped this page's dialogs");
+            reply.answer(DialogAnswer::Dismiss);
+            return;
+        };
+        let shown = show(host, parent, &request, reply, embedded(&request, page.as_deref()), checkbox);
+        SHOWN.with(|all| all.borrow_mut().push(shown));
+    }
+
+    fn finish() {
+        // Out of the list first: taking a window down can run GTK handlers.
+        let done: Vec<Shown> = SHOWN.with(|shown| {
+            let mut shown = shown.borrow_mut();
+            let (done, left) = shown.drain(..).partition(|s| s.response.get().is_some() || s.reply.abandoned());
+            *shown = left;
+            done
+        });
+        for s in done {
+            match s.response.get() {
+                Some(ok) => {
+                    let stop = s.stop.as_ref().is_some_and(|button| button.is_active());
+                    if stop {
+                        PAGES.with(|pages| pages.borrow_mut().entry(s.host).or_default().suppress());
+                    }
+                    info!(kind = ?s.kind, ok, stop, "Dialog answered");
+                    s.reply.answer(answer(s.kind, ok, s.field.as_ref().map(|field| field.text().to_string())));
+                }
+                None => info!(kind = ?s.kind, "Dialog taken down: the page stopped waiting"),
+            }
+            // SAFETY: on the GTK thread, and nothing uses the dialog or its children after this.
+            unsafe { s.dialog.destroy() };
+        }
+    }
+
+    fn show(
+        host: isize,
+        parent: &gtk::Window,
+        request: &DialogRequest,
+        reply: DialogReply,
+        embedded: bool,
+        checkbox: bool,
+    ) -> Shown {
+        let (title, message, ok, cancel) = texts(request, embedded);
+        let dialog = gtk::MessageDialog::new(
+            Some(parent),
+            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+            gtk::MessageType::Other,
+            gtk::ButtonsType::None,
+            &title,
+        );
+        // Text, never markup: the page wrote it.
+        dialog.set_secondary_text(Some(&message));
+        if let Some(cancel) = cancel {
+            dialog.add_button(cancel, gtk::ResponseType::Cancel);
+        }
+        dialog.add_button(ok, gtk::ResponseType::Ok);
+        dialog.set_default_response(gtk::ResponseType::Ok);
+        let content = dialog.message_area();
+        let field = (request.kind == DialogKind::Prompt).then(|| {
+            let field = gtk::Entry::new();
+            field.set_text(&request.default);
+            field.set_activates_default(true);
+            field
+        });
+        let stop = checkbox.then(|| gtk::CheckButton::with_label(SUPPRESS_LABEL));
+        if let Some(area) = content.downcast_ref::<gtk::Container>() {
+            field.iter().for_each(|field| area.add(field));
+            stop.iter().for_each(|stop| area.add(stop));
+        }
+        let response = Rc::new(Cell::new(None));
+        let answered = Rc::clone(&response);
+        dialog.connect_response(move |_, by| {
+            if answered.get().is_none() {
+                answered.set(Some(by == gtk::ResponseType::Ok));
+            }
+        });
+        dialog.show_all();
+        if let Some(field) = &field {
+            field.grab_focus();
+        }
+        info!(kind = ?request.kind, message_len = request.message.len(), frame = request.frame, embedded, checkbox, "Dialog shown");
+        Shown { host, kind: request.kind, reply, dialog, field, stop, response }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

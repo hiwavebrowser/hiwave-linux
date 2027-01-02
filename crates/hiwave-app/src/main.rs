@@ -82,6 +82,10 @@ mod webview;
 // is chosen at runtime by HIWAVE_RUSTKIT_CONTENT=1 on an X11 window (see rustkit_content.rs), WebKit otherwise.
 #[cfg(all(target_os = "linux", feature = "rustkit"))]
 mod webview_rustkit;
+#[cfg(all(target_os = "linux", feature = "rustkit"))]
+mod downloads;
+#[cfg(all(target_os = "linux", feature = "rustkit"))]
+mod page_dialog;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
 mod rustkit_content;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
@@ -285,7 +289,8 @@ pub(crate) const HELD_LIMIT: std::time::Duration = std::time::Duration::from_sec
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 enum UserEvent {
-    Navigate(String),
+    /// A URL for the content view, and who asked for it.
+    Navigate(String, NavInitiator),
     ShowSelectedTab(u64),
     PersistTabSelection(u64),
     GoBack,
@@ -309,6 +314,11 @@ enum UserEvent {
     SyncTabs,
     SyncWorkspaces,
     SyncDownloads,
+    /// A page's file to save (`downloads.rs`), and what became of one.
+    #[cfg(feature = "rustkit")]
+    SaveFile(rustkit_engine::PageDownload, Option<u64>),
+    #[cfg(feature = "rustkit")]
+    Download { event: rustkit_engine::download::DownloadEvent, tab: Option<hiwave_core::types::TabId>, by_user: bool },
     SyncShieldStats,
     FindInPage {
         query: String,
@@ -740,10 +750,21 @@ fn sync_workspaces_to_chrome(state: &Arc<Mutex<AppState>>, chrome: &impl IWebVie
     }
 }
 
+/// The load of a tab the chrome made for `url`: a menu's link, image or search in a new tab, whose URL is the
+/// page's choice, or one of the browser's own pages.
+#[cfg(not(feature = "native-linux"))]
+fn created_tab_event(url: Option<String>) -> UserEvent {
+    match url {
+        Some(url) if tab_shows_a_browser_page(&url) => UserEvent::Navigate(url, NavInitiator::Browser),
+        Some(url) => UserEvent::Navigate(url, NavInitiator::Page),
+        None => UserEvent::NewTab,
+    }
+}
+
 /// The active tab, a copy of another, loads its page.
 #[cfg(not(feature = "native-linux"))]
 fn active_tab_event(state: &Arc<Mutex<AppState>>) -> Option<UserEvent> {
-    state.lock().ok()?.shell.get_active_tab().map(|tab| UserEvent::Navigate(tab.url.to_string()))
+    state.lock().ok()?.shell.get_active_tab().map(|tab| UserEvent::Navigate(tab.url.to_string(), NavInitiator::Shown))
 }
 
 /// The user lets everything through on this page: the address, or the shown tab it is loaded for, is of a site in the
@@ -1664,7 +1685,7 @@ fn main() {
             match serde_json::from_str::<IpcMessage>(body) {
                 Ok(msg) => match &msg {
                     IpcMessage::Navigate { url } => {
-                        let _ = chrome_proxy.send_event(UserEvent::Navigate(url.clone()));
+                        let _ = chrome_proxy.send_event(UserEvent::Navigate(url.clone(), NavInitiator::Browser));
                     }
                     IpcMessage::GoBack => {
                         let _ = chrome_proxy.send_event(UserEvent::GoBack);
@@ -1695,11 +1716,7 @@ fn main() {
                         info!("IPC response: {}", ipc_log_shape(&body, &response));
                         let _ = chrome_proxy.send_event(UserEvent::SyncTabs);
                         let _ = chrome_proxy.send_event(UserEvent::SyncWorkspaces);
-                        if let Some(u) = nav_url {
-                            let _ = chrome_proxy.send_event(UserEvent::Navigate(u));
-                        } else {
-                            let _ = chrome_proxy.send_event(UserEvent::NewTab);
-                        }
+                        let _ = chrome_proxy.send_event(created_tab_event(nav_url));
                     }
                     IpcMessage::CloseTab { .. } => {
                         let response = ipc::commands::handle_message(&chrome_state, msg);
@@ -1742,7 +1759,7 @@ fn main() {
                                                 result.get("url").and_then(|u| u.as_str())
                                             {
                                                 let _ = chrome_proxy.send_event(
-                                                    UserEvent::Navigate(url.to_string()),
+                                                    UserEvent::Navigate(url.to_string(), NavInitiator::Shown),
                                                 );
                                             } else {
                                                 let _ = chrome_proxy.send_event(UserEvent::NewTab);
@@ -1798,7 +1815,7 @@ fn main() {
                             .ok()
                             .and_then(|s| s.shell.get_active_tab().map(|tab| tab.url.to_string()));
                         if let Some(url) = active_url {
-                            let _ = chrome_proxy.send_event(UserEvent::Navigate(url));
+                            let _ = chrome_proxy.send_event(UserEvent::Navigate(url, NavInitiator::Shown));
                         }
                     }
                     IpcMessage::DeleteWorkspace { .. } => {
@@ -1847,7 +1864,7 @@ fn main() {
                             if let Some(restored) = data.get("restored") {
                                 if let Some(url) = restored.get("url").and_then(|v| v.as_str()) {
                                     let _ = chrome_proxy
-                                        .send_event(UserEvent::Navigate(url.to_string()));
+                                        .send_event(UserEvent::Navigate(url.to_string(), NavInitiator::Browser));
                                 }
                             }
                         }
@@ -2211,7 +2228,7 @@ fn main() {
                         let _ = content_proxy_ipc.send_event(UserEvent::SyncTabs);
                         let _ = content_proxy_ipc.send_event(UserEvent::SyncWorkspaces);
                         if let Some(u) = url {
-                            let _ = content_proxy_ipc.send_event(UserEvent::Navigate(u.clone()));
+                            let _ = content_proxy_ipc.send_event(UserEvent::Navigate(u.clone(), NavInitiator::Page));
                         }
                     }
                     IpcMessage::AddToShelf { tab_id } => {
@@ -2624,7 +2641,7 @@ fn main() {
             );
             info!("New window redirected to tab: {}", if matches!(response, ipc::IpcResponse::Success { .. }) { "success" } else { "error" });
             let _ = content_proxy4.send_event(UserEvent::SyncTabs);
-            let _ = content_proxy4.send_event(UserEvent::Navigate(url));
+            let _ = content_proxy4.send_event(UserEvent::Navigate(url, NavInitiator::Page));
             false
         })
         .with_ipc_handler({
@@ -2722,7 +2739,7 @@ fn main() {
                                                         result.get("url").and_then(|u| u.as_str())
                                                     {
                                                         let _ = shelf_proxy.send_event(
-                                                            UserEvent::Navigate(url.to_string()),
+                                                            UserEvent::Navigate(url.to_string(), NavInitiator::Shown),
                                                         );
                                                     } else {
                                                         let _ =
@@ -2751,7 +2768,7 @@ fn main() {
                                 }
                             }
                             IpcMessage::Navigate { url } => {
-                                let _ = shelf_proxy.send_event(UserEvent::Navigate(url.clone()));
+                                let _ = shelf_proxy.send_event(UserEvent::Navigate(url.clone(), NavInitiator::Browser));
                                 let _ = shelf_proxy.send_event(UserEvent::CollapseShelf);
                             }
                             _ => {}
@@ -2856,6 +2873,11 @@ fn main() {
         rustkit_content::install_pump(
             Arc::clone(view),
             proxy.clone(),
+            {
+                use gtk::prelude::Cast;
+                use tao::platform::unix::WindowExtUnix;
+                window.gtk_window().clone().upcast()
+            },
             std::rc::Rc::clone(&content_ipc),
             content_created_at.unwrap_or_else(std::time::Instant::now),
             rustkit_content::PumpHooks {
@@ -3030,7 +3052,7 @@ fn main() {
                         // An intervening shortcut or close may already have selected another tab.
                         let url = state_for_events.lock().ok().and_then(|mut s| s.take_selected_tab_url(id));
                         if let Some(url) = url {
-                            let _ = proxy.send_event(UserEvent::Navigate(url));
+                            let _ = proxy.send_event(UserEvent::Navigate(url, NavInitiator::Shown));
                         }
                     }
                     UserEvent::PersistTabSelection(id) => {
@@ -3042,7 +3064,7 @@ fn main() {
                             }
                         }
                     }
-                    UserEvent::Navigate(url) => {
+                    UserEvent::Navigate(url, by) => {
                         info!("Navigating content to: {}", crate::page_url_for_log(&url));
                         if is_new_tab_url(&url) {
                             load_new_tab(&content_for_events);
@@ -3097,7 +3119,15 @@ fn main() {
                             } else {
                                 format!("https://duckduckgo.com/?q={}", urlencoding::encode(&url))
                             };
-                            content_for_events.load_url(&full_url);
+                            match &content_for_events {
+                                #[cfg(feature = "rustkit")]
+                                UnifiedContentWebView::RustKit(view) => {
+                                    if let Err(error) = view.wry_load_url_by(&full_url, by) {
+                                        warn!("Not loaded: {error}");
+                                    }
+                                }
+                                view => view.load_url(&full_url),
+                            }
                             let script = chrome_update_script("updateUrl", &full_url);
                             chrome_for_events.evaluate_script(&script);
                         }
@@ -3278,6 +3308,19 @@ fn main() {
                     }
                     UserEvent::SyncHistory => {
                         sync_history_to_chrome(&state_for_events, &chrome_for_events);
+                    }
+                    #[cfg(feature = "rustkit")]
+                    UserEvent::SaveFile(file, tab) => downloads::save(file, tab, &state_for_events, &proxy),
+                    #[cfg(feature = "rustkit")]
+                    UserEvent::Download { event, tab, by_user } => {
+                        if let Some(url) = downloads::note(&state_for_events, event, tab) {
+                            // A link that led to another origin: the view asks for it as that link.
+                            if let UnifiedContentWebView::RustKit(view) = &content_for_events {
+                                view.load_asked_by(&url, rustkit_engine::AskedBy::Link { by_user });
+                            }
+                            chrome_for_events.evaluate_script(&chrome_update_script("updateUrl", &url));
+                        }
+                        sync_downloads_to_chrome(&state_for_events, &chrome_for_events);
                     }
                     UserEvent::SyncShieldStats => {
                         sync_shield_to_chrome(&state_for_events, &chrome_for_events);
@@ -5610,10 +5653,10 @@ mod content_ipc_scope_2_tests {
     #[cfg(all(target_os = "linux", feature = "rustkit"))]
     #[test]
     fn a_rustkit_page_navigation_to_a_browser_page_becomes_a_refusal() {
-        use super::UserEvent;
+        use super::{NavInitiator, UserEvent};
         use crate::rustkit_content::page_navigation_event;
         assert!(matches!(page_navigation_event("hiwave://report".into()), UserEvent::ReportRefusedNavigation(u) if u == "hiwave://report"));
-        assert!(matches!(page_navigation_event("https://a.test/".into()), UserEvent::Navigate(u) if u == "https://a.test/"));
+        assert!(matches!(page_navigation_event("https://a.test/".into()), UserEvent::Navigate(u, NavInitiator::Page) if u == "https://a.test/"));
     }
 
     #[test]
