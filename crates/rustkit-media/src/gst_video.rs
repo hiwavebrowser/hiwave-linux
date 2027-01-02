@@ -121,6 +121,8 @@ impl VideoDecoder {
         let convert = gst::ElementFactory::make("videoconvert").build().map_err(failed("videoconvert"))?;
         let bgra = gst::Caps::builder("video/x-raw").field("format", "BGRA").build();
         let output = AppSink::builder().caps(&bgra).sync(false).async_(false).build();
+        // The end of the stream passes through: what came before it is taken after the call, on this same thread.
+        output.set_property("wait-on-eos", false);
         let pipeline = gst::Pipeline::new();
         let elements = [&decoder, &convert, output.upcast_ref::<gst::Element>()];
         pipeline.add_many(elements).map_err(failed("add"))?;

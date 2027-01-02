@@ -74,6 +74,8 @@ impl Decoder {
         let (decoder, convert) = (make(DECODER)?, make("audioconvert")?);
         let float = gst::Caps::builder("audio/x-raw").field("format", "F32LE").field("layout", "interleaved").build();
         let output = AppSink::builder().caps(&float).sync(false).async_(false).build();
+        // The end of the stream passes through: what came before it is taken after the call, on this same thread.
+        output.set_property("wait-on-eos", false);
         let pipeline = gst::Pipeline::new();
         let elements = [&decoder, &convert, output.upcast_ref::<gst::Element>()];
         pipeline.add_many(elements).map_err(|_| VtError::Os("add", 0))?;
