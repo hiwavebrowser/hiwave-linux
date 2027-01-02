@@ -50,6 +50,8 @@ mod source;
 #[cfg(target_os = "linux")]
 #[path = "gst.rs"]
 pub mod avf;
+#[cfg(target_os = "linux")]
+mod h264_config;
 /// Decode of MediaSource's coded video frames, under the names `vt` has on macOS.
 #[cfg(target_os = "linux")]
 #[path = "gst_video.rs"]

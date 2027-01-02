@@ -95,7 +95,7 @@ impl VideoDecoder {
         if !avcc_is_whole(avcc) {
             return Err(VtError::BadConfig);
         }
-        Self::new(H264, "video/x-h264", "avc", avcc)
+        Self::new(H264, "video/x-h264", "avc", &crate::h264_config::whole(avcc))
     }
 
     /// A decoder for the HEVC stream `hvcc` (the `hvcC` box's payload) configures.
