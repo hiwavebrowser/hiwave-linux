@@ -18,7 +18,7 @@ checked is in section 7 and in `docs/GATES.md`.
 1. Licences with source or file-level obligations (MPL-2.0)
 2. Works that are not Cargo crates (Chart.js, Unicode CLDR data, SQLite, the Rust standard library)
 3. Vendored and modified source (`third_party/`: Boa, with code ported from V8, atoi_simd and Go; regress), and code adapted from Chromium and Skia in HiWave's own crates
-4. Rust crates in the dependency closure of the `hiwave` binary (489 crates), by licence, with each licence text once
+4. Rust crates in the dependency closure of the `hiwave` binary (502 crates), by licence, with each licence text once
 5. Crates under more than one licence at once, and licence files reproduced in full
 6. What is in the repository but does not ship
 7. How this file was made, and what was not verified
@@ -327,7 +327,7 @@ Chromium 148.0.7778.216. Changes: the parts named were rewritten in Rust, in 202
 
 Every crate `cargo tree -p hiwave-app -e normal` reports for
 `x86_64-unknown-linux-gnu`, HiWave's own crates left out.
-453 of them are compiled and linked into the binary. The other 36 are
+466 of them are compiled and linked into the binary. The other 36 are
 procedural macros (marked in their entries): they run at build time and are
 not linked, but the code they generate is, so they are listed too.
 
@@ -338,7 +338,7 @@ copied from the licence files inside each published crate; where a crate ships
 none, the entry says so and gives the `authors` field of its `Cargo.toml`
 instead.
 
-### MIT License (`MIT`): 422 crates
+### MIT License (`MIT`): 435 crates
 
 - **addr 0.15.6** (declared `MIT/Apache-2.0`). Copyright (c) 2016 Rushmore Mushambi. <https://github.com/addr-rs/addr>
 - **addr2line 0.25.1** (declared `Apache-2.0 OR MIT`). Copyright (c) 2016-2018 The gimli Developers. <https://github.com/gimli-rs/addr2line>
@@ -369,6 +369,7 @@ instead.
 - **atk 0.18.2** (declared `MIT`). No copyright line in the published crate; Cargo.toml authors: The gtk-rs Project Developers. <https://github.com/gtk-rs/gtk3-rs>
 - **atk-sys 0.18.2** (declared `MIT`). No copyright line in the published crate; Cargo.toml authors: The gtk-rs Project Developers. <https://github.com/gtk-rs/gtk3-rs>
 - **atomic-waker 1.1.2** (declared `Apache-2.0 OR MIT`). Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors. <https://github.com/smol-rs/atomic-waker>
+- **atomic_refcell 0.1.14** (declared `Apache-2.0 OR MIT`). Copyright (c) 2022 Bobby Holley. <https://github.com/mozilla/atomic_refcell>
 - **backtrace 0.3.76** (declared `MIT OR Apache-2.0`). Copyright (c) 2014 Alex Crichton. <https://github.com/rust-lang/backtrace-rs>
 - **base64 0.22.1** (declared `MIT OR Apache-2.0`). Copyright (c) 2015 Alice Maz. <https://github.com/marshallpierce/rust-base64>
 - **base64ct 1.8.2** (declared `Apache-2.0 OR MIT`). Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com); Copyright (c) 2021-2025 The RustCrypto Project Developers. <https://github.com/RustCrypto/formats>
@@ -483,6 +484,14 @@ instead.
 - **gpu-alloc-types 0.3.0** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Zakarum. <https://github.com/zakarumych/gpu-alloc>
 - **gpu-descriptor 0.3.2** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Zakarum. <https://github.com/zakarumych/gpu-descriptor>
 - **gpu-descriptor-types 0.2.0** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Zakarum. <https://github.com/zakarumych/gpu-descriptor>
+- **gstreamer 0.21.3** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Sebastian Dröge. <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs>
+- **gstreamer-app 0.21.2** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Sebastian Dröge. <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs>
+- **gstreamer-app-sys 0.21.1** (declared `MIT`). No copyright line in the published crate; Cargo.toml authors: Sebastian Dröge. <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs>
+- **gstreamer-base 0.21.2** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Sebastian Dröge. <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs>
+- **gstreamer-base-sys 0.21.1** (declared `MIT`). No copyright line in the published crate; Cargo.toml authors: Sebastian Dröge. <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs>
+- **gstreamer-sys 0.21.2** (declared `MIT`). No copyright line in the published crate; Cargo.toml authors: Sebastian Dröge. <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs>
+- **gstreamer-video 0.21.2** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Sebastian Dröge. <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs>
+- **gstreamer-video-sys 0.21.2** (declared `MIT`). No copyright line in the published crate; Cargo.toml authors: Sebastian Dröge. <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs>
 - **gtk 0.18.2** (declared `MIT`). No copyright line in the published crate; Cargo.toml authors: The gtk-rs Project Developers. <https://github.com/gtk-rs/gtk3-rs>
 - **gtk-sys 0.18.2** (declared `MIT`). No copyright line in the published crate; Cargo.toml authors: The gtk-rs Project Developers. <https://github.com/gtk-rs/gtk3-rs>
 - **gtk3-macros 0.18.2** (declared `MIT`). No copyright line in the published crate; Cargo.toml authors: The gtk-rs Project Developers. <https://github.com/gtk-rs/gtk3-rs> [procedural macro: runs at build time; the code it generates is compiled in, the crate itself is not linked]
@@ -504,6 +513,7 @@ instead.
 - **image-webp 0.2.4** (declared `MIT OR Apache-2.0`). No copyright line and no authors field in the published crate. <https://github.com/image-rs/image-webp>
 - **indexmap 2.14.2** (declared `Apache-2.0 OR MIT`). Copyright (c) 2016--2017. <https://github.com/indexmap-rs/indexmap>
 - **inout 0.1.4** (declared `MIT OR Apache-2.0`). Copyright (c) 2022 The RustCrypto Project Developers; Copyright (c) 2022 Artyom Pavlov. <https://github.com/RustCrypto/utils>
+- **itertools 0.12.1** (declared `MIT OR Apache-2.0`). Copyright (c) 2015. <https://github.com/rust-itertools/itertools>
 - **itertools 0.13.0** (declared `MIT OR Apache-2.0`). Copyright (c) 2015. <https://github.com/rust-itertools/itertools>
 - **itoa 1.0.18** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: David Tolnay. <https://github.com/dtolnay/itoa>
 - **javascriptcore-rs 1.1.2** (declared `MIT`). Copyright (c) 2013-2021, The Gtk-rs Project Developers; Copyright (c) 2021, Tauri Programme within The Commons Conservancy. <https://github.com/tauri-apps/javascriptcore-rs>
@@ -530,6 +540,7 @@ instead.
 - **miniz_oxide 0.8.9** (declared `MIT OR Zlib OR Apache-2.0`). Copyright 2013-2014 RAD Game Tools and Valve Software; Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC; Copyright (c) 2017 Frommi; Copyright (c) 2017-2024 oyvindln; Copyright (c) 2020 Frommi. <https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide>
 - **mio 1.1.1** (declared `MIT`). Copyright (c) 2014 Carl Lerche and other MIO contributors. <https://github.com/tokio-rs/mio>
 - **muda 0.15.3** (declared `Apache-2.0 OR MIT`). Copyright (c) 2022-2022 Tauri Programme within The Commons Conservancy. <https://github.com/amrbashir/muda>
+- **muldiv 1.0.1** (declared `MIT`). Copyright (c) 2017 Sebastian Dröge <sebastian@centricular.com>. <https://github.com/sdroege/rust-muldiv>
 - **multiversion_no_op 1.0.0** (declared `Apache-2.0 OR MIT`). Copyright Mozilla Foundation. <https://github.com/hsivonen/multiversion_no_op> [procedural macro: runs at build time; the code it generates is compiled in, the crate itself is not linked]
 - **naga 23.1.0** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: gfx-rs developers. <https://github.com/gfx-rs/wgpu/tree/trunk/naga>
 - **naga 24.0.0** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: gfx-rs developers. <https://github.com/gfx-rs/wgpu/tree/trunk/naga>
@@ -552,6 +563,7 @@ instead.
 - **once_cell 1.21.4** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Aleksey Kladov. <https://github.com/matklad/once_cell>
 - **opaque-debug 0.3.1** (declared `MIT OR Apache-2.0`). Copyright (c) 2018-2024 The RustCrypto Project Developers. <https://github.com/RustCrypto/utils>
 - **openssl-probe 0.2.1** (declared `MIT OR Apache-2.0`). Copyright (c) 2014 Alex Crichton. <https://github.com/rustls/openssl-probe>
+- **option-operations 0.5.0** (declared `MIT/Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: François Laignel. <https://github.com/fengalin/option-operations>
 - **ordered-float 4.6.0** (declared `MIT`). Copyright (c) 2015 Jonathan Reem. <https://github.com/reem/rust-ordered-float>
 - **ordered-stream 0.2.0** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Daniel De Graaf, Zeeshan Ali Khan. <https://github.com/danieldg/ordered-stream>
 - **os_pipe 1.2.4** (declared `MIT`). No copyright line in the published crate; Cargo.toml authors: Jack O'Connor. <https://github.com/oconnor663/os_pipe.rs>
@@ -582,6 +594,7 @@ instead.
 - **powerfmt 0.2.0** (declared `MIT OR Apache-2.0`). Copyright 2023 Jacob Pratt et al; Copyright (c) 2023 Jacob Pratt et al. <https://github.com/jhpratt/powerfmt>
 - **ppv-lite86 0.2.21** (declared `MIT OR Apache-2.0`). Copyright 2019 The CryptoCorrosion Contributors; Copyright (c) 2019 The CryptoCorrosion Contributors. <https://github.com/cryptocorrosion/cryptocorrosion>
 - **precomputed-hash 0.1.1** (declared `MIT`). Copyright (c) 2017 Emilio Cobos Álvarez. <https://github.com/emilio/precomputed-hash>
+- **pretty-hex 0.4.2** (declared `MIT`). Copyright (c) 2018 Andrei Volnin. <https://github.com/wolandr/pretty-hex>
 - **proc-macro-crate 1.3.1** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Bastian Köcher. <https://github.com/bkchr/proc-macro-crate>
 - **proc-macro-crate 2.0.2** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Bastian Köcher. <https://github.com/bkchr/proc-macro-crate>
 - **proc-macro-crate 3.4.0** (declared `MIT OR Apache-2.0`). No copyright line in the published crate; Cargo.toml authors: Bastian Köcher. <https://github.com/bkchr/proc-macro-crate>
@@ -3899,8 +3912,8 @@ does not repeat that search.
 
 Not verified:
 
-- Copyright lines are what each crate's own licence files say (364 crates).
-  120 crates ship no copyright line; their entries give the `authors` field
+- Copyright lines are what each crate's own licence files say (368 crates).
+  129 crates ship no copyright line; their entries give the `authors` field
   instead, which names authors, not necessarily copyright holders. Their
   upstream repositories were not read, except Boa's.
 - Licence expressions are the crates' own declarations. No crate's source was

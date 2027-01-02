@@ -156,6 +156,10 @@ sudo apt-get install -y \
     pkg-config \
     libgtk-3-dev \
     libwebkit2gtk-4.1-dev \
+    libgstreamer1.0-dev \
+    libgstreamer-plugins-base1.0-dev \
+    gstreamer1.0-plugins-good \
+    gstreamer1.0-libav \
     libssl-dev \
     libsoup-3.0-dev \
     libjavascriptcoregtk-4.1-dev \

@@ -44,13 +44,32 @@ pub mod host;
 pub mod mse;
 /// Silence from the window's thread while the page's is busy.
 pub mod page_sound;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod source;
+/// GStreamer under the names `avf` has on macOS: what it plays, its probe and its feed.
+#[cfg(target_os = "linux")]
+#[path = "gst.rs"]
+pub mod avf;
+#[cfg(target_os = "linux")]
+mod h264_config;
+/// Decode of MediaSource's coded video frames, under the names `vt` has on macOS.
+#[cfg(target_os = "linux")]
+#[path = "gst_video.rs"]
+pub mod vt;
+/// AAC output under the media clock for MediaSource, under the names `audio_sync` has on macOS.
+#[cfg(target_os = "linux")]
+#[path = "gst_audio.rs"]
+pub mod audio_sync;
+/// The `MediaHost` on GStreamer.
+#[cfg(target_os = "linux")]
+pub mod gst_host;
 /// Which picture of a MediaSource video is shown when, and what to decode for it.
 pub mod pictures;
 /// VideoToolbox decode of MediaSource's coded video frames (MEDIA-AVF Milestone 2, §4.2).
 #[cfg(target_os = "macos")]
 pub mod vt;
-/// Off macOS there is no AVFoundation: nothing plays, every probe fails.
-#[cfg(not(target_os = "macos"))]
+/// Elsewhere there is no player: nothing plays, every probe fails.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub mod avf {
     use std::sync::Arc;
 

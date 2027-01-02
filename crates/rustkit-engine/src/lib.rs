@@ -1310,7 +1310,7 @@ mod render_pacing_tests;
 #[path = "tests/media_mse_attach_tests.rs"]
 mod media_mse_attach_tests;
 // AAC through AVFoundation (`Media::mse_audio`, `rustkit_media::audio_sync`): macOS only.
-#[cfg(all(test, feature = "headless", target_os = "macos"))]
+#[cfg(all(test, feature = "headless", any(target_os = "macos", target_os = "linux")))]
 #[path = "tests/media_mse_audio_tests.rs"]
 mod media_mse_audio_tests;
 #[cfg(all(test, feature = "headless"))]
@@ -1319,10 +1319,10 @@ mod media_mse_autoplay_tests;
 #[cfg(all(test, feature = "headless"))]
 #[path = "tests/media_new_source_tests.rs"]
 mod media_new_source_tests;
-#[cfg(all(test, feature = "headless", target_os = "macos"))]
+#[cfg(all(test, feature = "headless", any(target_os = "macos", target_os = "linux")))]
 #[path = "tests/media_mse_pause_tests.rs"]
 mod media_mse_pause_tests;
-#[cfg(all(test, feature = "headless", target_os = "macos"))]
+#[cfg(all(test, feature = "headless", any(target_os = "macos", target_os = "linux")))]
 #[path = "tests/media_mse_audio_reserve_tests.rs"]
 mod media_mse_audio_reserve_tests;
 #[cfg(all(test, feature = "headless"))]
@@ -1341,7 +1341,7 @@ mod media_mse_play_tests;
 #[path = "tests/media_mse_start_gap_tests.rs"]
 mod media_mse_start_gap_tests;
 // macOS only: it reads the AVFoundation audio output (`mse_audio`, macOS-only).
-#[cfg(all(test, feature = "headless", target_os = "macos"))]
+#[cfg(all(test, feature = "headless", any(target_os = "macos", target_os = "linux")))]
 #[path = "tests/media_mse_switch_tests.rs"]
 mod media_mse_switch_tests;
 #[cfg(all(test, feature = "headless"))]
@@ -1510,7 +1510,7 @@ mod engine_script_flush;
 mod engine_teardown;
 mod mse_audio;
 mod mse_decode;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod mse_sound_queue;
 mod mse_told;
 use engine_script_flush::*;
@@ -5473,8 +5473,8 @@ pub struct EngineBuilder {
     config: EngineConfig,
     interceptor: Option<rustkit_net::RequestInterceptor>,
     script_filter: Option<ScriptFilter>,
-    /// MEDIA-AVF step 3 (`avfoundation_media`).
-    #[cfg(target_os = "macos")]
+    /// MEDIA-AVF step 3 (`avfoundation_media`; on Linux `gstreamer_media`).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     avf_media: bool,
 }
 
@@ -5485,7 +5485,7 @@ impl EngineBuilder {
             config: EngineConfig::default(),
             interceptor: None,
             script_filter: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             avf_media: false,
         }
     }
@@ -5645,6 +5645,14 @@ impl EngineBuilder {
         self
     }
 
+    /// Media elements with a plain `src` play through the system's GStreamer (`rustkit_media::gst_host`), which has a
+    /// thread of its own. A MediaSource's frames are decoded by the engine, on macOS as here.
+    #[cfg(target_os = "linux")]
+    pub fn gstreamer_media(mut self, on: bool) -> Self {
+        self.avf_media = on;
+        self
+    }
+
     /// Build the engine.
     pub fn build(self) -> Result<Engine, EngineError> {
         let media = self.media_backend();
@@ -5668,6 +5676,10 @@ impl EngineBuilder {
         #[cfg(target_os = "macos")]
         if self.avf_media {
             return Some(Arc::new(rustkit_media::avf_host::AvfHost::new()));
+        }
+        #[cfg(target_os = "linux")]
+        if self.avf_media {
+            return Some(Arc::new(rustkit_media::gst_host::GstHost::new()));
         }
         None
     }

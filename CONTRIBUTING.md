@@ -70,7 +70,7 @@ See [INSTALL.md](INSTALL.md) for complete setup instructions. Quick summary:
 |----------|--------------|
 | macOS | Xcode Command Line Tools |
 | Windows | Visual Studio Build Tools with C++ |
-| Linux | build-essential, libgtk-3-dev, libwebkit2gtk-4.1-dev |
+| Linux | build-essential, libgtk-3-dev, libwebkit2gtk-4.1-dev, libgstreamer1.0-dev, libgstreamer-plugins-base1.0-dev |
 
 Plus Rust 1.75+ on all platforms.
 

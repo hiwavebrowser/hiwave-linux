@@ -834,6 +834,7 @@ impl Engine {
             };
             child.set_canvas_text_measurer(Some(canvas_paint::text_measurer()));
             child.set_media_can_play(Some(Box::new(media::can_play_type)));
+            child.set_media_source(media::decodes_media_source());
             child.set_media_playback(self.media_backend.is_some());
             // The images its canvases draw: what the frame's own image loads
             // put in its page's store, as for a top-level page.

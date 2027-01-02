@@ -294,6 +294,8 @@ fn can_play_type_answers() {
                 serde_json::to_string(mime).unwrap()
             ),
         );
+        // GStreamer has WebM, as Chrome does.
+        let want = if cfg!(target_os = "linux") && mime.contains("webm") { chrome } else { want };
         if want != "*" && got != want {
             failures.push(format!(
                 "{mime}: {got:?}, want {want:?} (Chrome {chrome:?})"

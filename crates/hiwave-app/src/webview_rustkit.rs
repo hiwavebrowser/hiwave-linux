@@ -867,6 +867,8 @@ fn content_engine_builder() -> EngineBuilder {
     // drains its queue).
     #[cfg(target_os = "macos")]
     let builder = builder.avfoundation_media(true);
+    #[cfg(target_os = "linux")]
+    let builder = builder.gstreamer_media(true);
     #[cfg(feature = "test-hooks")]
     let builder = builder.replay_proxy(replay_proxy_from_env());
     builder

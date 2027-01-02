@@ -88,6 +88,8 @@ pub(crate) struct MediaStore {
     /// Elements (raw NodeIds) whose `load()` script called, in call order.
     pub(crate) loads: Vec<usize>,
     pub(crate) can_play: Option<MediaCanPlay>,
+    /// The engine cannot decode what a MediaSource holds: `isTypeSupported` says no to everything.
+    pub(crate) no_media_source: bool,
     /// By the id `mseNew` gave it.
     sources: HashMap<u32, Source>,
     next_source: u32,
@@ -556,7 +558,7 @@ pub(crate) fn install(
                     let yes = store
                         .can_play
                         .as_ref()
-                        .is_some_and(|f| mse_type_supported(mime, f));
+                        .is_some_and(|f| !store.no_media_source && mse_type_supported(mime, f));
                     tracing::debug!(target: "media_trace", mime, yes, "isTypeSupported");
                     JsValue::Boolean(yes)
                 }
