@@ -614,9 +614,9 @@ pub(crate) fn build_tab_view(
 }
 
 /// OPEN-URL: a link from another app as a new, active tab, the way `open_page_tab` opens a page's
-/// `window.open`; only what `external_urls::accepted` keeps (no `about:blank`). The tab made, if one was.
+/// `window.open`; only what `crate::external_urls::accepted` keeps (no `about:blank`). The tab made, if one was.
 #[cfg(test)]
 pub(crate) fn open_external_url(state: &Arc<Mutex<AppState>>, url: &str) -> Option<hiwave_core::types::TabId> {
-    let url = external_urls::accepted([url]).pop_front()?;
+    let url = crate::external_urls::accepted([url]).pop_front()?;
     open_page_tab(state, &url)
 }

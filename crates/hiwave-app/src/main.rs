@@ -94,6 +94,9 @@ mod address_bar;
 mod page_close;
 #[cfg(all(target_os = "linux", feature = "rustkit"))]
 mod page_tabs;
+#[cfg(not(feature = "native-linux"))]
+#[allow(dead_code)]
+mod tab_close_lifecycle;
 // What only macOS's shell asks of it is not used here.
 #[cfg(all(target_os = "linux", feature = "rustkit"))]
 #[allow(dead_code)]
@@ -115,7 +118,9 @@ mod blank_data_nav_tests;
 mod downloads_tests;
 #[cfg(all(test, target_os = "linux", feature = "rustkit"))]
 #[allow(dead_code)]
-mod tab_close_lifecycle;
+mod external_urls;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+use address_bar::{on_tab_page_update, page_update_events};
 #[cfg(all(test, target_os = "linux", feature = "rustkit"))]
 #[allow(unused_imports)]
 use page_tabs::*;
@@ -374,6 +379,8 @@ enum UserEvent {
     /// A tab's page answered its find bar.
     #[cfg(feature = "rustkit")]
     FindAnswered(u64),
+    /// The last tab closed: its page goes, and nothing is shown in its place.
+    ClearContent,
     SyncShieldStats,
     FindInPage {
         query: String,
@@ -1014,7 +1021,7 @@ fn report_page_html() -> String {
 }
 
 #[cfg(not(feature = "native-linux"))]
-fn load_report_page(content: &impl IWebView) {
+fn show_report_page(content: &impl IWebView) {
     mark_app_load();
     content.load_html(&report_page_html());
 }
@@ -1801,9 +1808,10 @@ fn main() {
                         let response = ipc::commands::handle_message(&chrome_state, msg);
                         info!("Close tab response: {}", ipc_log_shape(&body, &response));
                         if let ipc::IpcResponse::Success { data } = response {
-                            if let Some(id) = data["next_tab"].as_u64() {
-                                let _ = chrome_proxy.send_event(UserEvent::ShowSelectedTab(id));
-                            }
+                            let _ = chrome_proxy.send_event(match data["next_tab"].as_u64() {
+                                Some(id) => UserEvent::ShowSelectedTab(id),
+                                None => UserEvent::ClearContent,
+                            });
                         }
                         let _ = chrome_proxy.send_event(UserEvent::SyncTabs);
                         let _ = chrome_proxy.send_event(UserEvent::SyncWorkspaces);
@@ -3260,7 +3268,7 @@ fn main() {
                                     }
                                 }
                             }
-                            load_report_page(&content_for_events);
+                            show_report_page(&content_for_events);
                             chrome_for_events.evaluate_script(
                                 "if(window.hiwaveChrome) { hiwaveChrome.updateUrl('hiwave://report'); }",
                             );
@@ -3527,6 +3535,15 @@ fn main() {
                     UserEvent::FindAnswered(tab) => {
                         if let Some(views) = &tab_views {
                             page_tabs::chrome_find_state(&chrome_for_events, views.borrow().find_state(hiwave_core::types::TabId(tab)));
+                        }
+                    }
+                    UserEvent::ClearContent => {
+                        #[cfg(feature = "rustkit")]
+                        let shared = !tab_views.as_ref().is_some_and(|views| views.borrow().per_tab());
+                        #[cfg(not(feature = "rustkit"))]
+                        let shared = true;
+                        if tab_close_lifecycle::clear_content_view(&state_for_events, shared.then_some(&content_for_events), &chrome_for_events) {
+                            window.set_title("HiWave");
                         }
                     }
                     UserEvent::WindowThreadPing => {
@@ -5343,7 +5360,7 @@ fn main() {
                             return;
                         }
                         info!("Loading analytics report page");
-                        load_report_page(&content_for_events);
+                        show_report_page(&content_for_events);
                     }
                     UserEvent::ReportRefusedNavigation(url) => {
                         let line = format!("Not allowed to load local resource: {url}");
@@ -5890,7 +5907,7 @@ mod content_ipc_scope_2_tests {
     /// Every way the app loads its own page into the content view marks the load first.
     #[test]
     fn every_app_page_load_is_marked() {
-        for loader in ["fn load_new_tab(", "fn load_about_page(", "fn load_report_page(", "fn load_crash_report_page("] {
+        for loader in ["fn load_new_tab(", "fn load_about_page(", "fn show_report_page(", "fn load_crash_report_page("] {
             let at = MAIN_RS.find(loader).unwrap_or_else(|| panic!("{loader}"));
             let body = &MAIN_RS[at..at + MAIN_RS[at..].find("\n}\n").expect("its end")];
             assert!(body.contains("mark_app_load();"), "{loader} does not mark its load");
