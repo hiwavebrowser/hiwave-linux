@@ -3305,6 +3305,11 @@ impl DomBindings {
         self.media.borrow_mut().can_play = can_play;
     }
 
+    /// Whether the engine decodes what a MediaSource holds (the default). Without, a page is told so by `isTypeSupported`.
+    pub fn set_media_source(&self, decodes: bool) {
+        self.media.borrow_mut().no_media_source = !decodes;
+    }
+
     /// MEDIA-AVF: set media element `node`'s state to `state` (JSON, when given) and
     /// then fire `event` (when given) at it, trusted. The state is what its getters read
     /// (dom.rs `__rk.mediaEvent`).

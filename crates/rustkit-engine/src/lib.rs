@@ -5473,8 +5473,8 @@ pub struct EngineBuilder {
     config: EngineConfig,
     interceptor: Option<rustkit_net::RequestInterceptor>,
     script_filter: Option<ScriptFilter>,
-    /// MEDIA-AVF step 3 (`avfoundation_media`).
-    #[cfg(target_os = "macos")]
+    /// MEDIA-AVF step 3 (`avfoundation_media`; on Linux `gstreamer_media`).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     avf_media: bool,
 }
 
@@ -5485,7 +5485,7 @@ impl EngineBuilder {
             config: EngineConfig::default(),
             interceptor: None,
             script_filter: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             avf_media: false,
         }
     }
@@ -5645,6 +5645,14 @@ impl EngineBuilder {
         self
     }
 
+    /// Media elements with a plain `src` play through the system's GStreamer (`rustkit_media::gst_host`), which has a
+    /// thread of its own. A MediaSource plays nowhere on Linux yet: `isTypeSupported` says so.
+    #[cfg(target_os = "linux")]
+    pub fn gstreamer_media(mut self, on: bool) -> Self {
+        self.avf_media = on;
+        self
+    }
+
     /// Build the engine.
     pub fn build(self) -> Result<Engine, EngineError> {
         let media = self.media_backend();
@@ -5668,6 +5676,10 @@ impl EngineBuilder {
         #[cfg(target_os = "macos")]
         if self.avf_media {
             return Some(Arc::new(rustkit_media::avf_host::AvfHost::new()));
+        }
+        #[cfg(target_os = "linux")]
+        if self.avf_media {
+            return Some(Arc::new(rustkit_media::gst_host::GstHost::new()));
         }
         None
     }

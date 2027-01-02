@@ -29,6 +29,7 @@ impl Engine {
         self.configure_script_access(id, bindings);
         bindings.set_canvas_text_measurer(Some(canvas_paint::text_measurer()));
         bindings.set_media_can_play(Some(Box::new(media::can_play_type)));
+        bindings.set_media_source(cfg!(not(target_os = "linux")));
         bindings.set_media_playback(self.media_backend.is_some());
         bindings.set_dialog_handler(Some(self.dialog_forwarder(id)));
         bindings.set_canvas_image_loader(Some(canvas_paint::image_loader(

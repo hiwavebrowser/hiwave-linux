@@ -78,3 +78,10 @@ harness = false
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFRunLoop"] }
+
+# The system's GStreamer, 1.20 or newer. The bindings are of the glib generation gtk 0.18 uses: there is one glib in a process.
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.21"
+gstreamer-app = "0.21"
+gstreamer-base = "0.21"
+gstreamer-video = "0.21"
