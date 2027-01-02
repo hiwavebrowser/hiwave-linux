@@ -41,6 +41,8 @@ pub struct VideoDecoder {
     input: gst::Pad,
     output: AppSink,
     caps: gst::Caps,
+    /// What the times beside the frames count from.
+    clock: gst::Caps,
     /// The frames decoded from the last sync frame on. Draining a decoder makes it forget them, and a later frame of
     /// theirs needs them again.
     group: Vec<CodedFrame>,
@@ -134,7 +136,7 @@ impl VideoDecoder {
             .field("alignment", "au")
             .field("codec_data", gst::Buffer::from_slice(config.to_vec()))
             .build();
-        let this = VideoDecoder { pipeline, input, output, caps, group: Vec::new(), drained: false };
+        let this = VideoDecoder { pipeline, input, output, caps, clock: gst::Caps::new_empty_simple("timestamp/x-rustkit-media"), group: Vec::new(), drained: false };
         if !this.input.send_event(gst::event::StreamStart::new("mse")) || !this.begin() {
             return Err(VtError::Os("caps", 0));
         }
@@ -200,9 +202,9 @@ impl VideoDecoder {
     fn feed(&self, frame: &CodedFrame) -> Result<(), VtError> {
         let mut buffer = gst::Buffer::from_slice(std::sync::Arc::clone(&frame.data));
         if let Some(buffer) = buffer.get_mut() {
-            buffer.set_pts(time(frame.pts));
-            buffer.set_dts(time(frame.dts));
-            buffer.set_duration(time(frame.duration));
+            // The time goes beside the frame, not as its timestamp: the decoder would put timestamps in order, and the
+            // engine wants each picture under the time its frame had.
+            gst::ReferenceTimestampMeta::add(buffer, &self.clock, time(frame.pts), gst::ClockTime::NONE);
             if !frame.sync {
                 buffer.set_flags(gst::BufferFlags::DELTA_UNIT);
             }
@@ -215,7 +217,8 @@ impl VideoDecoder {
         let bus = self.pipeline.bus().ok_or(VtError::Os("bus", 0))?;
         let mut pictures = Vec::new();
         while let Some(sample) = self.output.try_pull_sample(gst::ClockTime::ZERO) {
-            let Some(pts) = sample.buffer().and_then(|buffer| buffer.pts()) else { continue };
+            let time = sample.buffer().and_then(|buffer| buffer.iter_meta::<gst::ReferenceTimestampMeta>().next().map(|meta| meta.timestamp()));
+            let Some(pts) = time else { return Err(VtError::Os("time", 0)) };
             let pts = pts.nseconds() as f64 / 1e9;
             if min_pts.is_some_and(|least| pts < least) {
                 continue;
