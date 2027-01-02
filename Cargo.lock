@@ -6158,6 +6158,7 @@ dependencies = [
  "sg-bytecode",
  "sg-engine-api",
  "sg-intl",
+ "sg-jit",
  "sg-store",
  "sg-vm",
 ]

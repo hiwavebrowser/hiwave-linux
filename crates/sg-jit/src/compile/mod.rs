@@ -71,7 +71,7 @@ pub const IC_ELEM_DENSE: u8 = 6;
 
 /// Returns whether `func` is eligible for ARM64 JIT compilation.
 pub fn is_eligible(func: &Function) -> bool {
-    if !cfg!(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64")) {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return false;
     }
     if func.code.is_empty() || func.code.len() > MAX_CODE_LEN {

@@ -1188,7 +1188,7 @@ pub(crate) fn parse_box_shadow(value: &str) -> Option<rustkit_css::BoxShadow> {
 /// CSS 2.1 §4.2: an invalid value returns `None` so it does not reset the property.
 pub(crate) fn parse_overflow(value: &str) -> Option<rustkit_css::Overflow> {
     use rustkit_css::Overflow::*;
-    match value.trim().to_ascii_lowercase().as_str() {
+    match value.to_ascii_lowercase().as_str() {
         "visible" => Some(Visible),
         "hidden" => Some(Hidden),
         "scroll" => Some(Scroll),
