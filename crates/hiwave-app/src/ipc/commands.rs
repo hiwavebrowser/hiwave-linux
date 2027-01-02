@@ -347,7 +347,7 @@ fn handle_duplicate_tab(state: &Arc<Mutex<AppState>>, id: &str) -> IpcResponse {
     };
     let made = handle_create_tab(state, Some(&url));
     // The copy's page was asked for by whoever asked for the original's (SameSite cookies).
-    #[cfg(target_os = "macos")]
+    #[cfg(feature = "rustkit")]
     if let IpcResponse::Success { data } = &made {
         let copy = data["tab_id"].as_str().and_then(|copy| copy.parse().ok());
         if let (Ok(original), Some(copy)) = (id.parse(), copy) {
@@ -1456,9 +1456,9 @@ fn with_saved_download(state: &Arc<Mutex<AppState>>, id: u64, act: fn(&Path) -> 
 
 fn handle_cancel_download(state: &Arc<Mutex<AppState>>, id: u64) -> IpcResponse {
     let run = state.lock().unwrap().running_download(id);
-    #[cfg(target_os = "macos")]
+    #[cfg(feature = "rustkit")]
     let stopped = run.is_some_and(rustkit_engine::download::cancel);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(feature = "rustkit"))]
     let stopped = { let _ = run; false };
     if stopped {
         IpcResponse::success(serde_json::json!({ "cancelled": true }))

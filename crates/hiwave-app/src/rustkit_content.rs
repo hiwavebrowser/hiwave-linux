@@ -8,12 +8,14 @@
 //! Stage S1a: the page renders, navigates and syncs its title and URL. Stage S1c: mouse, wheel and keyboard
 //! reach it (the viewhost records X11 events, the pump delivers them).
 
-use crate::webview::IWebContent as _;
+use crate::address_bar::page_update_events;
+use crate::tab_views::TabViews;
 use crate::webview_rustkit::{ContentShield, RustKitView};
-use crate::UserEvent;
+use crate::{page_tabs, AppState, UnifiedContentWebView, UserEvent};
 use rustkit_viewhost::Bounds;
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::event_loop::EventLoopProxy;
 use tao::rwh_06::{HasWindowHandle, RawWindowHandle};
@@ -118,7 +120,8 @@ pub struct PumpHooks {
 }
 
 pub fn install_pump(
-    view: Arc<RustKitView>,
+    views: Rc<RefCell<TabViews>>,
+    state: Arc<Mutex<AppState>>,
     proxy: EventLoopProxy<UserEvent>,
     window: gtk::Window,
     ipc: Rc<dyn Fn(&str)>,
@@ -127,17 +130,38 @@ pub fn install_pump(
 ) {
     let mut first_load_logged = false;
     gtk::glib::timeout_add_local(Duration::from_millis(16), move || {
+        // The view on screen: the active tab's, or the one they share.
+        let content = views.borrow().active_content();
+        let UnifiedContentWebView::RustKit(view) = &*content else { return gtk::glib::ControlFlow::Continue };
         // A load in progress holds the engine and every other call finds it busy, so it is stepped first: until
         // it ends the page takes no input and reports no title, URL or finished load.
         view.step_load();
         // X11 input next: what the user did since the last turn reaches the page before its timers run.
-        view.pump_x11_input_filtered(&mut |delivery| (hooks.input_filter)(&view, delivery));
+        view.pump_x11_input_filtered(&mut |delivery| (hooks.input_filter)(view, delivery));
         let _ = view.process_events();
-        (hooks.on_turn)(&view);
-        crate::page_dialog::pump(&view, &window);
+        (hooks.on_turn)(view);
+        crate::page_dialog::pump(view, &window);
         for file in view.take_downloads() {
-            let _ = proxy.send_event(UserEvent::SaveFile(file, None));
+            let _ = proxy.send_event(UserEvent::SaveFile(file, view.page_tab()));
         }
+        for open in view.take_open_requests() {
+            info!(
+                url = %crate::page_url_for_log(&open.url),
+                opener = open.opener,
+                initiator = %open.initiator,
+                post = open.post.is_some(),
+                "Open tab requested"
+            );
+            if let Some(tab) = page_tabs::on_open_request(&views, &state, view, &open) {
+                let _ = proxy.send_event(UserEvent::SyncTabs);
+                let _ = proxy.send_event(UserEvent::SyncWorkspaces);
+                let _ = proxy.send_event(UserEvent::NavigateTab(tab.0, open.url, crate::NavInitiator::Page));
+            }
+        }
+        if let Some(script) = crate::page_close::turn(view, view.page_tab(), &state) {
+            let _ = proxy.send_event(UserEvent::EvaluateScript(script));
+        }
+        page_tabs::serve_internal_page_reads(view, &state);
 
         for body in view.take_ipc_messages() {
             ipc(&body);
@@ -152,34 +176,31 @@ pub fn install_pump(
             let _ = proxy.send_event(page_navigation_event(url));
         }
 
-        let updates = view.take_chrome_updates();
-        if let Some(url) = updates.url {
-            let _ = proxy.send_event(UserEvent::UpdateUrl(url.clone()));
-            let _ = proxy.send_event(UserEvent::UpdateActiveTabUrl(url));
-            let _ = proxy.send_event(UserEvent::NavigationStateChanged {
-                can_go_back: view.can_go_back(),
-                can_go_forward: view.can_go_forward(),
-            });
-        }
-        if let Some(title) = updates.title {
-            let _ = proxy.send_event(UserEvent::UpdateTitle(title));
-        }
-        if updates.started {
-            let _ = proxy.send_event(UserEvent::SetLoading(true));
-        }
-        if updates.loading == Some(false) {
-            let _ = proxy.send_event(UserEvent::SetLoading(false));
-            let _ = proxy.send_event(UserEvent::SyncShieldStats);
-            if !first_load_logged {
+        let per_tab = views.borrow().per_tab();
+        let own_tab = if per_tab { views.borrow().active_tab().map(|tab| tab.0) } else { view.page_tab() };
+        for event in page_update_events(view, own_tab) {
+            if !first_load_logged && matches!(event, UserEvent::SetLoading(false)) {
                 first_load_logged = true;
                 info!(since_view_created_ms = created.elapsed().as_millis() as u64, "RustKit content view: first load finished");
             }
-        }
-        if let Some(url) = updates.finished {
-            let _ = proxy.send_event(UserEvent::RecordVisit { url });
+            let _ = proxy.send_event(event);
         }
 
         view.render();
+        if per_tab {
+            let answered = views.borrow_mut().poll_finds();
+            if let Some(tab) = views.borrow().active_tab().filter(|tab| answered.contains(tab)) {
+                let _ = proxy.send_event(UserEvent::FindAnswered(tab.0));
+            }
+            // The tabs not shown keep their pages live.
+            let (now, inline) = (Instant::now(), !rustkit_engine::content_thread_enabled());
+            let background = views.borrow().background();
+            for (tab, content) in background {
+                if let UnifiedContentWebView::RustKit(view) = &*content {
+                    page_tabs::pump_background_tab(tab, view, inline, now, &views, &state, &proxy);
+                }
+            }
+        }
         gtk::glib::ControlFlow::Continue
     });
 }

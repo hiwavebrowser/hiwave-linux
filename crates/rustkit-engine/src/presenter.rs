@@ -1448,6 +1448,12 @@ impl WindowSurface {
         self.presenter.viewhost().focus_x11_window(window);
     }
 
+    /// Show this surface's window, or take it off the screen (a tab behind the one shown).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn set_shown(&self, shown: bool) {
+        let _ = self.presenter.viewhost().set_x11_shown(self.viewhost_id, shown);
+    }
+
     /// Raise this surface's window above its siblings (S2).
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn raise(&self) {

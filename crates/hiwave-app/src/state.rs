@@ -1692,7 +1692,7 @@ impl AppState {
     fn end_interrupted_downloads(&mut self) {
         for item in self.downloads.iter_mut().filter(|item| item.status == DownloadStatus::InProgress) {
             item.progress = None;
-            #[cfg(target_os = "macos")]
+            #[cfg(feature = "rustkit")]
             if item.path.as_ref().is_some_and(|path| rustkit_engine::download::remove_partial(path.as_ref())) {
                 item.status = DownloadStatus::Completed;
                 continue;

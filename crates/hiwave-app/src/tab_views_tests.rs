@@ -20,6 +20,8 @@ use crate::webview_rustkit::RustKitView;
 use crate::EVENT_LIMIT;
 use crate::UnifiedContentWebView;
 
+// Drives macOS's `handle_chrome_ipc`; on Linux that is a closure in `main`.
+#[cfg(target_os = "macos")]
 mod empty_workspace_tests;
 
 #[derive(Debug, Clone, Copy)]

@@ -4892,6 +4892,14 @@ impl Engine {
         self.viewhost().focus_x11_window(window);
     }
 
+    /// Linux: show view `id`'s window, or take it off the screen.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn set_x11_view_shown(&self, id: EngineViewId, shown: bool) {
+        if let Some(view) = self.views.get(&id) {
+            let _ = self.viewhost().set_x11_shown(view.viewhost_id, shown);
+        }
+    }
+
     /// Linux (S2): raise view `id` above its sibling windows.
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn raise_view(&self, id: EngineViewId) {

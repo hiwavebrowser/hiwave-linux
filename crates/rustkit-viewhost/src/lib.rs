@@ -665,6 +665,12 @@ impl ViewHost {
         }
     }
 
+    /// Show a view's window, or take it off the screen.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn set_x11_shown(&self, view_id: ViewId, shown: bool) -> Result<(), ViewHostError> {
+        self.x11()?.set_shown(view_id, shown)
+    }
+
     /// Raise a view above its siblings.
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn raise_view(&self, view_id: ViewId) -> Result<(), ViewHostError> {

@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use crate::content_webview_trait::ContentWebViewOps;
 use crate::{AppState, ChromeUi};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::{
     chrome_title, chrome_url, sync_shield_to_chrome, sync_tabs_to_chrome, sync_workspaces_to_chrome, tab_views, webview_rustkit,
     UserEvent,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use tracing::{error, info};
 
 /// The page loaded next is the active tab's, and so is its `sessionStorage`
@@ -30,7 +30,7 @@ pub(crate) fn claim_view(state: &Arc<Mutex<AppState>>, content: &impl ContentWeb
 
 /// `UserEvent::TabPageUpdate`: what `tab`'s page reported, in its tab and, when it is the
 /// active one, in the chrome.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn on_tab_page_update(state: &Arc<Mutex<AppState>>, chrome: &impl ChromeUi, tab: u64, updates: &webview_rustkit::ChromeUpdates) {
     let tab = hiwave_core::types::TabId(tab);
     let shown = state.lock().ok().and_then(|mut s| {
@@ -64,7 +64,7 @@ pub(crate) fn on_tab_page_update(state: &Arc<Mutex<AppState>>, chrome: &impl Chr
 
 /// The page still on screen is used while another is on its way: the bar shows its own
 /// address again. The load goes on.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn show_document_url(state: &Arc<Mutex<AppState>>, chrome: &impl ChromeUi, tab: Option<u64>) {
     let Some(tab) = tab.map(hiwave_core::types::TabId) else { return };
     let url = state.lock().ok().and_then(|mut s| {
@@ -79,7 +79,7 @@ pub(crate) fn show_document_url(state: &Arc<Mutex<AppState>>, chrome: &impl Chro
 
 /// Back, Forward or Reload as the event loop handles it; `step` starts the load and says whether
 /// it did. That load is not the one an address on its way was for. Whether it started.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn on_history_step(
     state: &Arc<Mutex<AppState>>,
     chrome: &impl ChromeUi,
@@ -94,7 +94,7 @@ pub(crate) fn on_history_step(
 }
 
 /// What the browser's own Back, Forward and Reload do, the buttons and the shortcuts.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum HistoryStep {
     Back,
@@ -117,7 +117,7 @@ pub(crate) fn bar_lets_go(chrome: &(impl ChromeUi + ?Sized)) {
 }
 
 /// A click on `view`, a page, a panel or the chrome itself, gives it the keyboard.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn click_takes_keyboard(view: &impl ContentWebViewOps, on_chrome: bool, chrome: &(impl ChromeUi + ?Sized)) {
     view.take_keyboard();
     if !on_chrome {
@@ -128,7 +128,7 @@ pub(crate) fn click_takes_keyboard(view: &impl ContentWebViewOps, on_chrome: boo
 /// The keyboard after the person's own `step`, as in Chrome 148: an open find bar closes, and the page has it. The
 /// address bar loses it to a Reload, but keeps it for Back and Forward, and for a Reload of the start page; only the
 /// chrome's page knows whether it has it, and answers `focus_page` when not ([`on_focus_page`]).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn keyboard_after_step(
     state: &Arc<Mutex<AppState>>,
     content: &impl ContentWebViewOps,
@@ -147,7 +147,7 @@ pub(crate) fn keyboard_after_step(
 
 /// `UserEvent::FocusPage`: the address bar did not have the keyboard, so the page takes it, unless the person has moved
 /// it since (`moves`, [`webview_rustkit::keyboard_moves`] when the chrome was asked).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn on_focus_page(content: &impl ContentWebViewOps, moves: u64) {
     if moves == webview_rustkit::keyboard_moves() {
         content.take_keyboard();
@@ -155,7 +155,7 @@ pub(crate) fn on_focus_page(content: &impl ContentWebViewOps, moves: u64) {
 }
 
 /// `UserEvent::GoBack`, `GoForward` and `Reload`: the step ([`on_history_step`]) and the keyboard after it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn on_step_event(
     state: &Arc<Mutex<AppState>>,
     chrome: &impl ChromeUi,
@@ -177,7 +177,7 @@ pub(crate) fn on_step_event(
 
 /// Whether `kind` is the user using the page: a press or a key, not the pointer passing or a
 /// key let go.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn uses_page(kind: &rustkit_viewhost::InputKind) -> bool {
     use rustkit_viewhost::{InputKind, PointerInput};
     match kind {
@@ -190,7 +190,7 @@ pub(crate) fn uses_page(kind: &rustkit_viewhost::InputKind) -> bool {
 /// The events for what `view`'s page reported since the last turn. `own_tab` is the tab the
 /// view shows: its URL and title go there, even if another tab is active by the time they
 /// are handled.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn page_update_events(view: &webview_rustkit::RustKitView, own_tab: Option<u64>) -> Vec<UserEvent> {
     use crate::webview::IWebContent as _;
     let updates = view.take_chrome_updates();

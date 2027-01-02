@@ -3043,6 +3043,11 @@ impl PageEndpoint {
         self.engine.focus_x11_window(window);
     }
 
+    /// Linux: show this endpoint's view window, or take it off the screen.
+    pub fn set_x11_shown(&self, shown: bool) {
+        self.engine.set_x11_view_shown(self.side.view, shown);
+    }
+
     /// Linux (S2): raise this endpoint's view window.
     pub fn raise_x11_view(&self) {
         self.engine.raise_view(self.side.view);

@@ -348,6 +348,21 @@ impl X11ViewHost {
         Ok(())
     }
 
+    /// Show a view's window, or take it off the screen: hidden it gets no input and is not drawn.
+    pub fn set_shown(&self, view_id: ViewId, shown: bool) -> Result<(), ViewHostError> {
+        let window = self.get_x11_window(view_id)?;
+        // SAFETY: the display is open as long as the host is, and the window is one of its views'.
+        unsafe {
+            if shown {
+                XMapWindow(self.display, window);
+            } else {
+                XUnmapWindow(self.display, window);
+            }
+            XFlush(self.display);
+        }
+        Ok(())
+    }
+
     /// Resize a view.
     pub fn resize_view(&self, view_id: ViewId, bounds: Bounds) -> Result<(), ViewHostError> {
         let views = self.views.read().unwrap();
