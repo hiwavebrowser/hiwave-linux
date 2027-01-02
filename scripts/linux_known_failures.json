@@ -490,8 +490,176 @@
       "reason": "S41: the Linux build has no media decoder (the test stops at \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here. macOS does not judge it on Ubuntu either (scripts/ci/ubuntu_not_judged.txt)."
     },
     {
-      "test": "sg_chrome148::promise::a_chain_may_be_as_long_as_memory_lets_it",
-      "reason": "S41: came in with macOS c47580a1b..784b4e29f. A chain of 100 nested promises is rejected with \"Maximum call stack size exceeded\" in a non-incremental debug build on Linux x86-64 (CARGO_INCREMENTAL=0, as the full run builds); the same build of the unmodified macOS tree fails the same way, and an incremental build of either passes. With the JIT off it is the same. Not yet reported upstream."
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_load_after_the_play_ends_it",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_load_between_the_source_and_the_play_keeps_the_play",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_pause_after_another_source_and_a_play_holds",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_play_before_there_is_a_source_waits_for_the_data",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_play_in_the_task_that_sets_the_source_waits_for_the_data",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_play_long_after_another_source_waits_for_the_data",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_play_on_an_open_empty_source_waits_for_the_data",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_source_taken_back_is_loaded_again",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_video_put_back_at_once_plays_and_later_stays_paused",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_video_that_leaves_after_a_load_and_a_play_stays_paused",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_video_that_leaves_after_another_source_and_a_play_stays_paused",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::a_video_that_leaves_with_its_source_taken_back_stays_paused",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::an_empty_element_given_a_source_and_played_in_one_task_plays",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::another_source_ends_the_first_play_and_the_second_waits",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_autoplay_tests::another_source_while_one_plays_goes_on_playing",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_frame_tests::a_seek_to_the_same_time_paints_the_frame_that_took_the_others_place",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_frame_tests::another_source_shows_its_own_picture_at_the_same_position",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_frame_tests::data_that_comes_later_is_shown_at_the_position",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_frame_tests::more_data_after_a_stop_at_its_end_keeps_the_frame_at_the_position",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_frame_tests::other_data_after_a_seek_in_the_shown_frame_leaves_it_shown",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_frame_tests::other_data_at_the_position_leaves_the_picture_shown",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_mse_play_tests::the_media_source_is_asked_only_after_a_change",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::a_first_source_outside_the_document_is_loaded",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::a_load_reads_as_nothing_loaded_at_once",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::a_new_duration_reads_at_once",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::a_new_source_ends_a_seek_a_play_the_end_and_an_error_at_once",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::a_new_source_reads_as_nothing_loaded_at_once",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::a_play_after_the_source_was_removed_plays_the_next",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::a_position_set_before_the_metadata_is_where_it_starts",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::a_source_set_in_a_listener_is_the_only_one_heard_of",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::a_source_that_is_removed_changes_nothing",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::a_video_of_another_document_is_loaded_in_the_page",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::an_empty_source_is_an_error",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::another_source_before_the_first_is_taken_ends_its_play",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_new_source_tests::loads_with_no_source_leave_nothing_behind",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_play_tests::a_load_a_play_and_a_removal_in_one_task_leave_it_paused",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_play_tests::a_position_that_moved_is_told_without_the_state",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_play_tests::a_removed_video_is_played_again_after_many_others",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_play_tests::a_seek_before_the_source_is_taken_back_and_a_removal_leave_it_paused",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_play_tests::a_source_taken_back_and_a_removal_leave_it_paused",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_play_tests::calls_that_wait_for_a_load_go_with_a_freed_element",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::media_play_tests::loads_with_no_source_do_not_wait",
+      "reason": "S42: came in with macOS 784b4e29f..b79292c8e. The Linux build has no media decoder (the test stops at needs_decoder, \"NO MEDIA DECODER IN THIS BUILD: canPlayType refuses video/mp4\"), so nothing about playback is measured here."
+    },
+    {
+      "test": "rustkit_engine::button_centre_tests::a_button_centres_its_content_as_in_chrome",
+      "reason": "S42: pinned on Chrome for macOS, one pixel apart in 10 of its cases, all with an inline box on a text line. Linux rounds a face's ascent and descent as Chrome on Linux does (blink_ascent_descent in rustkit-text/src/linux.rs: where the descent rounds down, one pixel goes from the ascent to the descent), so at 16 px the baseline is one pixel higher and so is the box on it. Chrome on Linux has not been asked for these cases."
     }
   ]
 }
