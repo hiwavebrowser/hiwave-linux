@@ -567,7 +567,11 @@ fn attach_cookie_profile(slot: &mut Option<hiwave_profile::CookieProfile>, data_
             {
                 hiwave_profile::CookieProfile::open(&jar, &dir, &hiwave_profile::KeychainKey)
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            {
+                hiwave_profile::CookieProfile::open(&jar, &dir, &hiwave_profile::SecretServiceKey)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 let _ = (&jar, &dir);
                 return None;
@@ -636,8 +640,9 @@ fn turn_off_cookie_profile(data_dir: &std::path::Path) -> Option<String> {
 /// thread. If `persist_cookies` is false (Settings toggle), skips attach and
 /// deletes any stored cookie file; if running under an unattended test/bench
 /// harness, leaves cookies memory-only without touching the Keychain or disk.
+/// Answers whether cookies the user wants kept stay in memory this run (no keyring, an unusable file).
 #[cfg(not(test))]
-pub(crate) fn init_cookie_profile(data_dir: &std::path::Path, persist_cookies: bool) {
+pub(crate) fn init_cookie_profile(data_dir: &std::path::Path, persist_cookies: bool) -> bool {
     let test_hooks = std::env::var("HIWAVE_TEST_HOOKS").ok();
     let test_sidebar = std::env::var("HIWAVE_TEST_SIDEBAR").ok();
     let _ = apply_site_storage(data_dir, persist_cookies);
@@ -645,13 +650,14 @@ pub(crate) fn init_cookie_profile(data_dir: &std::path::Path, persist_cookies: b
         if test_hooks.is_none() && test_sidebar.is_none() {
             let _ = turn_off_cookie_profile(data_dir);
         }
-        return;
+        return false;
     }
     if !attaches_cookie_profile(persist_cookies) {
-        return;
+        return false;
     }
     let mut slot = cookie_profile_slot().lock().unwrap_or_else(|e| e.into_inner());
-    let _ = attach_cookie_profile(&mut slot, data_dir);
+    // One that another HiWave has is waited for (`when_cookies_are_ready`), which tells the person itself.
+    attach_cookie_profile(&mut slot, data_dir).is_some() && cookie_wait().stop.is_none()
 }
 
 /// Apply a runtime change to the Settings `persist_cookies` toggle: turning it
@@ -771,7 +777,9 @@ fn content_cookie_jar() -> Arc<rustkit_net::CookieJar> {
 }
 
 #[cfg(test)]
-pub(crate) fn init_cookie_profile(_data_dir: &std::path::Path, _persist_cookies: bool) {}
+pub(crate) fn init_cookie_profile(_data_dir: &std::path::Path, _persist_cookies: bool) -> bool {
+    false
+}
 
 #[cfg(test)]
 pub(crate) fn set_cookie_persistence_enabled(_data_dir: &std::path::Path, _persist_cookies: bool) -> Option<String> {

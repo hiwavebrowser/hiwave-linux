@@ -6499,12 +6499,14 @@
             },
 
             // Another HiWave has the saved cookies ('held'), or let go of them after that was shown
-            // ('free').
+            // ('free'), or there is no keyring for their key ('memory').
             showCookieNotice: function(what) {
                 const bar = document.getElementById('cookieNotice');
-                if (!bar || (what !== 'held' && what !== 'free')) return;
+                if (!bar || !['held', 'free', 'memory'].includes(what)) return;
                 document.getElementById('cookieNoticeText').textContent = what === 'held'
                     ? 'Another HiWave window has your saved cookies. You may look signed out here, and new sign-ins are not saved until it closes.'
+                    : what === 'memory'
+                    ? 'Your cookies cannot be saved: no keyring is open for their key. Sign-ins end when HiWave closes.'
                     : 'Your saved cookies are back. Reload a page to be signed in there.';
                 if (bar.classList.contains('hidden')) {
                     bar.classList.remove('hidden');

@@ -108,7 +108,8 @@ jobs:
     # `Collect metrics` (cargo build --workspace + the serial cargo test --workspace). Windows needed 150 then
     # 210 for the same shape. The phase times printed by the collector say where the time goes; shrinking the
     # engine suite (T41) is the real fix and this is lowered when it lands.
-    timeout-minutes: 150
+    # 180: the run took 135 minutes at S42, and was cancelled at 150 on a slower machine.
+    timeout-minutes: 180
     permissions:
       contents: write
 

@@ -7,7 +7,7 @@
 //!   the jar reports persistent cookies only, and a session cookie that
 //!   replaces one is a removal ([`rustkit_http::CookieChange`]).
 //! - Each value is AES-256-GCM encrypted under a key from a [`KeySource`]
-//!   (the login Keychain in the app), with the cookie's key as associated
+//!   (the login Keychain in the app, on Linux the user's keyring), with the cookie's key as associated
 //!   data. With no key nothing is written at all: no plaintext fallback.
 //! - A writer thread commits the jar's changes in one transaction within
 //!   [`BATCH_WINDOW`], sweeps expired rows hourly, and [`CookieProfile::flush`]
@@ -51,6 +51,11 @@ impl KeySource for FixedKey {
         Ok(self.0)
     }
 }
+
+#[cfg(target_os = "linux")]
+mod keyring;
+#[cfg(target_os = "linux")]
+pub use keyring::SecretServiceKey;
 
 /// The key kept in the login Keychain as a generic password (service
 /// "HiWave Safe Storage"), made on first use: 32 random bytes.
