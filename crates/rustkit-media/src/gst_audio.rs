@@ -11,7 +11,7 @@ use gstreamer::prelude::*;
 use gstreamer_app::{AppSink, AppSrc, AppSrcCallbacks, AppStreamType};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
 /// The sampling frequencies an AudioSpecificConfig indexes (ISO 14496-3 1.6.3.4).
 const RATES: [i32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
@@ -231,7 +231,7 @@ impl Output {
                 .need_data(move |_, _| {
                     if let Some(output) = needs.upgrade() {
                         output.hungry.store(true, Ordering::Release);
-                        output.give(&mut lock(&output.waiting));
+                        output.feed();
                     }
                 })
                 .enough_data(move |_| {
@@ -256,19 +256,43 @@ impl Output {
         anchor.time + f64::from(anchor.rate) * since.nseconds() as f64 / 1e9
     }
 
-    /// Give the output what is next, while it has room. With the lock held: sound goes in order.
-    fn give(&self, waiting: &mut Waiting) {
+    /// What changes the queue or the clock goes through here.
+    fn change<R>(&self, change: impl FnOnce(&mut Waiting) -> R) -> R {
+        let changed = change(&mut lock(&self.waiting));
+        self.feed();
+        changed
+    }
+
+    /// Give the output sound while it has room. It asks for some on its own thread, which a flush waits for: that thread
+    /// never waits for the lock. Whoever has it feeds the output when done.
+    fn feed(&self) {
+        while self.hungry.load(Ordering::Acquire) {
+            let mut waiting = match self.waiting.try_lock() {
+                Ok(waiting) => waiting,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            if !self.give(&mut waiting) {
+                return;
+            }
+        }
+    }
+
+    /// Give the output what is next, while it has room. With the lock held: sound goes in order. False: nothing was left
+    /// to give.
+    fn give(&self, waiting: &mut Waiting) -> bool {
         while waiting.anchor.rate > 0.0 && self.hungry.load(Ordering::Acquire) {
-            let Some(pcm) = waiting.sound.get(waiting.given) else { return };
+            let Some(pcm) = waiting.sound.get(waiting.given) else { return false };
             waiting.given += 1;
             if pcm.end <= waiting.anchor.time {
                 continue;
             }
             let sample = gst::Sample::builder().buffer(&pcm.buffer).caps(&pcm.caps).segment(&waiting.segment).build();
             if self.source.push_sample(&sample).is_err() {
-                return;
+                return false;
             }
         }
+        waiting.anchor.rate > 0.0
     }
 
     /// Silence, and the clock at `time`, running at `rate`.
@@ -292,20 +316,20 @@ impl Output {
             segment.set_base(now);
             waiting.segment = segment;
             self.hungry.store(true, Ordering::Release);
-            self.give(waiting);
         }
     }
 
     fn stand(&self) {
-        let mut waiting = lock(&self.waiting);
-        let time = self.time(&waiting.anchor);
-        self.set(&mut waiting, 0.0, time);
+        self.change(|waiting| {
+            let time = self.time(&waiting.anchor);
+            self.set(waiting, 0.0, time);
+        });
     }
 }
 
 impl Clock for Output {
     fn run(&self, rate: f32, time: f64) {
-        self.set(&mut lock(&self.waiting), rate.max(0.0), time);
+        self.change(|waiting| self.set(waiting, rate.max(0.0), time));
     }
 
     fn stop(&self) {
@@ -395,9 +419,10 @@ impl AacOutput {
 
     /// A seek: pauses at `time` and drops everything queued; the caller enqueues the frames from `time` on.
     pub fn seek(&self, time: f64) {
-        let mut waiting = lock(&self.output.waiting);
-        waiting.sound.clear();
-        self.output.set(&mut waiting, 0.0, time);
+        self.output.change(|waiting| {
+            waiting.sound.clear();
+            self.output.set(waiting, 0.0, time);
+        });
     }
 
     /// The output plays what it was given (not failed, not idle).
@@ -430,9 +455,7 @@ impl AacOutput {
                 for frame in batch {
                     sound.extend(decoder.decode(frame)?);
                 }
-                let mut waiting = lock(&self.output.waiting);
-                waiting.sound.extend(sound);
-                self.output.give(&mut waiting);
+                self.output.change(|waiting| waiting.sound.extend(sound));
                 queued(first.pts, end);
             }
             frames = rest;
@@ -443,13 +466,14 @@ impl AacOutput {
     /// Takes back what is queued from `time` on, the start of a buffer; what is before plays on. Refused where the
     /// output was given it already.
     pub fn cut_from(&self, time: f64) -> Cut {
-        let mut waiting = lock(&self.output.waiting);
-        let at = waiting.sound.iter().position(|pcm| pcm.start >= time - 1e-3).unwrap_or(waiting.sound.len());
-        let gone = at >= waiting.given;
-        if gone {
-            waiting.sound.truncate(at);
-        }
-        Cut(gone)
+        Cut(self.output.change(|waiting| {
+            let at = waiting.sound.iter().position(|pcm| pcm.start >= time - 1e-3).unwrap_or(waiting.sound.len());
+            let gone = at >= waiting.given;
+            if gone {
+                waiting.sound.truncate(at);
+            }
+            gone
+        }))
     }
 }
 
