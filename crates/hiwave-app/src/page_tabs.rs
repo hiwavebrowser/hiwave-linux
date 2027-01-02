@@ -9,7 +9,7 @@ use wry::Rect;
 
 use crate::address_bar::{self, claim_view};
 use crate::chrome_ui::{ChromeUi, ChromeView};
-use crate::content_webview_trait::ContentWebViewOps as _;
+use crate::content_webview_trait::ContentWebViewOps;
 use crate::webview::IWebContent as _;
 use crate::webview_rustkit::{ContentShield, RustKitView};
 use crate::{
@@ -27,15 +27,20 @@ pub(crate) fn note_content_rect(rect: Rect) {
     LAST_CONTENT_RECT.with(|r| r.set(Some(rect)));
 }
 
-fn load_new_tab(content: &RustKitView) {
-    let _ = content.load_html(ABOUT_HTML);
+/// The start page, which is the About page here.
+pub(crate) fn about_html() -> &'static str {
+    ABOUT_HTML
 }
 
-fn load_about_page(content: &RustKitView) {
-    let _ = content.load_html(ABOUT_HTML);
+fn load_new_tab(content: &impl ContentWebViewOps) {
+    let _ = content.load_html(about_html());
 }
 
-fn load_report_page(content: &RustKitView) {
+fn load_about_page(content: &impl ContentWebViewOps) {
+    let _ = content.load_html(about_html());
+}
+
+pub(crate) fn load_report_page(content: &impl ContentWebViewOps) {
     let _ = content.load_internal_page(&crate::report_page_html());
 }
 
@@ -137,7 +142,7 @@ pub(crate) fn navigate_content(
     url: String,
     initiator: NavInitiator,
     state: &Arc<Mutex<AppState>>,
-    content: &RustKitView,
+    content: &impl ContentWebViewOps,
     chrome: &impl ChromeUi,
 ) -> NavOutcome {
     if matches!(initiator, NavInitiator::Page | NavInitiator::OtherApp) && is_internal_page_url(&url) {
@@ -243,7 +248,7 @@ pub(crate) fn on_navigate(
     url: String,
     initiator: NavInitiator,
     state: &Arc<Mutex<AppState>>,
-    content: &RustKitView,
+    content: &impl ContentWebViewOps,
     chrome: &impl ChromeUi,
 ) -> NavOutcome {
     // Bound first: an `if let` scrutinee's `Ref` lives through its block, and `borrow_mut` in
@@ -267,7 +272,7 @@ pub(crate) fn on_navigate_event(
     url: String,
     initiator: NavInitiator,
     state: &Arc<Mutex<AppState>>,
-    content: &RustKitView,
+    content: &impl ContentWebViewOps,
     chrome: &impl ChromeUi,
 ) {
     let to_page = initiator == NavInitiator::Browser && !is_new_tab_url(&url);
@@ -284,7 +289,7 @@ pub(crate) fn on_navigate_tab(
     url: String,
     initiator: NavInitiator,
     state: &Arc<Mutex<AppState>>,
-    content: &RustKitView,
+    content: &impl ContentWebViewOps,
     chrome: &impl ChromeUi,
 ) -> Option<NavOutcome> {
     if !tab_is_shown(state, tab) {
@@ -307,7 +312,7 @@ pub(crate) fn tab_is_shown(state: &Arc<Mutex<AppState>>, tab: u64) -> bool {
 pub(crate) fn on_show_selected_tab(
     views: &std::cell::RefCell<tab_views::TabViews>,
     state: &Arc<Mutex<AppState>>,
-    content: &RustKitView,
+    content: &UnifiedContentWebView,
     chrome: &impl ChromeUi,
     id: u64,
 ) {
@@ -333,7 +338,7 @@ pub(crate) fn on_show_selected_tab(
 
 pub(crate) fn show_selected_tab_view(
     state: &Arc<Mutex<AppState>>,
-    content: &RustKitView,
+    content: &impl ContentWebViewOps,
     chrome: &impl ChromeUi,
     id: u64,
     live: impl FnOnce(&str) -> bool,
@@ -363,7 +368,8 @@ pub(crate) fn show_selected_tab_view(
 /// MULTI-VIEW-TABS: the chrome for a tab shown with its live view (no
 /// load): its address, title and back/forward state, as a load would have
 /// left them.
-pub(crate) fn show_live_tab(url: &str, state: &Arc<Mutex<AppState>>, view: &RustKitView, chrome: &impl ChromeUi) {
+pub(crate) fn show_live_tab(url: &str, state: &Arc<Mutex<AppState>>, content: &UnifiedContentWebView, chrome: &impl ChromeUi) {
+    let UnifiedContentWebView::RustKit(view) = content else { return };
     let shown = if url == NEW_TAB_URL { "" } else { url };
     info!(url = %crate::page_url_for_log(url), "Showing the tab's live view (no reload)");
     chrome_url(chrome, shown);
@@ -383,7 +389,7 @@ pub(crate) fn show_live_tab(url: &str, state: &Arc<Mutex<AppState>>, view: &Rust
 pub(crate) fn on_new_tab(
     views: &std::cell::RefCell<tab_views::TabViews>,
     state: &Arc<Mutex<AppState>>,
-    content: &RustKitView,
+    content: &impl ContentWebViewOps,
     chrome: &impl ChromeUi,
 ) {
     // Bound first: an `if let` scrutinee's `Ref` lives through its block, and `borrow_mut` in
@@ -400,7 +406,7 @@ pub(crate) fn on_new_tab(
 /// that has the keyboard, as Chrome focuses the new tab's omnibox. Without
 /// the keyboard, a URL typed after Cmd+T went to the start page when the
 /// page had held the keyboard, and nothing loaded (NEWTAB-URL-NO-LOAD).
-pub(crate) fn open_new_tab_page(state: &Arc<Mutex<AppState>>, content: &RustKitView, chrome: &impl ChromeUi) {
+pub(crate) fn open_new_tab_page(state: &Arc<Mutex<AppState>>, content: &impl ContentWebViewOps, chrome: &impl ChromeUi) {
     info!("New tab - navigating to start page");
     claim_view(state, content);
     load_new_tab(content);
@@ -605,4 +611,12 @@ pub(crate) fn build_tab_view(
             None
         }
     }
+}
+
+/// OPEN-URL: a link from another app as a new, active tab, the way `open_page_tab` opens a page's
+/// `window.open`; only what `external_urls::accepted` keeps (no `about:blank`). The tab made, if one was.
+#[cfg(test)]
+pub(crate) fn open_external_url(state: &Arc<Mutex<AppState>>, url: &str) -> Option<hiwave_core::types::TabId> {
+    let url = external_urls::accepted([url]).pop_front()?;
+    open_page_tab(state, &url)
 }

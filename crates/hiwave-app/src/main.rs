@@ -102,6 +102,23 @@ mod tab_views;
 mod context_menu_tests;
 #[cfg(all(test, target_os = "linux", feature = "rustkit"))]
 mod page_ids_tests;
+// macOS's tests of the tabs, which find what they test in the crate's root.
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+mod tab_views_tests;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+mod internal_nav_tests;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+mod report_page_tests;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+mod blank_data_nav_tests;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+mod downloads_tests;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+#[allow(dead_code)]
+mod tab_close_lifecycle;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+#[allow(unused_imports)]
+use page_tabs::*;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
 mod rustkit_content;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
@@ -3188,8 +3205,8 @@ fn main() {
                     }
                     UserEvent::ShowSelectedTab(id) => {
                         #[cfg(feature = "rustkit")]
-                        if let (Some(views), UnifiedContentWebView::RustKit(view)) = (&tab_views, &content_for_events) {
-                            page_tabs::on_show_selected_tab(views, &state_for_events, view, &chrome_for_events, id);
+                        if let Some(views) = &tab_views {
+                            page_tabs::on_show_selected_tab(views, &state_for_events, &content_for_events, &chrome_for_events, id);
                             return;
                         }
                         // An intervening shortcut or close may already have selected another tab.
