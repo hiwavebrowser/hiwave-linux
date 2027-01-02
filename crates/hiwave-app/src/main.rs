@@ -64,6 +64,8 @@ mod crash_reports;
 mod disk_writer;
 #[cfg(unix)]
 mod log_file;
+#[cfg(not(feature = "native-linux"))]
+mod window_stall;
 mod import;
 mod state;
 
@@ -323,6 +325,8 @@ enum UserEvent {
     SaveFile(rustkit_engine::PageDownload, Option<u64>),
     #[cfg(feature = "rustkit")]
     Download { event: rustkit_engine::download::DownloadEvent, tab: Option<hiwave_core::types::TabId>, by_user: bool },
+    /// The window thread answers the stall meter (window_stall.rs, off by default).
+    WindowThreadPing,
     SyncShieldStats,
     FindInPage {
         query: String,
@@ -2930,6 +2934,11 @@ fn main() {
     let _chrome_ready_flag_for_events = Arc::clone(&chrome_ready_flag);
     let focus_state_for_events = Arc::clone(&state);
 
+    let stall_log = window_stall::enabled().then(|| {
+        let ping_proxy = proxy.clone();
+        window_stall::start(move || ping_proxy.send_event(UserEvent::WindowThreadPing).is_ok())
+    });
+
     // Trigger initial state sync
     let init_proxy = proxy.clone();
     std::thread::spawn(move || {
@@ -3318,6 +3327,11 @@ fn main() {
                     }
                     UserEvent::SyncShelf(scope) => {
                         sync_shelf_to_chrome(&state_for_events, &chrome_for_events, scope);
+                    }
+                    UserEvent::WindowThreadPing => {
+                        if let Some((answered, clock)) = stall_log.as_ref() {
+                            answered.now(clock);
+                        }
                     }
                     UserEvent::SyncBlocklist => {
                         sync_blocklist_to_chrome(&state_for_events, &chrome_for_events);
