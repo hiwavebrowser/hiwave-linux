@@ -1,8 +1,10 @@
 //! `Object` and `Object.prototype`.
 use crate::iterator::Iteration;
-use crate::message::{complain, complain_after, key_text, nearest_in, refuse, register, wrong_value};
+use crate::message::{complain, complain_after, key_text, nearest_in, refuse, register, unworded, wrong_value};
 use crate::{built, constructor, create_from, is_absent, kept, link, members, Out};
-use sg_vm::{intrinsic, names, Args, Attrs, Class, ErrorKind, Halt, Key, Kind, Local, Property, Refusal, Scope, Store, Word};
+use sg_vm::{
+    intrinsic, names, Args, Attrs, Class, ErrorKind, Halt, Key, Kind, Local, Property, Refusal, Scope, Store, Word, DESCRIPTOR_FIELDS,
+};
 
 pub(crate) fn install<S: Store>(outer: &Scope<'_, S>) -> Result<(), Halt> {
     let cx = outer.child();
@@ -117,30 +119,12 @@ pub(crate) fn to_descriptor<'s, S: Store>(cx: &'s Scope<'_, S>, object: Local<'s
         return Err(complain(cx, "Property description must be an object: ", object, ""));
     }
     let store = cx.store();
-    if let Some(plain) = cx.fast_plain_descriptor(object)? {
-        let enumerable = plain.enumerable.map(|v| cx.to_boolean(v));
-        let configurable = plain.configurable.map(|v| cx.to_boolean(v));
-        let value = plain.value;
-        let writable = plain.writable.map(|v| cx.to_boolean(v));
-        let getter = plain.getter;
-        let setter = plain.setter;
-        if let Some(g) = getter {
-            if !cx.is_undefined(g) && !cx.is_callable(g) {
-                return Err(complain(cx, "Getter must be a function: ", g, ""));
-            }
-        }
-        if let Some(s) = setter {
-            if !cx.is_undefined(s) && !cx.is_callable(s) {
-                return Err(complain(cx, "Setter must be a function: ", s, ""));
-            }
-        }
-        if (getter.is_some() || setter.is_some()) && (value.is_some() || writable.is_some()) {
-            return Err(complain(cx, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, ", object, ""));
-        }
-        return Ok(Property { value, getter, setter, writable, enumerable, configurable });
-    }
     let ordinary = cx.class(object) == Class::Ordinary;
+    let plain = cx.descriptor_fields(object)?;
     let field = |key: Key| -> Result<Option<Local<'s>>, Halt> {
+        if let Some(fields) = &plain {
+            return Ok(DESCRIPTOR_FIELDS.iter().position(|&field| field == key).and_then(|place| fields[place]));
+        }
         if ordinary {
             let o = cx.peek(object);
             if let Some((attrs, val, _)) = cx.own(object, key)? {
@@ -223,7 +207,7 @@ fn define_or_throw<S: Store>(cx: &Scope<'_, S>, object: Local, key: Key, propert
             return Err(element_stays(cx, "", object));
         }
         if property.writable == Some(false) {
-            return Err(refuse(cx, ErrorKind::Type, None));
+            return Err(unworded(cx, ErrorKind::Type, "Cannot redefine property: length"));
         }
     }
     Err(match refusal {
@@ -254,7 +238,7 @@ pub(crate) fn about_key<S: Store>(cx: &Scope<'_, S>, before: &str, key: Key, aft
         Err(halt) => return halt,
     }
     text.extend(after.encode_utf16());
-    refuse(cx, ErrorKind::Type, Some(&text))
+    refuse(cx, ErrorKind::Type, &text)
 }
 
 /// Throws the `TypeError` for an array that could not be made as short as asked: its last element cannot be deleted.
@@ -325,7 +309,6 @@ fn define_all<'s, S: Store>(cx: &'s Scope<'_, S>, object: Local, properties: Loc
 
 fn assign<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s> {
     let to = cx.to_object(args.get(0))?;
-    let mut plain_props: Vec<(Key, u32)> = Vec::new();
     for i in 1..args.len() {
         let source = args.get(i);
         if cx.is_nullish(source) {
@@ -333,46 +316,29 @@ fn assign<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s> {
         }
         let scope = cx.child();
         let from = scope.to_object(source)?;
-        plain_props.clear();
-        if let Some(saved_shape) = scope.fast_plain_data_props(from, &mut plain_props) {
-            for &(key, encoded_slot) in &plain_props {
-                let each = scope.child();
-                each.charge(1)?;
-                let v = if each.fast_shape_bits(from) == saved_shape {
-                    match each.fast_read_slot(from, encoded_slot)? {
-                        Some(v) => v,
-                        None => {
-                            let Some((attrs, value, _)) = each.own(from, key)? else { continue };
-                            if !attrs.enumerable() {
-                                continue;
-                            }
-                            own_value(&each, from, key, attrs, value)?
-                        }
-                    }
-                } else {
-                    let Some((attrs, value, _)) = each.own(from, key)? else { continue };
-                    if !attrs.enumerable() {
-                        continue;
-                    }
-                    own_value(&each, from, key, attrs, value)?
-                };
-                let length = key == names::LENGTH && is_length(&each, to, key)? && is_writable(&each, to, key)?;
-                if !each.set_as(to, key, v, to)? {
-                    return Err(refused_assignment(&each, to, key, length));
-                }
-            }
-            continue;
-        }
-        for key in scope.own_keys(from)? {
+        let listing = scope.listing(from, sg_vm::Listed::Copy);
+        let keys = match &listing {
+            Some(listing) => listing.keys().collect(),
+            None => scope.own_keys(from)?,
+        };
+        for (place, key) in keys.into_iter().enumerate() {
             let each = scope.child();
             each.charge(1)?;
-            let Some((attrs, value, _)) = each.own(from, key)? else { continue };
-            if attrs.enumerable() {
-                let v = own_value(&each, from, key, attrs, value)?;
-                let length = key == names::LENGTH && is_length(&each, to, key)? && is_writable(&each, to, key)?;
-                if !each.set_as(to, key, v, to)? {
-                    return Err(refused_assignment(&each, to, key, length));
-                }
+            // A setter of `to` may have changed `from` since it was listed: then it is asked, as one is that cannot be.
+            let listed = match &listing {
+                Some(listing) => each.listed(from, listing, place)?,
+                None => None,
+            };
+            let v = match listed {
+                Some(v) => v,
+                None => match each.own(from, key)? {
+                    Some((attrs, value, _)) if attrs.enumerable() => own_value(&each, from, key, attrs, value)?,
+                    _ => continue,
+                },
+            };
+            let length = is_length(&each, to, key)? && is_writable(&each, to, key)?;
+            if !each.set_as(to, key, v, to)? {
+                return Err(refused_assignment(&each, to, key, length));
             }
         }
     }
@@ -428,21 +394,16 @@ fn own_value<'s, S: Store>(cx: &'s Scope<'_, S>, object: Local, key: Key, attrs:
 /// `EnumerableOwnProperties`.
 fn enumerable_own<'s, S: Store>(cx: &'s Scope<'_, S>, value: Local<'s>, listed: Listed) -> Out<'s> {
     let object = cx.to_object(value)?;
+    let (names, values) = (sg_vm::Listed::Names, sg_vm::Listed::Values);
     match listed {
         Listed::Keys => {
-            if let Some((arr, count)) = cx.fast_own_enum_keys_array(object)? {
-                if count > 0 {
-                    cx.charge(count as u32)?;
-                }
-                return Ok(arr);
+            if let Some(listing) = cx.listing(object, names) {
+                return cx.array_of_names(&listing);
             }
         }
         Listed::Values => {
-            if let Some((arr, count)) = cx.fast_own_enum_values_array(object)? {
-                if count > 0 {
-                    cx.charge(count as u32)?;
-                }
-                return Ok(arr);
+            if let Some(listing) = cx.listing(object, values) {
+                return cx.array_of_values(object, &listing);
             }
         }
         Listed::Entries => {}

@@ -24,6 +24,7 @@ use std::sync::Arc;
 mod eval;
 mod ic;
 mod jit_host;
+mod keyed_ways;
 mod module;
 mod noted;
 mod origin;
@@ -32,10 +33,10 @@ mod template;
 mod trace;
 mod with;
 use realm::sync_realm;
-pub use module::ModuleId;
+pub use module::{LoadedModule, ModuleId};
 pub use origin::{ScriptOrigin, ThrowFrame, ThrowSite};
-pub(crate) use origin::ActiveCall;
-pub(crate) use trace::{Bridge, CompiledCall, Site, Trace, Walk};
+pub(crate) use origin::{ActiveCall, OriginGuard};
+pub(crate) use trace::{Bridge, Site, Step};
 
 /// Back-edges and calls between two looks at the interrupt word.
 pub const FUEL: u32 = 4096;
@@ -73,13 +74,6 @@ pub struct Counts {
     pub units: u64,
     pub calls: u64,
     pub ops: Vec<u64>,
-}
-
-/// Counts of generic slow-path element dispatches (`get_elem_slow` / `set_elem_slow`) across interpreter and JIT.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ElemDispatchCounts {
-    pub get_elem_slow: u64,
-    pub set_elem_slow: u64,
 }
 
 /// Back-edges / calls before a function tiers up to the ARM64 JIT.
@@ -184,6 +178,12 @@ impl GoingOn {
 /// How often a script that is being stopped may refuel in its `finally` blocks.
 const STOP_GRACE: u32 = 64;
 
+/// A stop's allowance, shared by every run of the VM while the stop stands: a refuel costs [`STOP_REFUEL`] of these
+/// units, a run that begins or an interrupt a `finally` block takes costs one. So the blocks get the work they got
+/// before (`STOP_GRACE` refuels) or some hundreds of short calls, and a loop of either kind ends.
+const STOP_UNITS: u32 = STOP_GRACE * STOP_REFUEL;
+const STOP_REFUEL: u32 = 16;
+
 pub(super) struct Frame<'a> {
     pub(super) remaining: u64,
     pub(super) at: &'a Loaded,
@@ -212,7 +212,7 @@ impl Drop for StackGuard<'_> {
 }
 
 /// Captures a stack trace on a VM-created `Error` at the throw site (`Vm::set_error_capture`).
-pub type ErrorCapture<S> = for<'v> fn(&Scope<'v, S>, Local<'_>, Option<&Args<'_>>) -> Result<(), Halt>;
+pub type ErrorCapture<S> = for<'v> fn(&Scope<'v, S>, Local<'_>) -> Result<(), Halt>;
 
 /// A function in native code. The arguments are the registers of the call window, so they are rooted; everything it
 /// makes is rooted in `scope`, which ends when it returns.
@@ -229,12 +229,21 @@ struct Native<S: Store> {
 
 pub struct Vm<S: Store> {
     pub store: S,
+    #[cfg(debug_assertions)]
+    pub(crate) owner: u64,
     /// What the program printed.
     output: RefCell<Vec<String>>,
     units: Cell<u64>,
     calls: Cell<u64>,
     ops: Box<[Cell<u64>]>,
     counting: Cell<bool>,
+    /// What is left of a stop's allowance, in units ([`STOP_UNITS`]), once a run has begun to unwind for a stop: one amount for
+    /// every run of this VM until the stop is withdrawn, so a run started from a `finally` block draws on it too.
+    /// `None` while no stop is being unwound.
+    stop_left: Cell<Option<u32>>,
+    /// Whether the embedder's own code (an origin with no `withheld`) is kept from `Function.prototype.caller` and
+    /// `.arguments`: see [`Vm::set_host_code_private`].
+    host_code_private: Cell<bool>,
     natives: RefCell<Vec<Native<S>>>,
     functions: Functions,
     interrupt: Option<(Arc<AtomicU64>, u64)>,
@@ -247,6 +256,8 @@ pub struct Vm<S: Store> {
     pub(crate) scopes: Cell<u32>,
     /// How many private names classes have been given.
     pub(crate) private_names: Cell<u32>,
+    /// What the hotness of a function starts from.
+    jit_head_start: Cell<u32>,
     jit_helper_calls: Cell<u64>,
     jit_windows: Cell<u64>,
     /// The compiled frames whose helpers run now.
@@ -290,12 +301,11 @@ pub struct Vm<S: Store> {
     /// IDs of `Loaded` functions whose `ic` currently holds at least one entry, so
     /// `clear_all_ics` only clears populated functions instead of scanning all loaded code.
     populated_ics: RefCell<Vec<u32>>,
+    /// What `o[k]` with a string key found, by shape and atom, for every place at once.
+    keyed_ways: keyed_ways::KeyedWays,
     /// Per-realm tagged template object indices in `intrinsic::TEMPLATES`, keyed by
     /// `(realm_id, loaded_id, template_place)` so shared `Loaded` functions stay realm-isolated.
     pub(crate) templates: RefCell<std::collections::HashMap<(u32, u32, usize), u32>>,
-    /// Generic element slow-path dispatch counters (`get_elem_slow` / `set_elem_slow`).
-    pub(crate) get_elem_slow_count: Cell<u64>,
-    pub(crate) set_elem_slow_count: Cell<u64>,
 }
 
 impl<S: Store> Vm<S> {
@@ -303,11 +313,15 @@ impl<S: Store> Vm<S> {
     pub fn new(store: S) -> Result<Self, OutOfMemory> {
         let vm = Vm {
             store,
+            #[cfg(debug_assertions)]
+            owner: crate::embed::next_owner(),
             output: RefCell::new(Vec::new()),
             units: Cell::new(0),
             calls: Cell::new(0),
             ops: (0..Op::NAMES.len()).map(|_| Cell::new(0)).collect(),
             counting: Cell::new(false),
+            stop_left: Cell::new(None),
+            host_code_private: Cell::new(false),
             natives: RefCell::new(Vec::new()),
             functions: Functions::new(),
             interrupt: None,
@@ -316,6 +330,7 @@ impl<S: Store> Vm<S> {
             joined: Cell::default(),
             scopes: Cell::new(0),
             private_names: Cell::new(0),
+            jit_head_start: Cell::new(0),
             jit_helper_calls: Cell::new(0),
             jit_windows: Cell::new(0),
             jit_frames: sg_jit::LiveFrames::default(),
@@ -345,9 +360,8 @@ impl<S: Store> Vm<S> {
             jit_enabled: Cell::new(sg_jit::jit_enabled_by_env()),
             ic_epoch: Cell::new(0),
             populated_ics: RefCell::new(Vec::new()),
+            keyed_ways: keyed_ways::KeyedWays::new(),
             templates: RefCell::new(std::collections::HashMap::new()),
-            get_elem_slow_count: Cell::new(0),
-            set_elem_slow_count: Cell::new(0),
         };
         vm.init_realm(0, true).map_err(|_| OutOfMemory)?;
         Ok(vm)
@@ -356,20 +370,6 @@ impl<S: Store> Vm<S> {
     /// Stops the program soon after `word` holds `turn` or `u64::MAX`. The same protocol as the Boa fork's.
     pub fn set_interrupt(&mut self, word: Arc<AtomicU64>, turn: u64) {
         self.interrupt = Some((word, turn));
-    }
-
-    /// Returns counts of generic element slow-path dispatches (`get_elem_slow` / `set_elem_slow`).
-    pub fn elem_dispatch_counts(&self) -> ElemDispatchCounts {
-        ElemDispatchCounts {
-            get_elem_slow: self.get_elem_slow_count.get(),
-            set_elem_slow: self.set_elem_slow_count.get(),
-        }
-    }
-
-    /// Resets generic element slow-path dispatch counters to zero.
-    pub fn reset_elem_dispatch_counts(&self) {
-        self.get_elem_slow_count.set(0);
-        self.set_elem_slow_count.set(0);
     }
 
     /// Remove the old view's interrupt word, including a pending stop-all.
@@ -469,9 +469,11 @@ impl<S: Store> Vm<S> {
         }
         let name = self.store.intern(&utf16(&f.name))?;
         self.store.pin_atom(name);
-        let feedback = (0..f.feedback).map(|_| Cell::new(0)).collect();
+        // One more where the function has places past its last slot: what they have seen, all in one.
+        let shared = usize::from(f.feedback == sg_bytecode::SHARED_FEEDBACK);
+        let feedback = (0..usize::from(f.feedback) + shared).map(|_| Cell::new(0)).collect();
         let nested = f.functions.iter().map(|g| self.add(g, origin)).collect::<Result<Vec<_>, _>>()?;
-        self.functions.push(Loaded { f: f.clone(), nested, consts, feedback, ic: OnceCell::new(), call_ic: OnceCell::new(), compiled: OnceCell::new(), ic_populated: Cell::new(false), ic_epoch: Cell::new(self.store.shape_epoch()), hotness: Cell::new(0), name, origin: origin.clone(), id: 0 })
+        self.functions.push(Loaded { f: f.clone(), nested, consts, feedback, ic: OnceCell::new(), call_ic: OnceCell::new(), compiled: OnceCell::new(), ic_populated: Cell::new(false), ic_epoch: Cell::new(self.store.shape_epoch()), hotness: Cell::new(self.jit_head_start.get()), name, origin: origin.clone(), id: 0 })
     }
 
     #[inline(always)]
@@ -513,6 +515,20 @@ impl<S: Store> Vm<S> {
     /// compiled code has no opcodes to count.
     pub fn set_counting(&self, on: bool) {
         self.counting.set(on);
+    }
+
+    /// With `on`, a function of the embedder's own code (loaded with an origin whose `withheld` is `None`) is to
+    /// `Function.prototype.caller` and `.arguments` what a built-in is: never given as a caller, and a `TypeError`
+    /// when the two are read of it. An embedder whose own scripts call the page's sets it, so that a function of
+    /// the page's sees only functions and arguments of the page's own. Off by default: a program run alone has one
+    /// kind of code.
+    pub fn set_host_code_private(&self, on: bool) {
+        self.host_code_private.set(on);
+    }
+
+    /// Whether code `id` is the embedder's own and kept private ([`Vm::set_host_code_private`]).
+    pub(crate) fn is_private_code(&self, id: u32) -> bool {
+        self.host_code_private.get() && self.loaded(id).origin.withheld.is_none()
     }
 
     /// Runs loaded program `main`: its `this` is the global object. May be called re-entrantly from native code.
@@ -560,12 +576,12 @@ impl<S: Store> Vm<S> {
         self.call_window_from(base, argc, construct, Bridge::Unknown)
     }
 
-    pub(crate) fn call_window_from(&self, base: usize, argc: usize, construct: bool, bridge: Bridge<'_>) -> Result<S::V, Halt> {
+    pub(crate) fn call_window_from(&self, base: usize, argc: usize, construct: bool, bridge: Bridge) -> Result<S::V, Halt> {
         let _stack_guard = self.enter_stack();
         self.dispatch_window(base, argc, construct, bridge, None)
     }
 
-    fn dispatch_window(&self, mut base: usize, mut argc: usize, construct: bool, bridge: Bridge<'_>, mut site: Option<(&Loaded, u16)>) -> Result<S::V, Halt> {
+    fn dispatch_window(&self, mut base: usize, mut argc: usize, construct: bool, bridge: Bridge, mut site: Option<(&Loaded, u16)>) -> Result<S::V, Halt> {
         loop {
             if self.too_deep() {
                 return Err(self.error(ErrorKind::Range, "Maximum call stack size exceeded"));
@@ -582,7 +598,7 @@ impl<S: Store> Vm<S> {
                     let _guard = RealmGuard::enter(&self.store, u32::from(realm));
                     return self.call_script_window(self.loaded(code), this, base, argc, construct, bridge);
                 }
-                Some(Callable::Native(n)) => {
+                Some(Callable::Native { code: n, realm }) => {
                     if !construct {
                         if n == self.fn_call.get() && argc >= 1 {
                             let target = self.store.registers()[base + 1].get();
@@ -605,9 +621,7 @@ impl<S: Store> Vm<S> {
                             }
                         }
                     }
-                    let trace = Trace { bridge, current: None, callers: &[] };
-                    let trace = (!matches!(bridge, Bridge::Unknown)).then_some(&trace);
-                    return self.invoke_native(n, base, argc, construct, trace);
+                    return self.invoke_native(n, realm, base, argc, construct, None);
                 }
                 None => {
                     let what = if construct { "not a constructor" } else { "not a function" };
@@ -632,45 +646,48 @@ impl<S: Store> Vm<S> {
         self.execute_from(entry, this, base, argc, construct, Bridge::Unknown)
     }
 
-    fn execute_from(&self, entry: &Loaded, this: Option<S::V>, base: usize, argc: usize, construct: bool, bridge: Bridge<'_>) -> Result<S::V, Halt> {
+    fn execute_from(&self, entry: &Loaded, this: Option<S::V>, base: usize, argc: usize, construct: bool, bridge: Bridge) -> Result<S::V, Halt> {
         let _realm_guard = RealmGuard::enter(&self.store, self.store.active_realm());
-        let _call_guard = self.origin.enter_calls(base as u32, entry.id, argc as u32, matches!(bridge, Bridge::Method(..)));
+        let _call_guard = self.origin.enter_calls(base as u32, entry.id, argc as u32, construct, bridge == Bridge::Method);
         let result = match (self.counting.get(), self.loop_limit != u64::MAX) {
             (true, true) => self.interpret::<true, true>(entry, this, base, argc, construct, bridge),
             (true, false) => self.interpret::<true, false>(entry, this, base, argc, construct, bridge),
             (false, true) => self.interpret::<false, true>(entry, this, base, argc, construct, bridge),
             (false, false) => self.interpret::<false, false>(entry, this, base, argc, construct, bridge),
         };
-        // Any other caller has its own frames to show and takes the stack itself.
+        // Compiled code, and the call of a native method that calls back, take the stack themselves.
         if matches!((result, bridge), (Err(Halt::Throw), Bridge::Unknown)) && self.pending_needs_stack() {
-            self.capture_pending_stack(None);
+            self.capture_pending_stack();
         }
         result
     }
 
-    fn invoke_native(&self, n: u32, window: usize, argc: usize, construct: bool, trace: Option<&Trace<'_>>) -> Result<S::V, Halt> {
+    /// Runs native code `n` on the window at `window`. `callee_realm`: the realm of the function in the window's
+    /// first register, as [`Store::callable`] gave it with `n`.
+    /// `place`: the function of the interpreter that calls, by its number, and at which instruction. Any other caller has
+    /// noted itself.
+    fn invoke_native(&self, n: u32, callee_realm: u32, window: usize, argc: usize, construct: bool, place: Option<(u32, u32)>) -> Result<S::V, Halt> {
         let (function, constructor) = {
             let natives = self.natives.borrow();
             let native = &natives[n as usize];
             (native.function, native.constructor)
         };
+        let _frame = place.map(|(id, pc)| self.origin.enter_interpreted(id, pc));
         if construct && !constructor {
             let halt = self.unworded(ErrorKind::Type, "not a constructor");
             if halt == Halt::Throw && self.pending_needs_stack() {
-                self.capture_pending_stack(trace);
+                self.capture_pending_stack();
             }
             return Err(halt);
         }
-        let callee_realm = self.store.function_realm(self.store.registers()[window].get());
         let _guard = RealmGuard::enter(&self.store, callee_realm);
-        let _origin_guard = self.origin.enter_trace(trace);
         let scope = Scope::open(self);
-        match function(&scope, Args::new(window, argc, construct, trace)) {
+        match function(&scope, Args::new(window, argc, construct)) {
             Ok(result) => Ok(scope.peek(result)),
             Err(Halt::Throw) => {
                 drop(scope);
                 if self.pending_needs_stack() {
-                    self.capture_pending_stack(trace);
+                    self.capture_pending_stack();
                 }
                 Err(Halt::Throw)
             }
@@ -701,7 +718,7 @@ impl<S: Store> Vm<S> {
     /// The name a function in native code was made with; `None` for a program's function.
     pub(crate) fn native_name(&self, value: S::V) -> Option<String> {
         match self.store.callable(value) {
-            Some(Callable::Native(n)) => Some(self.natives.borrow()[n as usize].name.to_string()),
+            Some(Callable::Native { code: n, .. }) => Some(self.natives.borrow()[n as usize].name.to_string()),
             _ => None,
         }
     }
@@ -709,7 +726,7 @@ impl<S: Store> Vm<S> {
     /// The function a bound function stands for (`[[BoundTargetFunction]]`).
     pub(crate) fn stands_for(&self, value: S::V) -> Option<S::V> {
         match self.store.callable(value) {
-            Some(Callable::Native(n)) if self.natives.borrow()[n as usize].stands_for => Some(self.store.slot(value, 0)),
+            Some(Callable::Native { code: n, .. }) if self.natives.borrow()[n as usize].stands_for => Some(self.store.slot(value, 0)),
             _ => None,
         }
     }
@@ -717,7 +734,7 @@ impl<S: Store> Vm<S> {
     /// `IsConstructor`.
     pub(crate) fn is_constructor(&self, value: S::V) -> bool {
         match self.store.callable(value) {
-            Some(Callable::Native(n)) => self.natives.borrow()[n as usize].constructor,
+            Some(Callable::Native { code: n, .. }) => self.natives.borrow()[n as usize].constructor,
             Some(Callable::Script { code, .. }) => {
                 let flags = self.loaded(code).f.flags;
                 !flags.arrow && !flags.method && !flags.generator && !flags.async_fn
@@ -779,6 +796,8 @@ impl<S: Store> Vm<S> {
             } else {
                 self.receiver(f, from, true)?;
             }
+            // What fails before this leaves it to the handler of the interpreter's loop: no plain call looks here.
+            self.origin.aside.set(None);
         } else if let Some(this) = this {
             registers[from + 1].set(this);
         } else if f.flags.this && !f.flags.strict && !registers[from + 1].get().is_object() {
@@ -1140,7 +1159,7 @@ impl<S: Store> Vm<S> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn interpret<const COUNT: bool, const BOUNDED: bool>(&self, entry: &Loaded, this: Option<S::V>, start: usize, argc: usize, construct: bool, bridge: Bridge<'_>) -> Result<S::V, Halt> {
+    fn interpret<const COUNT: bool, const BOUNDED: bool>(&self, entry: &Loaded, this: Option<S::V>, start: usize, argc: usize, construct: bool, bridge: Bridge) -> Result<S::V, Halt> {
         let store = &self.store;
         let registers = store.registers();
         let mut frames: Vec<Frame> = Vec::new();
@@ -1162,6 +1181,13 @@ impl<S: Store> Vm<S> {
         let mut fuel = FUEL;
         let (mut refuels, mut calls) = (0u64, 0u64);
         let mut stop_grace: Option<u32> = resumed.and_then(|on| on.stop_grace);
+        if stop_grace.is_some() {
+            self.begin_stop();
+        }
+        if !self.draw_on_stop() {
+            // The stop's allowance is gone: nothing more of the program runs until the stop is withdrawn.
+            return Err(Halt::Interrupted);
+        }
         let jit_regs = if !COUNT && self.jit_enabled.get() { store.value_registers() } else { None };
         let mut try_jit_entry = jit_regs.is_some() && resumed.is_none();
 
@@ -1301,6 +1327,13 @@ impl<S: Store> Vm<S> {
                         match at.f.consts[usize::from(k)] {
                             Const::Double(n) => S::V::from_f64(n),
                             Const::Str(_) | Const::BigInt(_) => store.atom(at.consts[usize::from(k)].atom),
+                        }
+                    ),
+                    Op::LoadConstFar { d, k } => set!(
+                        d,
+                        match at.f.consts[k as usize] {
+                            Const::Double(n) => S::V::from_f64(n),
+                            Const::Str(_) | Const::BigInt(_) => store.atom(at.consts[k as usize].atom),
                         }
                     ),
                     Op::LoadImm { d, v } => set!(
@@ -1464,25 +1497,18 @@ impl<S: Store> Vm<S> {
                         match store.callable(registers[from].get()) {
                             Some(Callable::Script { code: number, this, realm }) => {
                                 let next = self.loaded(number);
-                                let depth = under + frames.len();
-                                let made = if construct && self.is_proxy(registers[from + 1].get()) {
-                                    self.prepare_construct_noted((at, pc), realm, next, this, from, top, usize::from(argc), depth)
-                                } else {
-                                    self.prepare_script_call(at.f.far, realm, next, this, from, top, usize::from(argc), construct, depth)
-                                };
-                                let (call_base, end, caller_realm) = ok!(made);
+                                if construct { self.origin.aside.set(Some((at.id, (pc as u32).wrapping_sub(1)))); }
+                                let (call_base, end, caller_realm) = ok!(self.prepare_script_call(at.f.far, realm, next, this, from, top, usize::from(argc), construct, under + frames.len()));
                                 frames.push(Frame { remaining: if BOUNDED { remaining } else { u64::MAX }, at: std::mem::replace(&mut at, next), pc: pc as u32, base: base as u32, top: top as u32, d, construct: constructing, realm: caller_realm, argc: cur_argc });
-                                self.origin.push_call(call_base as u32, number, u32::from(argc), pc as u32);
+                                self.origin.push_call(call_base as u32, number, u32::from(argc), construct, pc as u32);
                                 if BOUNDED { remaining = self.loop_limit; }
                                 (pc, base, constructing, cur_argc) = (0, call_base, construct, u32::from(argc));
                                 (code, feedback, r, top) = (&at.f.code, &at.feedback, window(registers, base), top.max(end));
                                 store.set_top(top);
                                 try_jit_entry = !COUNT && jit_regs.is_some();
                             }
-                            Some(Callable::Native(n)) => {
-                                let current = Frame { remaining: if BOUNDED { remaining } else { u64::MAX }, at, pc: pc as u32, base: base as u32, top: top as u32, d, construct: constructing, realm: store.active_realm() as u16, argc: cur_argc };
-                                let trace = Trace { bridge, current: Some(current), callers: &frames };
-                                set!(d, ok!(self.invoke_native(n, from, usize::from(argc), construct, Some(&trace))));
+                            Some(Callable::Native { code: n, realm }) => {
+                                set!(d, ok!(self.invoke_native(n, realm, from, usize::from(argc), construct, Some((at.id, (pc as u32).wrapping_sub(1))))));
                             }
                             None => break 'op self.unworded(ErrorKind::Type, if construct { "not a constructor" } else { "not a function" }),
                         }
@@ -1551,9 +1577,9 @@ impl<S: Store> Vm<S> {
                     | Op::MapArgument { .. } | Op::CheckIterResult { .. } | Op::SuppressError { .. } | Op::ImportMeta { .. } | Op::ToObject { .. } | Op::EvalVarEnv { .. }
                     | Op::HasOwnProp { .. } | Op::DeclareEvalVar { .. } | Op::NotBuilt {} => ok!(self.object_op(op, r, at)),
                     Op::GetPrivate { .. } | Op::SetPrivate { .. } => ok!(self.private_op((at, pc), op, r)),
+                    Op::DefineMember { .. } => ok!(self.member_op((at, pc), op, r)),
                     Op::ToKey { a, .. } if !get!(a).is_object() => ok!(self.object_op(op, r, at)),
-                    Op::DefineMember { o, .. } if !self.is_proxy(get!(o)) => ok!(self.object_op(op, r, at)),
-                    Op::ToKey { .. } | Op::DefineMember { .. } | Op::StoreGlobalVar { .. } | Op::Inherit { .. } | Op::GetWith { .. } | Op::SetWith { .. } | Op::SetWithStrict { .. } | Op::ConstructList { .. } | Op::Spread { .. }
+                    Op::ToKey { .. } | Op::StoreGlobalVar { .. } | Op::Inherit { .. } | Op::GetWith { .. } | Op::SetWith { .. } | Op::SetWithStrict { .. } | Op::ConstructList { .. } | Op::Spread { .. }
                     | Op::CopyProps { .. } | Op::CallList { .. } | Op::IteratorNext { .. } | Op::IteratorRest { .. } | Op::CopyRest { .. } | Op::DeleteProp { .. }
                     | Op::DeletePropStrict { .. } | Op::DeleteElem { .. } | Op::DeleteElemStrict { .. } | Op::In { .. } | Op::InstanceOf { .. } | Op::ForInStart { .. }
                     | Op::GetIterator { .. } | Op::GetAsyncIterator { .. } | Op::IteratorClose { .. } | Op::AddDisposable { .. } | Op::DisposeSync { .. }
@@ -1564,7 +1590,7 @@ impl<S: Store> Vm<S> {
                             let next = self.loaded(number);
                             let end = ok!(self.prepare_eval_frame(next, eval_base, top, under + frames.len()));
                             frames.push(Frame { remaining: if BOUNDED { remaining } else { u64::MAX }, at: std::mem::replace(&mut at, next), pc: pc as u32, base: base as u32, top: top as u32, d, construct: constructing, realm: store.active_realm() as u16, argc: cur_argc });
-                            self.origin.push_call(eval_base as u32, number, 0, pc as u32);
+                            self.origin.push_call(eval_base as u32, number, 0, false, pc as u32);
                             if BOUNDED { remaining = self.loop_limit; }
                             (pc, base, constructing, cur_argc) = (0, eval_base, false, 0);
                             (code, feedback, r, top) = (&at.f.code, &at.feedback, window(registers, base), top.max(end));
@@ -1581,14 +1607,14 @@ impl<S: Store> Vm<S> {
                 continue 'run;
             };
 
+            self.origin.aside.set(None);
             let interrupted = halt == Halt::Interrupted;
-            if (!interrupted && halt != Halt::Throw) || (interrupted && stop_grace == Some(0)) {
+            if (!interrupted && halt != Halt::Throw) || (interrupted && (stop_grace == Some(0) || self.stop_left.get() == Some(0))) {
                 leave!();
                 return Err(halt);
             }
             if !interrupted {
-                let current = Frame { remaining: u64::MAX, at, pc: pc as u32, base: base as u32, top: top as u32, d: 0, construct: constructing, realm: 0, argc: cur_argc };
-                self.note_throw(&Trace { bridge, current: Some(current), callers: &frames });
+                self.note_throw(Some((at.id, (pc as u32).saturating_sub(1))));
             }
             loop {
                 if let Some(h) = if interrupted { at.f.finally_handler(pc - 1) } else { at.f.handler(pc - 1) } {
@@ -1630,6 +1656,9 @@ impl<S: Store> Vm<S> {
     fn unwind_value(&self, interrupted: bool, stop_grace: &mut Option<u32>) -> S::V {
         if interrupted {
             stop_grace.get_or_insert(STOP_GRACE);
+            // An interrupt taken by a `finally` block while a stop stands is one unit of the stop's allowance.
+            self.begin_stop();
+            self.draw_on_stop();
             S::V::hole()
         } else {
             self.store.take_pending()
@@ -1639,14 +1668,57 @@ impl<S: Store> Vm<S> {
     #[cold]
     #[inline(never)]
     fn check_stop(&self, stop_grace: &mut Option<u32>) -> bool {
-        if let Some(left) = stop_grace {
-            if *left == 0 {
-                return true;
+        if !stopped(self.interrupt.as_ref()) {
+            // No stop stands (one that did was withdrawn: its allowance goes with it). A run unwinding for its
+            // loop limit keeps a bound of its own.
+            self.stop_left.set(None);
+            return match stop_grace {
+                Some(0) => true,
+                Some(left) => {
+                    *left -= 1;
+                    false
+                }
+                None => false,
+            };
+        }
+        // A stop stands. Until a run has begun to unwind for it, every run ends here; after that, every run of
+        // this VM, begun before the stop or from one of its `finally` blocks, draws on the one allowance.
+        match self.stop_left.get() {
+            None => true,
+            Some(left) if left < STOP_REFUEL => {
+                // Not a refuel's worth left: the allowance is spent.
+                self.stop_left.set(Some(0));
+                true
             }
-            *left -= 1;
+            Some(left) => {
+                self.stop_left.set(Some(left - STOP_REFUEL));
+                false
+            }
+        }
+    }
+
+    /// A run has begun to unwind for a stop that stands: the allowance starts, once.
+    fn begin_stop(&self) {
+        if self.stop_left.get().is_none() && stopped(self.interrupt.as_ref()) {
+            self.stop_left.set(Some(STOP_UNITS));
+        }
+    }
+
+    /// While a stop is being unwound, takes one unit of its allowance: for a run that begins (of the interpreter
+    /// or of compiled code, however short) and for an interrupt a `finally` block takes. `false` when the
+    /// allowance is spent and the stop still stands: the run is not to begin. One cell read while no stop is
+    /// being unwound.
+    pub(crate) fn draw_on_stop(&self) -> bool {
+        let Some(left) = self.stop_left.get() else { return true };
+        if !stopped(self.interrupt.as_ref()) {
+            self.stop_left.set(None);
+            return true;
+        }
+        if left == 0 {
             return false;
         }
-        stopped(self.interrupt.as_ref())
+        self.stop_left.set(Some(left - 1));
+        true
     }
 
     /// Throws an error of `kind` whose message is `message`: Chrome's text for this place, word for word, with a
@@ -1907,7 +1979,10 @@ impl<S: Store> Vm<S> {
         if handle != u32::MAX {
             return Ok(self.store.pinned(handle));
         }
-        let s = self.store.new_string(&utf16(text)).map_err(OutOfMemory::halt)?;
+        // The same string a literal of this text is, so that `typeof x === 'number'` compares one string with itself.
+        let atom = self.store.intern(&utf16(text)).map_err(OutOfMemory::halt)?;
+        self.store.pin_atom(atom);
+        let s = self.store.atom(atom);
         self.typeof_strings[idx].set(self.store.pin(s));
         Ok(s)
     }

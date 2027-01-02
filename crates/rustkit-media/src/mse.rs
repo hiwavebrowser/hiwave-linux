@@ -19,6 +19,8 @@
 
 use crate::fmp4::{self, Codec, TrackKind};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// A time range, in seconds.
 pub type Span = (f64, f64);
@@ -33,10 +35,52 @@ pub struct CodedFrame {
     /// Which of its track's decoder configurations the frame was coded with: an index
     /// into the configurations its init segments brought (a quality switch adds one).
     pub config: u32,
-    /// The frame's bytes (boxed: a frame record is 48 bytes, within
-    /// [`FRAME_OVERHEAD`] with its allocation).
-    pub data: Box<[u8]>,
+    /// Which append's frame it is: no other frame of the process has this number, one put in its place at
+    /// the same time neither. By it a decoder knows the frames it was fed.
+    pub nr: u64,
+    /// The frame's bytes. Shared: a copy of the record for another thread copies none of them, and
+    /// they live until the last one goes. (The record is 56 bytes, within [`FRAME_OVERHEAD`] with
+    /// its allocation.)
+    pub data: Arc<[u8]>,
 }
+
+/// Where a playing element was at the last step, for a `pause()` before the next one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moving {
+    pub at: f64,
+    /// The page's clock then, in seconds.
+    pub since: f64,
+    pub rate: f64,
+    /// The data (the sound queued, where that is heard) ends here.
+    pub end: f64,
+    /// It goes by the sound output's clock, not the page's.
+    pub by_sound: bool,
+}
+
+impl Moving {
+    /// Where it is by now: `now` on the page's clock, `heard` on the output's.
+    pub fn position(&self, now: f64, heard: Option<f64>) -> f64 {
+        let position = match heard.filter(|_| self.by_sound) {
+            Some(heard) => heard,
+            None if self.by_sound => self.at,
+            None => self.at + (now - self.since) * self.rate,
+        };
+        if position.is_finite() { position.min(self.end).max(self.at) } else { self.at }
+    }
+}
+
+/// The output that plays a MediaSource's audio, for the calls that act on it at once, before the
+/// turn of the page they are made in ends.
+pub trait Sound {
+    /// `pause()` or a seek: silent until it is started again.
+    fn stop_now(&self);
+    fn mute_now(&self);
+    /// Its clock.
+    fn clock(&self) -> f64;
+}
+
+/// The next [`CodedFrame::nr`].
+static NEXT_NR: AtomicU64 = AtomicU64::new(0);
 
 /// What an append changed.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -96,6 +140,9 @@ struct TrackBuffer {
     /// Indices into `frames` ordered by `(config, dts)` for video tracks, rebuilt only
     /// when `frames` mutates so `video_gop` avoids an O(N log N) full-track sort per tick.
     dts_index: Vec<usize>,
+    /// Where audio went, by a removal or for other frames in its place, since
+    /// [`SourceBuffer::take_audio_cut`]: (from, the last frame's start).
+    cuts: Vec<Span>,
     /// Inverse of `dts_index`: `pts_to_dts_pos[frame_idx]` is `frame_idx`'s position in `dts_index`.
     pts_to_dts_pos: Vec<usize>,
 }
@@ -328,6 +375,7 @@ impl SourceBuffer {
                     ranges: Vec::new(),
                     frames: Vec::new(),
                     longest: 0.0,
+                    cuts: Vec::new(),
                     dts_index: Vec::new(),
                     pts_to_dts_pos: Vec::new(),
                 })
@@ -429,6 +477,7 @@ impl SourceBuffer {
                 duration,
                 sync: f.sync,
                 config,
+                nr: NEXT_NR.fetch_add(1, Ordering::Relaxed),
                 data: buf[f.data].into(),
             });
         }
@@ -452,7 +501,12 @@ impl SourceBuffer {
                 .fold(f64::NEG_INFINITY, f64::max);
             // New frames replace the ones they overlap, and the old frames that depended
             // on those go up to the next sync frame (MSE §3.5.8 step 14).
-            remove_frames(t, from, to);
+            let inside = t.ranges.iter().any(|r| r.0 <= from && from < r.1);
+            let cut = remove_frames(t, from, to);
+            // Put into a range: what is left of it goes on in the new frames, over the hole that frames
+            // dropped before `from` leave. Not where the first one decoded of those dropped was shown at
+            // `from` itself (Chrome 148, media_mse_removed_cft148 replaced_*).
+            let goes_on = cut.filter(|cut| t.video && inside && cut.first_decoded > from + JOIN);
             // A hole counts from the start of the frame before it: what is left of `near` at that
             // frame's end.
             let longest = mine.iter().map(|f| f.duration).fold(t.longest, f64::max);
@@ -471,7 +525,8 @@ impl SourceBuffer {
                 t.frames.extend(mine);
                 t.frames.sort_by(|a, b| a.pts.total_cmp(&b.pts));
             }
-            add_span(&mut t.ranges, (group_start.min(from), to), before, after);
+            let start = goes_on.map_or(from, |cut| from.min(cut.hole));
+            add_span(&mut t.ranges, (group_start.min(start), to), before, after);
             if append_at_end {
                 t.extend_dts_index(prev_len);
             } else {
@@ -629,6 +684,14 @@ impl SourceBuffer {
             .map_or(&[], |t| &t.frames)
     }
 
+    /// The first time at or after `t` whose audio went since the last call: an output that has it
+    /// queued must let it go.
+    pub fn take_audio_cut(&mut self, t: f64) -> Option<f64> {
+        let track = self.tracks.iter_mut().find(|t| !t.video)?;
+        let cuts = std::mem::take(&mut track.cuts);
+        cuts.into_iter().filter(|c| c.1 >= t).map(|c| c.0.max(t)).reduce(f64::min)
+    }
+
     /// What to feed the audio for [from, to): the configuration the first frame starting
     /// there was coded with (the current one when none does), and the frames starting in
     /// [from, to) in presentation order, up to the first coded with another configuration
@@ -784,36 +847,73 @@ fn add_span(ranges: &mut Vec<Span>, (mut s, mut e): Span, before: f64, after: f6
     *ranges = out;
 }
 
-/// Drops `t`'s frames starting in `[start, end)` (and, for video, the frames after them up
-/// to the next random access point), and cuts its ranges to match.
-fn remove_frames(t: &mut TrackBuffer, start: f64, end: f64) {
-    let mut cut_to = end;
-    let mut dropping = false;
+/// Which of a video track's frames go when those starting in `[start, end)` do: in each GOP that has one,
+/// all that is decoded from the first frame at or after `start` on. What is left refers to nothing that is
+/// gone (MSE §3.5.9; Chrome 148, media_mse_removed_cft148).
+fn video_frames_to_drop(t: &TrackBuffer, start: f64, end: f64) -> Vec<bool> {
+    let mut drop = vec![false; t.frames.len()];
+    let mut rest = &t.dts_index[..];
+    while let Some((&sync, after)) = rest.split_first() {
+        let next = after.iter().position(|&i| t.frames[i].sync).map_or(rest.len(), |at| at + 1);
+        let (gop, later) = rest.split_at(next);
+        rest = later;
+        let inside = |i: &usize| (start..end).contains(&t.frames[*i].pts);
+        let shown = t.frames[sync].pts;
+        if shown >= end {
+            // This GOP stays, but for the frames shown before its sync frame: they can refer to each other.
+            gop.iter().skip_while(|i| !inside(i)).filter(|i| t.frames[**i].pts < shown).for_each(|&i| drop[i] = true);
+        } else if gop.iter().any(inside) {
+            gop.iter().skip_while(|i| t.frames[**i].pts < start).for_each(|&i| drop[i] = true);
+        }
+    }
+    drop
+}
+
+/// What [`remove_frames`] took away.
+struct Cut {
+    /// When the first frame dropped was shown, the first in the order they are decoded.
+    first_decoded: f64,
+    /// Where the ranges end now.
+    hole: f64,
+}
+
+/// Drops `t`'s frames starting in `[start, end)` (and, for video, those that depend on them),
+/// and cuts its ranges to match. `None` when it had none.
+fn remove_frames(t: &mut TrackBuffer, start: f64, end: f64) -> Option<Cut> {
     let video = t.video;
+    let drop = video.then(|| video_frames_to_drop(t, start, end));
+    let first_decoded = drop.as_ref().and_then(|d| t.dts_index.iter().find(|i| d[**i])).map(|&i| t.frames[i].pts);
     let mut removal_end = f64::INFINITY;
+    // The first and the last frame dropped.
+    let (mut first, mut last) = (None, None);
+    let mut at = 0;
     t.frames.retain(|f| {
-        if f.pts < start {
-            return true;
+        let gone = drop.as_ref().map_or((start..end).contains(&f.pts), |d| d[at]);
+        at += 1;
+        if gone {
+            first = first.or(Some(f.pts));
+            last = Some(f.pts);
+        } else if f.pts >= start {
+            removal_end = removal_end.min(f.pts);
         }
-        if f.pts < cut_to {
-            dropping = true;
-            return false;
-        }
-        if video && dropping && !f.sync && removal_end.is_infinite() {
-            cut_to = f.pts + f.duration;
-            return false;
-        }
-        if removal_end.is_infinite() {
-            removal_end = f.pts;
-        }
-        true
+        !gone
     });
+    if let Some(last) = last.filter(|_| !video) {
+        // Nobody asks for them without an audio output: a few, then one over all of them.
+        if t.cuts.len() == 32 {
+            let all = t.cuts.drain(..).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+            t.cuts.extend(all);
+        }
+        t.cuts.push((start, last));
+    }
     let kept_end = t
         .frames
         .iter()
         .filter(|f| f.pts < start)
         .map(|f| f.pts + f.duration)
         .fold(start, f64::max);
+    // Frames before `start` that depend on one after it are a part of the hole.
+    let kept_end = first.filter(|first| *first < start).unwrap_or(kept_end);
     // Without a frame after, the cut runs to the end of the range it is in.
     let cut_end = t
         .ranges
@@ -825,6 +925,7 @@ fn remove_frames(t: &mut TrackBuffer, start: f64, end: f64) {
         t.frames.shrink_to_fit();
     }
     t.rebuild_dts_index();
+    Some(Cut { first_decoded: first_decoded.or(first)?, hole: kept_end })
 }
 
 /// Chrome 148's SourceBuffer memory limits per stream: a stream holds at most this many
@@ -1200,7 +1301,8 @@ mod tests {
             duration: 1.0,
             sync,
             config: 0,
-            data: Box::default(),
+            nr: 0,
+            data: Arc::default(),
         };
         let mut sb = SourceBuffer::new();
         sb.tracks.push(TrackBuffer {
@@ -1221,6 +1323,7 @@ mod tests {
                 frame(3.0, true),
                 frame(4.0, false),
             ],
+            cuts: Vec::new(),
             dts_index: Vec::new(),
             pts_to_dts_pos: Vec::new(),
         });
@@ -1229,6 +1332,83 @@ mod tests {
         assert_eq!(sb.buffered(false), vec![(0.0, 1.0), (3.0, 5.0)]);
         let left: Vec<f64> = sb.frames(true).iter().map(|f| f.pts).collect();
         assert_eq!(left, [0.0, 3.0, 4.0]);
+    }
+
+    /// Frames shown before their sync frame (I8 B4 B2 B6 P10 as decoded) refer to each other: with B4 go
+    /// those decoded after it, and what is shown from the sync frame on stays.
+    #[test]
+    fn a_removal_takes_the_frames_before_a_sync_frame_that_refer_to_a_removed_one() {
+        let frame = |(n, pts): (usize, f64)| CodedFrame {
+            pts,
+            dts: n as f64,
+            duration: 2.0,
+            sync: n < 2,
+            config: 0,
+            nr: n as u64,
+            data: Arc::default(),
+        };
+        let decoded = [0.0, 8.0, 4.0, 2.0, 6.0, 10.0];
+        for (start, end, left) in [
+            (4.0, 5.0, &[0.0, 8.0, 10.0][..]),
+            (2.0, 3.0, &[0.0, 4.0, 8.0, 10.0]),
+            (6.0, 8.0, &[0.0, 2.0, 4.0, 8.0, 10.0]),
+        ] {
+            let mut frames: Vec<CodedFrame> = decoded.into_iter().enumerate().map(frame).collect();
+            frames.sort_by(|a, b| a.pts.total_cmp(&b.pts));
+            let mut sb = SourceBuffer::new();
+            sb.tracks.push(TrackBuffer {
+                video: true,
+                codec: Codec::Avc(vec![]),
+                configs: vec![Codec::Avc(vec![])],
+                config: 0,
+                id: 1,
+                timescale: 1,
+                edit_start: 0,
+                need_sync: false,
+                longest: 2.0,
+                ranges: vec![(0.0, 12.0)],
+                frames,
+                cuts: Vec::new(),
+                dts_index: Vec::new(),
+                pts_to_dts_pos: Vec::new(),
+            });
+            sb.tracks[0].rebuild_dts_index();
+            sb.remove(start, end);
+            let kept: Vec<f64> = sb.frames(true).iter().map(|f| f.pts).collect();
+            assert_eq!(kept, left, "{start} to {end}");
+        }
+    }
+
+    /// The oracle's steps on a video with B-frames (media_mse_removed_log.mjs): `buffered` is Chrome's,
+    /// and each frame left has all that is decoded before it in its GOP.
+    #[test]
+    fn a_removal_takes_the_frames_that_refer_to_a_removed_one() {
+        let receipt: Value = serde_json::from_str(include_str!(
+            "../../../docs/diagnostics/2026-12-31/media_mse_removed_cft148.json"
+        ))
+        .unwrap();
+        for (case, c) in receipt["cases"].as_object().unwrap() {
+            let mut sb = fed("m128", &[1, 2]);
+            let whole: Vec<u64> = sb.tracks[0].dts_index.iter().map(|&i| sb.tracks[0].frames[i].nr).collect();
+            for step in c["steps"].as_array().unwrap() {
+                let b = step[2].as_f64().unwrap();
+                match step[1].as_f64() {
+                    Some(a) => sb.remove(a, b),
+                    None => {
+                        let segment = step[1].as_str().unwrap();
+                        sb.timestamp_offset = b - (segment[3..].parse::<f64>().unwrap() - 1.0);
+                        sb.append(&fixture(&format!("m128/{segment}.m4s"))).unwrap();
+                    }
+                }
+            }
+            assert_eq!(round(sb.buffered(false)), spans(&c["buffered"]), "{case}");
+            let t = &sb.tracks[0];
+            let left = |nr: &u64| t.frames.iter().any(|f| f.nr == *nr);
+            for gop in whole.chunks(10) {
+                let kept = gop.iter().take_while(|nr| left(nr)).count();
+                assert_eq!(gop.iter().filter(|nr| left(nr)).count(), kept, "{case}");
+            }
+        }
     }
 
     /// The run to decode for a time: from the last sync frame in decode order through
@@ -1242,6 +1422,7 @@ mod tests {
             duration: 1.0,
             sync,
             config: 0,
+            nr: 0,
             data: vec![pts as u8].into(),
         };
         sb.tracks.push(TrackBuffer {
@@ -1263,6 +1444,7 @@ mod tests {
                 frame(3.0, 3.0, true),
                 frame(6.0, 6.0, false),
             ],
+            cuts: Vec::new(),
             dts_index: Vec::new(),
             pts_to_dts_pos: Vec::new(),
         });
@@ -1377,6 +1559,7 @@ mod tests {
             longest: 0.0,
             ranges: vec![],
             frames: vec![],
+            cuts: Vec::new(),
             dts_index: vec![],
             pts_to_dts_pos: vec![],
         });
@@ -1419,6 +1602,7 @@ mod tests {
             longest: 0.0,
             ranges: vec![],
             frames: vec![],
+            cuts: Vec::new(),
             dts_index: vec![],
             pts_to_dts_pos: vec![],
         });
@@ -1482,6 +1666,7 @@ mod tests {
             longest: 0.0,
             ranges: vec![],
             frames: vec![],
+            cuts: Vec::new(),
             dts_index: vec![],
             pts_to_dts_pos: vec![],
         });
@@ -1537,6 +1722,7 @@ mod tests {
             ranges: Vec::new(),
             frames: Vec::new(),
             longest: 0.0,
+            cuts: Vec::new(),
             dts_index: Vec::new(),
             pts_to_dts_pos: Vec::new(),
         });
@@ -1552,6 +1738,7 @@ mod tests {
             ranges: Vec::new(),
             frames: Vec::new(),
             longest: 0.0,
+            cuts: Vec::new(),
             dts_index: Vec::new(),
             pts_to_dts_pos: Vec::new(),
         });
@@ -1612,6 +1799,7 @@ mod tests {
             ranges: Vec::new(),
             frames: Vec::new(),
             longest: 0.0,
+            cuts: Vec::new(),
             dts_index: Vec::new(),
             pts_to_dts_pos: Vec::new(),
         });
@@ -1629,5 +1817,31 @@ mod tests {
         sb.remove(0.0, 990.0);
         assert!(sb.tracks[0].frames.capacity() <= 64);
         assert!(sb.tracks[0].dts_index.capacity() <= 64);
+    }
+
+    #[test]
+    fn audio_that_went_is_told_once_from_the_position_on() {
+        let mut sb = SourceBuffer::new();
+        for file in ["init", "seg1", "seg2", "seg3", "seg4"] {
+            let end = if file == "init" { "mp4" } else { "m4s" };
+            sb.append(&fixture(&format!("a/{file}.{end}"))).unwrap();
+        }
+        assert_eq!(sb.take_audio_cut(0.0), None, "nothing went");
+        sb.remove(0.0, 1.0);
+        assert_eq!(sb.take_audio_cut(1.5), None, "before the position");
+        sb.remove(3.0, 3.5);
+        sb.remove(2.0, 2.5);
+        assert_eq!(sb.take_audio_cut(1.5), Some(2.0));
+        assert_eq!(sb.take_audio_cut(1.5), None, "told");
+        // Other frames in its place, the position in the middle of them.
+        sb.append(&fixture("a/seg4.m4s")).unwrap();
+        assert_eq!(sb.take_audio_cut(3.7), Some(3.7));
+        // Nobody asks: what is kept of it stays small, and covers it all.
+        for n in 0..100 {
+            sb.timestamp_offset = f64::from(n % 3);
+            sb.append(&fixture("a/seg2.m4s")).unwrap();
+        }
+        assert!(sb.tracks[0].cuts.len() <= 32);
+        assert!(sb.take_audio_cut(1.5).is_some_and(|at| at <= 1.55));
     }
 }

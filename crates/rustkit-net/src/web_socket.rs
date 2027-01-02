@@ -36,6 +36,8 @@ pub struct WebSocketRequest {
     /// `ws:` or `wss:`, no fragment.
     pub url: Url,
     pub protocols: Vec<String>,
+    /// What the Content Security Policies of the document that asks say, as they were then.
+    pub connect_src: ConnectSrc,
 }
 
 /// A page's sockets, as its policy counts them.
@@ -74,29 +76,32 @@ fn places_within(open_files: Option<u64>) -> usize {
     open_files.map_or(MAX_SOCKETS, |n| usize::try_from(n / 4).unwrap_or(MAX_SOCKETS).min(MAX_SOCKETS))
 }
 
-/// The `connect-src` of every policy a page came with (`default-src` where a policy has none).
+/// The `connect-src` of every policy of a document (`default-src` where a policy has none).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ConnectSrc(Vec<Vec<String>>);
+pub struct ConnectSrc {
+    sources: Vec<Vec<String>>,
+}
 
 impl ConnectSrc {
-    /// `policies`: the values of the page's `Content-Security-Policy` headers and `<meta>`s.
+    /// `policies`: the values of the document's `Content-Security-Policy` headers and `<meta>`s.
     pub fn new<'a>(policies: impl IntoIterator<Item = &'a str>) -> Self {
         let lists = policies.into_iter().flat_map(|header| header.split(',')).filter_map(|policy| {
             let find = |name: &str| {
                 policy.split(';').find_map(|directive| {
                     let mut words = directive.split_ascii_whitespace();
-                    words.next().filter(|n| n.eq_ignore_ascii_case(name))?;
+                    // Chrome drops a directive with any other character in it.
+                    words.next().filter(|n| directive.is_ascii() && n.eq_ignore_ascii_case(name))?;
                     Some(words.map(lowercase_except_path).collect::<Vec<_>>())
                 })
             };
             find("connect-src").or_else(|| find("default-src"))
         });
-        ConnectSrc(lists.collect())
+        ConnectSrc { sources: lists.collect() }
     }
 
     /// Whether each policy has a source that matches `url` (`ws:` or `wss:`), for a page at `page`.
     pub fn allows(&self, page: &Url, url: &Url) -> bool {
-        self.0.iter().all(|sources| sources.iter().any(|source| matches_socket(source, page, url)))
+        self.sources.iter().all(|sources| sources.iter().any(|source| matches_socket(source, page, url)))
     }
 }
 
@@ -178,19 +183,13 @@ fn is_loopback(url: &Url) -> bool {
 }
 
 impl FetchPolicy {
-    /// The page's `connect-src`, for its sockets.
-    pub fn with_connect_src(mut self, connect_src: ConnectSrc) -> Self {
-        self.connect_src = connect_src;
-        self
-    }
-
     /// What can be told before any of it reaches the network. The http(s) URL the socket goes by.
-    fn check_web_socket(&self, url: &Url) -> Result<Url, Denial> {
+    fn check_web_socket(&self, url: &Url, connect_src: &ConnectSrc) -> Result<Url, Denial> {
         let target = http_url(url).ok_or_else(|| Denial::Scheme(url.scheme().to_string()))?;
         if mixed_content(&self.container, url, RequestDestination::WebSocket, false) != MixedContent::Allowed {
             return Err(Denial::MixedContent);
         }
-        if !self.connect_src.allows(&self.page_url, url) {
+        if !connect_src.allows(&self.page_url, url) {
             return Err(Denial::Csp);
         }
         match target.port_or_known_default() {
@@ -200,7 +199,7 @@ impl FetchPolicy {
     }
 
     async fn open_web_socket(&self, loader: &ResourceLoader, request: &WebSocketRequest) -> Result<Opened, Denial> {
-        let target = self.check_web_socket(&request.url)?;
+        let target = self.check_web_socket(&request.url, &request.connect_src)?;
         if !self.take_request_token() {
             return Err(Denial::BudgetExhausted);
         }

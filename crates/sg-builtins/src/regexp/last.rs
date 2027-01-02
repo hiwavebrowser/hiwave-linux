@@ -17,10 +17,6 @@ pub(super) struct Last {
 }
 
 impl Last {
-    pub(super) fn from_whole(whole: Range<usize>) -> Self {
-        Last { whole, groups: [const { None }; 9], paren: None }
-    }
-
     pub(super) fn new(whole: Range<usize>, mut captures: impl ExactSizeIterator<Item = Option<Range<usize>>>) -> Self {
         let count = captures.len();
         let mut groups = [const { None }; 9];

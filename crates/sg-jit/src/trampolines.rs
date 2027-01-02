@@ -1,4 +1,4 @@
-//! `extern "C"` slow-path trampolines bridged from JIT machine code to safe [`JitHost`] methods.
+//! `extern "C"` slow-path trampolines bridged from ARM64 JIT code to safe [`JitHost`] methods.
 //!
 //! A host method may panic: it can run a function of the embedder. The panic must not unwind out of an `extern "C"`
 //! function (that aborts) nor through machine code, which has no unwind tables. So [`enter`] catches it, keeps its
@@ -6,7 +6,6 @@
 //! frame, with [`EXIT_PANIC`]. [`crate::execute`] raises it again. `EXIT_PANIC` is not `EXIT_THROW`: no epilogue
 //! looks for a handler, so the page's `catch` and `finally` do not see it.
 
-use crate::compile::T_HOLE;
 use crate::{JitCtx, JitHelpers, JitHost, EXIT_INTERRUPTED, EXIT_PANIC, EXIT_STOPPED, EXIT_THROW};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -22,9 +21,6 @@ fn enter<H: JitHost, R>(ctx: *mut JitCtx, on_panic: R, f: impl FnOnce(&mut JitCt
     // reference. `host` was made there from a `&H` that outlives the call, for the same `H` (`make_helpers::<H>`).
     let host = unsafe { &*(*ctx).host.cast::<H>() };
     let ctx = unsafe { &mut *ctx };
-    if ctx.panic.is_some() {
-        return on_panic;
-    }
     // `AssertUnwindSafe`: nobody looks at the host's state before the panic goes on from `execute`. By then the
     // borrows and guards of the Rust frames under this one are released, as in any unwinding, and the fields of the
     // context are plain numbers and pointers that are valid whatever was written last.
@@ -74,9 +70,9 @@ fn answer<H: JitHost>(ctx: *mut JitCtx, pc: u32, f: impl FnOnce(&mut JitCtx, &H)
 
 #[inline(always)]
 fn sync_after_gc<H: JitHost>(ctx: &mut JitCtx, host: &H) {
-    let (start, end) = host.jit_nursery_range();
-    ctx.nursery_start = start;
-    ctx.nursery_end = end;
+    let (ns, ne) = host.jit_nursery_range();
+    ctx.nursery_start = ns;
+    ctx.nursery_end = ne;
 }
 
 extern "C" fn h_refuel<H: JitHost>(ctx: *mut JitCtx, pc: u32) -> u32 {
@@ -91,7 +87,9 @@ extern "C" fn h_refuel<H: JitHost>(ctx: *mut JitCtx, pc: u32) -> u32 {
 }
 
 extern "C" fn h_exec_op<H: JitHost>(ctx: *mut JitCtx, pc: u32) -> u32 {
-    status::<H>(ctx, pc, |ctx, host| host.jit_exec_op(ctx.frame(pc)))
+    status::<H>(ctx, pc, |ctx, host| {
+        host.jit_exec_op(ctx.frame(pc))
+    })
 }
 
 extern "C" fn h_get_prop_slow<H: JitHost>(ctx: *mut JitCtx, pc: u32, d: u32, o: u32, name: u32, fb: u32) -> u32 {
@@ -110,7 +108,14 @@ extern "C" fn h_set_prop_slow<H: JitHost>(
     strict: u32,
 ) -> u32 {
     status::<H>(ctx, pc, |ctx, host| {
-        host.jit_set_prop_slow(ctx.frame(pc), o as u8, name as u16, a as u8, fb as u16, strict != 0)
+        host.jit_set_prop_slow(
+            ctx.frame(pc),
+            o as u8,
+            name as u16,
+            a as u8,
+            fb as u16,
+            strict != 0,
+        )
     })
 }
 
@@ -130,16 +135,15 @@ extern "C" fn h_set_elem_slow<H: JitHost>(
     strict: u32,
 ) -> u32 {
     status::<H>(ctx, pc, |ctx, host| {
-        host.jit_set_elem_slow(ctx.frame(pc), o as u8, k as u8, a as u8, fb as u16, strict != 0)
+        host.jit_set_elem_slow(
+            ctx.frame(pc),
+            o as u8,
+            k as u8,
+            a as u8,
+            fb as u16,
+            strict != 0,
+        )
     })
-}
-
-extern "C" fn h_get_typed_elem<H: JitHost>(ctx: *mut JitCtx, obj_bits: u64, index: u32) -> u64 {
-    enter::<H, _>(ctx, T_HOLE, |_, host| host.jit_get_typed_elem(obj_bits, index))
-}
-
-extern "C" fn h_set_typed_elem<H: JitHost>(ctx: *mut JitCtx, obj_bits: u64, index: u32, val_bits: u64) -> u32 {
-    enter::<H, _>(ctx, 1, |_, host| host.jit_set_typed_elem(obj_bits, index, val_bits))
 }
 
 extern "C" fn h_load_global<H: JitHost>(ctx: *mut JitCtx, pc: u32, d: u32, name: u32, or_undef: u32) -> u32 {
@@ -167,6 +171,25 @@ extern "C" fn h_store_env<H: JitHost>(ctx: *mut JitCtx, env: u32, depth: u32, sl
         0
     })
 }
+
+/// What the two below answer when the slow path has to do it. 0 is done, and anything else a panic.
+pub(crate) const ELEM_SLOW: u32 = 1;
+
+extern "C" fn h_get_typed_elem<H: JitHost>(ctx: *mut JitCtx, d: u32, o: u32, k: u32) -> u32 {
+    enter::<H, _>(ctx, EXIT_PANIC, |ctx, host| match host.jit_get_typed_elem(ctx.frame_base, d as u8, o as u8, k as u8) {
+        true => 0,
+        false => ELEM_SLOW,
+    })
+}
+
+extern "C" fn h_set_typed_elem<H: JitHost>(ctx: *mut JitCtx, o: u32, k: u32, a: u32) -> u32 {
+    enter::<H, _>(ctx, EXIT_PANIC, |ctx, host| match host.jit_set_typed_elem(ctx.frame_base, o as u8, k as u8, a as u8) {
+        true => 0,
+        false => ELEM_SLOW,
+    })
+}
+
+const _: () = assert!(EXIT_PANIC != 0 && EXIT_PANIC != ELEM_SLOW);
 
 extern "C" fn h_call_op<H: JitHost>(ctx: *mut JitCtx, pc: u32, d_w: u32, argc_kind: u32, fb: u32, _unused: u32) -> u32 {
     let d = (d_w & 0xFF) as u8;
@@ -255,11 +278,15 @@ extern "C" fn h_truthy<H: JitHost>(ctx: *mut JitCtx, val_bits: u64) -> u32 {
 }
 
 extern "C" fn h_cmp_slow<H: JitHost>(ctx: *mut JitCtx, pc: u32) -> u32 {
-    answer::<H>(ctx, pc, |ctx, host| host.jit_cmp_slow(ctx.frame(pc)))
+    answer::<H>(ctx, pc, |ctx, host| {
+        host.jit_cmp_slow(ctx.frame(pc))
+    })
 }
 
 extern "C" fn h_for_in_next<H: JitHost>(ctx: *mut JitCtx, pc: u32, d: u32, a: u32) -> u32 {
-    answer::<H>(ctx, pc, |ctx, host| host.jit_for_in_next(ctx.frame(pc), d as u8, a as u8))
+    answer::<H>(ctx, pc, |ctx, host| {
+        host.jit_for_in_next(ctx.frame(pc), d as u8, a as u8)
+    })
 }
 
 extern "C" fn h_iterator_step<H: JitHost>(ctx: *mut JitCtx, pc: u32, d: u32, i: u32, n: u32) -> u32 {

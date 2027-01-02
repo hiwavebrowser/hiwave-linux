@@ -18,8 +18,8 @@ pub use sg_heap::{BorrowedGuard, BorrowedSpan};
 use sg_object::{object, table, Attributes, PropertyKey, Root, Seed, ShapeTable};
 use sg_value::Value;
 use sg_vm::{
-    intrinsic, is_agent_register, names, Attrs, BytesInfo, Callable, Class, Cursor, Key, Kind, OutOfMemory, Own,
-    PlainDescriptor, PropIc, Put, Room, Store, Word, MOST_BYTES,
+    intrinsic, is_agent_register, names, Attrs, BytesInfo, Callable, Class, Cursor, Key, Kind, Listed, OutOfMemory,
+    Own, PropIc, Put, Room, ShapeNow, Store, Word, MOST_BYTES,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -28,6 +28,7 @@ use std::rc::Rc;
 
 mod buffer_source;
 mod ic;
+mod listing;
 mod metadata;
 mod weak;
 pub use weak::CollectHandle;
@@ -135,7 +136,7 @@ pub(crate) struct Roots {
     pub(crate) turn_symbols: RefCell<Vec<Value>>,
     /// The active realm's globals, swapped in O(1) on realm switch so `global_get`/`global_put` stay a single index.
     pub(crate) globals: RefCell<Vec<Global>>,
-    pub(crate) realms: RefCell<Vec<Option<RealmData>>>,
+    pub(crate) realms: RefCell<Vec<Option<Box<RealmData>>>>,
     pub(crate) active_realm: Cell<u32>,
     pub(crate) global_atoms: RefCell<Vec<u32>>,
     pub(crate) pins: RefCell<Vec<Option<Value>>>,
@@ -255,7 +256,7 @@ impl HeapStore {
             shape_symbols: RefCell::default(),
             turn_symbols: RefCell::default(),
             globals: RefCell::default(),
-            realms: RefCell::new(vec![Some(RealmData::default())]),
+            realms: RefCell::new(vec![Some(Box::default())]),
             active_realm: Cell::new(0),
             global_atoms: RefCell::default(),
             pins: RefCell::default(),
@@ -293,6 +294,17 @@ impl HeapStore {
 
     pub fn counters(&self) -> Counters {
         self.heap.counters()
+    }
+
+    /// Forces no collection until [`HeapStore::begin_stress`], so that a test need not build the library under them.
+    #[cfg(feature = "hold-stress")]
+    pub fn hold_stress(&self) {
+        self.heap.hold_stress();
+    }
+
+    #[cfg(feature = "hold-stress")]
+    pub fn begin_stress(&self) {
+        self.heap.begin_stress();
     }
 
     /// How many keys and element slots have been walked so far, for tests that bound the work of an operation. It
@@ -697,7 +709,7 @@ impl Store for HeapStore {
         let raw = tag.as_int32()?;
         let code = id.as_int32().expect("a function's code") as u32;
         Some(match raw & TAG_MASK {
-            NATIVE => Callable::Native(code),
+            NATIVE => Callable::Native { code, realm: (raw >> 2) as u32 },
             SCRIPT => Callable::Script { code, realm: (raw >> 2) as u16, this: None },
             _ => Callable::Script { code, realm: (raw >> 2) as u16, this: Some(self.fixed(object, C)) },
         })
@@ -1075,11 +1087,11 @@ impl Store for HeapStore {
         self.roots.active_realm.get()
     }
 
-    fn new_realm(&self) -> u32 {
+    fn new_realm(&self) -> Option<u32> {
         let mut realms = self.roots.realms.borrow_mut();
-        let id = u32::from(u16::try_from(realms.len()).expect("fewer than 65536 realms"));
-        realms.push(Some(RealmData::default()));
-        id
+        let id = u16::try_from(realms.len()).ok()?;
+        realms.push(Some(Box::default()));
+        Some(id.into())
     }
 
     fn switch_realm(&self, realm: u32) {
@@ -1152,10 +1164,6 @@ impl Store for HeapStore {
     fn ic_get_elem(&self, object: Value, index: u32) -> Option<Value> { self.ic_get_elem_impl(object, index) }
     #[inline]
     fn ic_set_elem(&self, object: Value, index: u32, value: Value) -> bool { self.ic_set_elem_impl(object, index, value) }
-    #[inline]
-    fn ic_get_typed_elem(&self, object: Value, index: u32) -> Option<Value> { self.ic_get_typed_elem_impl(object, index) }
-    #[inline]
-    fn ic_set_typed_elem(&self, object: Value, index: u32, value: Value) -> bool { self.ic_set_typed_elem_impl(object, index, value) }
     fn ic_plan_elem(&self, object: Value) -> Option<PropIc> { self.ic_plan_elem_impl(object) }
     #[inline]
     fn ic_get_keyed(&self, object: Value, key: Value, ic: PropIc) -> Option<Value> { self.ic_get_keyed_impl(object, key, ic) }
@@ -1171,39 +1179,12 @@ impl Store for HeapStore {
     fn string_key(&self, string: &Cell<Value>) -> Result<Key, OutOfMemory> { self.string_key_impl(string) }
     #[inline(always)]
     fn script_function_tag(&self, realm: u32) -> u32 { self.script_function_tag_impl(realm) }
-    #[inline(always)]
-    fn fast_shape_bits(&self, object: Value) -> u32 { self.fast_shape_bits_impl(object) }
     #[inline]
-    fn new_atom_array(&self, proto: &Cell<Value>, atoms: &[u32]) -> Result<Option<Value>, OutOfMemory> {
-        self.new_atom_array_impl(proto, atoms)
-    }
+    fn shape_now(&self, object: Value) -> Option<ShapeNow> { self.shape_now_impl(object) }
+    fn listing(&self, object: Value, what: Listed, out: &mut Vec<(Key, u32)>) -> Option<ShapeNow> { self.listing_impl(object, what, out) }
+    fn inherits_no_names(&self, object: Value) -> bool { self.inherits_no_names_impl(object) }
     #[inline]
-    fn new_dense_array_from_slots(
-        &self,
-        proto: &Cell<Value>,
-        source: Value,
-        slots: &[u32],
-    ) -> Result<Option<Value>, OutOfMemory> {
-        self.new_dense_array_from_slots_impl(proto, source, slots)
-    }
-    #[inline]
-    fn fast_for_in_atoms(&self, object: Value, out_atoms: &mut Vec<u32>) -> Option<u32> {
-        self.fast_for_in_atoms_impl(object, out_atoms)
-    }
-    #[inline]
-    fn fast_own_enum_atoms(&self, object: Value, out_atoms: &mut Vec<u32>) -> bool {
-        self.fast_own_enum_atoms_impl(object, out_atoms)
-    }
-    #[inline]
-    fn fast_plain_data_props(&self, object: Value, out: &mut Vec<(Key, u32)>) -> Option<u32> {
-        self.fast_plain_data_props_impl(object, out)
-    }
-    #[inline(always)]
-    fn fast_read_slot(&self, object: Value, encoded_slot: u32) -> Option<Value> {
-        self.fast_read_slot_impl(object, encoded_slot)
-    }
-    #[inline]
-    fn fast_plain_descriptor(&self, object: Value, obj_proto: Value) -> Option<PlainDescriptor<Value>> {
-        self.fast_plain_descriptor_impl(object, obj_proto)
-    }
+    fn listed_value(&self, object: Value, place: u32) -> Value { self.listed_value_impl(object, place) }
+    fn descriptor_fields(&self, object: Value, object_proto: Value) -> Option<[Option<Value>; 6]> { self.descriptor_fields_impl(object, object_proto) }
+    fn packed_array(&self, proto: &Cell<Value>, values: &[Cell<Value>]) -> Option<Value> { self.packed_array_impl(proto, values) }
 }

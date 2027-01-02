@@ -477,9 +477,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
             flags: n.flags,
             start_pred: startpredicate::predicate_for_re(n),
             #[cfg(feature = "utf16")]
-            one_byte_start_pred: startpredicate::one_byte_predicate_for_re(n),
-            #[cfg(feature = "utf16")]
-            u16_start_pred: startpredicate::u16_predicate_for_re(n),
+            first_unit: crate::firstunit::first_unit(n),
         },
     };
     emitter.emit_node(&n.node);

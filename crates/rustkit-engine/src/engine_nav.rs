@@ -97,7 +97,8 @@ impl Engine {
             };
         }
         if let Some(script) = self.javascript_href_at_point(id, viewport_x, viewport_y) {
-            if let Err(e) = self.execute_script(id, &script) {
+            // The link's script is the page's code, not the host's.
+            if let Err(e) = self.execute_as_page_script(id, &script) {
                 debug!(?id, ?e, "javascript: link threw");
             }
         }
@@ -959,12 +960,8 @@ impl Engine {
             .and_then(|v| v.to_str().ok())
             .and_then(ReferrerPolicy::parse_header);
 
-        let csp_headers: Vec<String> = response
-            .headers
-            .get_all("content-security-policy")
-            .iter()
-            .filter_map(|v| v.to_str().ok().map(str::to_string))
-            .collect();
+        let csp_headers: Vec<String> =
+            frame_checks::values(&response.headers, "content-security-policy").into_iter().map(Cow::into_owned).collect();
 
         // A 204 or 205 aborts the navigation (HTML, "process a navigate
         // response"): the document on screen stays and keeps running. It
@@ -1287,13 +1284,13 @@ impl Engine {
             let page_policy = FetchPolicy::for_page(url.clone(), None)
                 .with_cache_site(self.cache_site(id))
                 .held_to(self.subresource_referrer(id).document)
-                .with_cookie_site(CookieSite::of_documents([Some(&url)]))
-                .with_connect_src(web_sockets::connect_src(&csp_headers, Some(&document)));
+                .with_cookie_site(CookieSite::of_documents([Some(&url)]));
             // FETCH-REFERRER-POLICY: the page's scripts follow its referrer policy (the header,
             // then a <meta name=referrer> the parse has seen). A meta that script inserts later
             // comes with each request (`NetRequest::document_referrer_policy`).
             page_policy.set_referrer_policy(self.subresource_referrer(id).policy);
             script_policy = Some(Arc::new(page_policy));
+            bindings.set_policies(csp_headers);
             bindings.set_module_base(url.as_str());
             // The script-network bridge exists only with a policy to
             // answer it, and only if enabled.
@@ -1446,6 +1443,10 @@ impl Engine {
         // took, including a fetch that outlasted the subresources, does
         // not spend it.
         if let Some(feed) = scripts {
+            // Not before: a load that was left has no use for its text.
+            if let Some(bindings) = self.views.get(&id).and_then(|view| view.bindings.as_ref()) {
+                bindings.set_page_text(html);
+            }
             let budget = std::time::Duration::from_millis(self.config.script_budget_ms);
             self.run_page_scripts(
                 id,

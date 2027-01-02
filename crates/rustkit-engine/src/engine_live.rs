@@ -21,6 +21,10 @@ async fn fetch_frame_module(
 ) -> Result<rustkit_js::FetchedModule, String> {
     let other_origin = || "not same-origin with the frame".to_string();
     let url = Url::parse(&wanted.url).ok().filter(|url| url.origin() == frame.origin()).ok_or_else(other_origin)?;
+    if let Some(blob) = &wanted.blob {
+        let module = rustkit_net::policy::blob_module(&url, &blob.bytes, &blob.mime, wanted.integrity.as_deref()).map_err(|e| format!("{e:?}"))?;
+        return Ok(rustkit_js::FetchedModule { final_url: module.final_url.to_string(), source: module.source });
+    }
     let response = fetch_in_turn(loader, referrer.get_for(url, RequestDestination::Script)).await.map_err(|e| e.to_string())?;
     if !of_the_frame(frame, &response) {
         return Err(other_origin());
@@ -667,8 +671,9 @@ impl Engine {
                 debug!(error = %e, "frames: the layout before a frame's load failed");
             }
         }
+        let frame_src = (!idle).then(|| self.frame_src(id));
         let mut prefetched_frames = self
-            .prefetch_same_origin_frames(&requests, &ancestry, page_url.as_ref(), &referrer, MAX_FRAME_DEPTH)
+            .prefetch_same_origin_frames(&requests, &ancestry, page_url.as_ref(), &referrer, &frame_src)
             .await;
         for request in requests {
             changed |= self.drop_frame(id, request.node);
@@ -677,9 +682,7 @@ impl Engine {
             // (a stated deviation: Chrome caps the frame count, not the
             // depth). Past it, the floor: no document, no window, one `load`.
             if ancestry.len() > MAX_FRAME_DEPTH {
-                if let Some(parent) = parent_of_view(self, id) {
-                    let _ = parent.frame_loaded(request.node, false);
-                }
+                self.leave_frame_blank(id, request.node, None);
                 continue;
             }
             // Chrome's recursion check (Blink allows one level of
@@ -708,9 +711,7 @@ impl Engine {
             // are not acted on in this stage.
             if request.sandbox.is_some() || (!blank && !same_origin) {
                 // The cross-origin floor: no request, no document, one `load`.
-                if let Some(parent) = parent_of(self, id) {
-                    let _ = parent.frame_loaded(request.node, false);
-                }
+                self.leave_frame_blank(id, request.node, None);
                 continue;
             }
             // A spare the page half attached inside the insertion
@@ -726,6 +727,9 @@ impl Engine {
             // it is the blank document plus what script wrote into it since
             // the insertion, and `document.write` already ran those scripts.
             let was_adopted = adopted.is_some();
+            // A blank document has its creator's policies: for its sockets as they were when its frame was asked for.
+            let mut own_frame_src = frame_src.clone();
+            let mut own_policies = request.policies.clone();
             // After the waits above, before the child is told its size and pixel ratio.
             self.enter_scale(id);
             let (child, document, target, width, height) = if let Some((child, (width, height))) = adopted {
@@ -739,51 +743,24 @@ impl Engine {
                 };
                 (child, document, target, width, height)
             } else {
-            // The document's URL is the response's, after redirects; it is
-            // same-origin only when every URL of the chain is the page's
-            // origin (one that left and came back is not).
             let (html, target) = if blank {
                 ("<html><head></head><body></body></html>".to_string(), target)
             } else {
                 let fetched = match prefetched_frames.remove(&request.node) {
                     Some(res) => res,
                     None => {
-                        let mut asked = referrer.get_for(target.clone(), RequestDestination::Iframe);
-                        asked.cache_site = rustkit_http::fetch_site::framed_site(asked.cache_site.as_deref(), &target);
-                        fetch_in_turn(&loader, asked).await
+                        fetch_in_turn(&loader, frame_checks::document_request(&referrer, &request, &target, &frame_src)).await
                     }
                 };
-                let page_origin = page_url.as_ref().map(|page| page.origin());
-                let ours = |url: &Url| page_origin.as_ref().is_some_and(|origin| *origin == url.origin());
-                match fetched {
-                    Ok(response) if response.redirect_chain.iter().any(|(url, _)| !ours(url)) || !ours(&response.url) => {
-                        // The cross-origin floor, as for a cross-origin `src`.
-                        if let Some(parent) = parent_of(self, id) {
-                            let _ = parent.frame_loaded(request.node, false);
-                        }
-                        continue;
+                match self.frame_answer(fetched, &target, &ancestry).await {
+                    FrameAnswer::Document(markup, url, policies) => {
+                        own_frame_src = Some(Arc::new(rustkit_net::FrameSrc::new(&url, policies.iter().map(String::as_str))));
+                        own_policies = policies;
+                        (markup, url)
                     }
-                    // No content: a blank document, whatever type it names.
-                    Ok(response) if matches!(response.status.as_u16(), 204 | 205) => (String::new(), response.url.clone()),
-                    Ok(response) if response.ok() => {
-                        let (url, headers) = (response.url.clone(), response.headers.clone());
-                        let body = response.bytes().await.unwrap_or_default();
-                        let kind = DocumentType::of(&headers, &body, |t| self.plays(t));
-                        if kind == DocumentType::File {
-                            // Chrome downloads it: the frame keeps its
-                            // initial document and hears no `load`.
-                            continue;
-                        }
-                        let text = if kind.needs_text() { kind.text(&headers, &body) } else { String::new() };
-                        (kind.markup(text, &url), url)
-                    }
-                    Ok(response) => (String::new(), response.url.clone()),
-                    // No response to decide on (the loader refused a
-                    // redirect, or the request failed): the floor too.
-                    Err(_) => {
-                        if let Some(parent) = parent_of(self, id) {
-                            let _ = parent.frame_loaded(request.node, false);
-                        }
+                    FrameAnswer::Kept => continue,
+                    FrameAnswer::Blank(why) => {
+                        self.leave_frame_blank(id, request.node, why);
                         continue;
                     }
                 }
@@ -791,9 +768,7 @@ impl Engine {
             // With the engine's scripting setting, as the top-level load
             // parses (HTML §13.2.3.5: `<noscript>` content is text).
             let Ok(document) = Document::parse_html_scripted(&html, self.config.javascript_enabled) else {
-                if let Some(parent) = parent_of(self, id) {
-                    let _ = parent.frame_loaded(request.node, false);
-                }
+                self.leave_frame_blank(id, request.node, None);
                 continue;
             };
             let document = Rc::new(document);
@@ -819,6 +794,7 @@ impl Engine {
                     child.inherit_origin_from(parent);
                 }
             }
+            child.set_policies(own_policies);
             let attached = bound.is_ok()
                 && parent_of(self, id).is_some_and(|parent| matches!(parent.attach_frame(request.node, &child), Ok(true)));
             if !attached {
@@ -881,6 +857,14 @@ impl Engine {
                 child.set_view_control(Some(control));
             }
             self.attach_editing(fid, &child);
+            let storage = if was_adopted {
+                self.views.get_mut(&id).and_then(|page| page.doc.spare_storage.take())
+            } else {
+                self.share_site_data(id, &child, &target)
+            };
+            if let Some((storage, frame)) = storage.zip(self.views.get(&fid)) {
+                storage.belongs_to(frame.storage_key());
+            }
             let page = self.views.get(&id).map(|view| (view.inspector.clone(), Rc::new(view.script_sizes.for_frame(&view.inspector))));
             if let Some(frame) = self.views.get_mut(&fid) {
                 if let Some((_, sizes)) = &page {
@@ -893,6 +877,7 @@ impl Engine {
                 frame.doc.url = Some(target.clone());
                 frame.doc.document = Some(document.clone());
                 frame.doc.script_policy = policy.clone();
+                frame.doc.frame_src = own_frame_src;
                 frame.announced_viewport = Some((bounds.width, bounds.height));
                 ((frame.zoom, frame.backing), frame.bounds_are_css) = (scale, true);
                 // Not yet scanned for its markup frames: the first turn of
@@ -1162,8 +1147,13 @@ impl Engine {
             return;
         }
         child.inherit_origin_from(parent);
+        // Script uses the spare inside the insertion, before it is a frame of ours.
+        let storage = self.share_site_data(id, &child, &blank);
         match parent.offer_spare(child) {
             Ok(true) => {
+                if let Some(view) = self.views.get_mut(&id) {
+                    view.doc.spare_storage = storage;
+                }
                 debug!(target: "frames_spare", outcome = "built");
                 use std::sync::atomic::Ordering::Relaxed;
                 let built = SPARES_BUILT.fetch_add(1, Relaxed) + 1;
@@ -1507,8 +1497,8 @@ impl Engine {
         }
     }
 
-    /// A frame request the page made during this turn, or a frame whose box this turn resized, asks for
-    /// the next turn at once (see [`Self::pump_live`]).
+    /// A frame request the page made during this turn, a frame whose box this turn resized, or a `storage` event
+    /// that came after its document's delivery, asks for the next turn at once (see [`Self::pump_live`]).
     pub(crate) fn frame_requests_wake(&mut self, id: EngineViewId, mut out: LivePump) -> LivePump {
         self.follow_frame_boxes(id);
         let resized = self
@@ -1520,7 +1510,7 @@ impl Engine {
             .get(&id)
             .and_then(|v| v.doc.live_bindings())
             .is_some_and(|bindings| bindings.has_frame_requests());
-        if asked || resized {
+        if asked || resized || self.storage_events_wait(id) {
             out.next_timer_ms = Some(0);
         }
         out

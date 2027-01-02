@@ -3,9 +3,9 @@
         return;
     }
 
-    const matchClass = 'hiwave-find-match';
+    const matchClass = 'zen-find-match';
     const activeClass = 'active';
-    const styleId = 'hiwave-find-style';
+    const styleId = 'zen-find-style';
     const skipTags = ['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TEXTAREA', 'INPUT'];
 
     function installStyle() {
@@ -129,7 +129,7 @@
         element.scrollIntoView({ block: 'center', behavior: 'auto' });
     }
 
-    const hiwaveFind = {
+    const zenFind = {
         matches: [],
         currentIndex: -1,
         lastQuery: '',
@@ -196,5 +196,5 @@
         },
     };
 
-    window.__hiwaveFind = hiwaveFind;
+    window.__hiwaveFind = zenFind;
 })();

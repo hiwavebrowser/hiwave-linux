@@ -134,8 +134,8 @@ pub mod kept {
         TEMPORAL: 97, 8;
         /// `%ShadowRealm.prototype%`.
         SHADOW_REALM: 105, 1;
-        /// Internal fixed-slot holder of unmodified `RegExp` / `RegExp.prototype` intrinsic getters & methods.
-        REGEXP_INTRINSICS: 106, 1;
+        /// What `RegExp.prototype` had when the realm was made, to see whether the program changed it.
+        REGEXP_MADE: 106, 1;
     }
 }
 

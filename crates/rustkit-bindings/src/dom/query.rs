@@ -33,8 +33,13 @@ pub(super) fn query_walk(
 
 /// A bare `#id` selector with no combinators, escapes, classes, attributes, or pseudo-classes.
 pub(super) fn exact_id_selector(selector: &str) -> Option<&str> {
-    let rest = selector.trim().strip_prefix('#')?;
+    let rest = css_trim(selector).strip_prefix('#')?;
     is_simple_ident(rest).then_some(rest)
+}
+
+/// Without CSS's white space around it. U+000B and a no-break space are none: a selector with one is wrong, or another name.
+fn css_trim(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\n', '\r', '\u{c}'])
 }
 
 #[inline]
@@ -66,13 +71,13 @@ fn is_simple_lower_attr(s: &str) -> bool {
 }
 
 fn parse_simple_attr_bracket(bracketed: &str) -> Option<(&str, Option<&str>)> {
-    let inner = bracketed.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let inner = css_trim(bracketed.strip_prefix('[')?.strip_suffix(']')?);
     if let Some((attr, raw_val)) = inner.split_once('=') {
-        let attr = attr.trim();
+        let attr = css_trim(attr);
         if !is_simple_lower_attr(attr) {
             return None;
         }
-        let raw_val = raw_val.trim();
+        let raw_val = css_trim(raw_val);
         let val = if let Some(v) = raw_val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
             if v.contains(['"', '\\', ']']) {
                 return None;
@@ -94,7 +99,7 @@ fn parse_simple_attr_bracket(bracketed: &str) -> Option<(&str, Option<&str>)> {
 }
 
 pub(super) fn parse_simple_selector(selector: &str) -> Option<SimpleSelector<'_>> {
-    let s = selector.trim();
+    let s = css_trim(selector);
     if let Some(id) = s.strip_prefix('#') {
         return is_simple_ident(id).then_some(SimpleSelector::Id(id));
     }
@@ -131,6 +136,12 @@ fn has_class_exact(node: &Node, wanted: &str) -> bool {
 }
 
 #[inline]
+fn has_value(node: &Node, name: &str, wanted: &str) -> bool {
+    node.get_attribute(name)
+        .is_some_and(|v| v == wanted || (v.eq_ignore_ascii_case(wanted) && rustkit_dom::value_ignores_case(name)))
+}
+
+#[inline]
 fn matches_tag(node: &Node, wanted: &str) -> bool {
     match &node.node_type {
         rustkit_dom::NodeType::Element { tag_name, namespace, .. } => {
@@ -158,9 +169,9 @@ fn query_simple_walk(
                 SimpleSelector::TagClass(t, c) => matches_tag(child, t) && has_class_exact(child, c),
                 SimpleSelector::Id(id) => child.get_attribute("id") == Some(*id),
                 SimpleSelector::HasAttr(a) => child.get_attribute(a).is_some(),
-                SimpleSelector::AttrEq(a, v) => child.get_attribute(a) == Some(*v),
+                SimpleSelector::AttrEq(a, v) => has_value(child, a, v),
                 SimpleSelector::TagHasAttr(t, a) => matches_tag(child, t) && child.get_attribute(a).is_some(),
-                SimpleSelector::TagAttrEq(t, a, v) => matches_tag(child, t) && child.get_attribute(a) == Some(*v),
+                SimpleSelector::TagAttrEq(t, a, v) => matches_tag(child, t) && has_value(child, a, v),
             };
             if hit {
                 out.push(child.clone());
@@ -191,8 +202,8 @@ pub(super) fn try_simple_selector_collect(
     let simple = parse_simple_selector(selector)?;
     if first {
         if let SimpleSelector::Id(id) = simple {
-            if let Some(hit) = document.get_element_by_id(id) {
-                if hit.get_attribute("id") == Some(id) && super::serialize::is_descendant(&hit, scope) {
+            if let Some(hit) = document.first_element_with_id(id) {
+                if super::serialize::is_descendant(&hit, scope) {
                     return Some(vec![hit]);
                 }
             }
@@ -233,7 +244,7 @@ pub(super) fn collect_by_tag_or_class(scope: &Rc<Node>, is_tag: bool, arg: &str)
 /// with that id. None for anything else: a list, a sibling combinator after
 /// the id, a compound with more than the id (`#a.b p`), an escape in it.
 pub(super) fn query_id_anchor(selector: &str) -> Option<&str> {
-    let s = selector.trim();
+    let s = css_trim(selector);
     if s.contains(',') {
         return None;
     }

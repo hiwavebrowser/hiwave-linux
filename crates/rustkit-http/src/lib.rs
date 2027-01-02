@@ -23,7 +23,9 @@ use url::Url;
 
 mod addr;
 mod exchange;
+pub mod network;
 mod pool;
+mod session;
 pub mod cookies;
 pub mod same_site;
 pub mod fetch_site;
@@ -31,15 +33,23 @@ pub mod websocket;
 #[cfg(test)]
 mod body_sink_tests;
 #[cfg(test)]
+mod cookie_bytes_tests;
+#[cfg(test)]
 mod cookies_persist_tests;
 #[cfg(test)]
+mod head_bytes_tests;
+#[cfg(test)]
 mod host_header_tests;
+#[cfg(test)]
+mod network_tests;
 #[cfg(test)]
 mod no_body_tests;
 #[cfg(test)]
 mod pool_tests;
 #[cfg(test)]
 mod redirect_method_tests;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod silence_tests;
 pub use cookies::{CookieChange, CookieJar, CookieKey, CookieObserver, CookieSource, PersistentCookie, SameSite};
@@ -468,7 +478,7 @@ pub fn default_user_agent() -> String {
 async fn platform_roots() -> Result<Arc<RootStore>, HttpError> {
     static ROOTS: std::sync::LazyLock<RootsCell> = std::sync::LazyLock::new(RootsCell::default);
     #[cfg(any(test, feature = "test-hooks"))]
-    if let Some((cell, load)) = ROOTS_OVERRIDE.with(|o| o.borrow().as_ref().map(|(c, l, _)| (c.clone(), l.clone()))) {
+    if let Some((cell, load, _)) = roots_override() {
         return cell.get(load, ROOT_LOAD_FAILURE_HOLD).await;
     }
     ROOTS.get(Arc::new(load_platform_roots), ROOT_LOAD_FAILURE_HOLD).await
@@ -591,6 +601,12 @@ thread_local! {
     static ROOTS_OVERRIDE: std::cell::RefCell<RootsOverride> = const { std::cell::RefCell::new(None) };
 }
 
+/// The override of the thread a connection is made for.
+#[cfg(any(test, feature = "test-hooks"))]
+fn roots_override() -> RootsOverride {
+    network::roots_or(|| ROOTS_OVERRIDE.with(|o| o.borrow().clone()))
+}
+
 /// The attempts to load the platform roots on this thread since
 /// [`fail_platform_roots_on_this_thread`]; the override ends when this is dropped.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -617,10 +633,9 @@ impl Drop for PlatformRootsProbe {
 /// Test seam (NET-LAZY-TLS; the `test-hooks` feature, never in a shipped build): until the
 /// returned probe is dropped, every load of the platform roots for a connection made ON THIS
 /// THREAD finds none and fails with `reason` (the keychain read that flakes under load), and is
-/// counted. Its own store and failure hold, outside the process cache. The override is read on
-/// the connecting thread: a connection made on another thread (a multi-thread runtime's worker)
-/// does not see it, and `loads() == 0` would then hold for the wrong reason, so use it with a
-/// current-thread runtime.
+/// counted. Its own store and failure hold, outside the process cache. The override goes with a
+/// request to the network runtime ([`network::run`]); a request made on another thread does not see
+/// it, and `loads() == 0` would then hold for the wrong reason.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub fn fail_platform_roots_on_this_thread(reason: &str) -> PlatformRootsProbe {
@@ -958,7 +973,7 @@ impl Client {
         let mut headers = headers;
         if let Some(jar) = jar {
             if !headers.contains_key(http::header::COOKIE) {
-                if let Some(value) = jar.header_for(&url, false, access).and_then(|v| HeaderValue::from_str(&v).ok()) {
+                if let Some(value) = jar.header_value(&url, access) {
                     headers.insert(http::header::COOKIE, value);
                 }
             }
@@ -1032,6 +1047,27 @@ impl Client {
     /// timeout, however long it takes as a whole. The status is there as soon as the headers came, also if
     /// the body then failed.
     async fn send_once(
+        &self,
+        host: &str,
+        port: u16,
+        method: &Method,
+        url: &Url,
+        headers: &HeaderMap,
+        body: &Option<Bytes>,
+    ) -> (Option<StatusCode>, Result<RawResponse, HttpError>) {
+        // A sink may wait for the user or a disk, which a network thread must not: its exchange stays here.
+        if self.sink.is_some() {
+            return self.exchange(host, port, method, url, headers, body).await;
+        }
+        let (client, host, method, url) = (self.clone(), host.to_string(), method.clone(), url.clone());
+        let (headers, body) = (headers.clone(), body.clone());
+        network::run(async move { Ok(client.exchange(&host, port, &method, &url, &headers, &body).await) })
+            .await
+            .unwrap_or_else(|e| (None, Err(e)))
+    }
+
+    /// One request and its answer, within the limit on silence.
+    async fn exchange(
         &self,
         host: &str,
         port: u16,
@@ -1146,17 +1182,13 @@ image/avif,image/webp,*/*;q=0.8",
                 written.push(name);
                 continue;
             }
-            let value = headers
-                .get(*name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-                .or_else(|| {
-                    // br and zstd go to potentially trustworthy URLs only (h2 is TLS, so always).
-                    let default = if *name == "accept-encoding" { Some(accept_encoding_for(url)) } else { *default };
-                    header_default(name, default, headers).map(str::to_string)
-                });
+            let value = headers.get(*name).cloned().or_else(|| {
+                // br and zstd go to potentially trustworthy URLs only (h2 is TLS, so always).
+                let default = if *name == "accept-encoding" { Some(accept_encoding_for(url)) } else { *default };
+                header_default(name, default, headers).map(HeaderValue::from_static)
+            });
             if let Some(v) = value {
-                writeln!(request, "{}: {}\r", canonical(name), v)?;
+                write_header(&mut request, &canonical(name), &v);
                 written.push(name);
             }
         }
@@ -1170,9 +1202,7 @@ image/avif,image/webp,*/*;q=0.8",
             {
                 continue;
             }
-            if let Ok(v) = value.to_str() {
-                writeln!(request, "{}: {}\r", canonical(name.as_str()), v)?;
-            }
+            write_header(&mut request, &canonical(name.as_str()), value);
         }
 
         // Content-Length for body
@@ -1196,33 +1226,19 @@ image/avif,image/webp,*/*;q=0.8",
         // Continue, 103 Early Hints) come ahead of the final one on the same
         // connection and are discarded with their headers (RFC 9110 §15.2);
         // 101 Switching Protocols is final.
+        if reader.fill_buf().await?.is_empty() {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        exchange::heard();
         let mut room = HEAD_MAX;
         let (version, status, response_headers) = loop {
-            let mut status_line = String::new();
+            let mut status_line = Vec::new();
             let read_n = read_head_line(reader, &mut status_line, &mut room).await?;
             if read_n == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             }
-            let (version, status) = parse_status_line(&status_line)?;
-
-            let mut response_headers = HeaderMap::new();
-            loop {
-                let mut line = String::new();
-                read_head_line(reader, &mut line, &mut room).await?;
-                let line = line.trim();
-                if line.is_empty() {
-                    break;
-                }
-
-                if let Some((name, value)) = line.split_once(':') {
-                    if let (Ok(n), Ok(v)) = (
-                        HeaderName::try_from(name.trim()),
-                        HeaderValue::try_from(value.trim()),
-                    ) {
-                        add_header(&mut response_headers, n, v)?;
-                    }
-                }
-            }
+            let (version, status) = parse_status_line(&String::from_utf8_lossy(&status_line))?;
+            let response_headers = read_headers(reader, &mut room).await?;
 
             if status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS {
                 trace!(status = %status, "Interim response skipped");
@@ -1491,18 +1507,10 @@ image/avif,image/webp,*/*;q=0.8",
     }
     let mut written: Vec<&str> = vec![];
     for (name, default) in ORDERED_H2 {
-        // Same as before the extract: a non-UTF-8 caller value falls through
-        // to the default (or is omitted when there is none).
-        let value = headers
-            .get(*name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .or_else(|| header_default(name, *default, headers).map(str::to_string));
-        if let Some(v) = value {
-            out.push((
-                HeaderName::from_static(*name),
-                HeaderValue::from_str(&v).unwrap_or_else(|_| HeaderValue::from_static("")),
-            ));
+        // The caller's value keeps its place whatever its bytes are.
+        let value = headers.get(*name).cloned().or_else(|| header_default(name, *default, headers).map(HeaderValue::from_static));
+        if let Some(value) = value {
+            out.push((HeaderName::from_static(name), value));
             written.push(name);
         }
     }
@@ -1750,7 +1758,7 @@ fn response_has_no_body(method: &Method, status: StatusCode) -> bool {
 
 /// The most a response's status line and headers may take, interim 1xx responses included: Chrome's
 /// limit (256 KiB, net::ERR_RESPONSE_HEADERS_TOO_BIG).
-const HEAD_MAX: usize = 256 * 1024;
+pub const HEAD_MAX: usize = 256 * 1024;
 /// The most one chunk-size line, with its extensions, may take.
 const CHUNK_LINE_MAX: usize = 16 * 1024;
 
@@ -1767,16 +1775,47 @@ fn chunk_line_error(error: HttpError) -> HttpError {
     }
 }
 
-/// `read_line`, taking its bytes from `room`: a server that never ends a line, or never ends its
+/// The header lines up to the empty one. Their values are bytes (RFC 9110 §5.5). A line that is no header is passed
+/// over, as one whose value has a control character is.
+async fn read_headers<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, room: &mut usize) -> Result<HeaderMap, HttpError> {
+    let (mut headers, mut line) = (HeaderMap::new(), Vec::new());
+    loop {
+        line.clear();
+        read_head_line(reader, &mut line, room).await?;
+        if line.trim_ascii().is_empty() {
+            return Ok(headers);
+        }
+        if let Some((name, value)) = header_of(&line) {
+            add_header(&mut headers, name, value)?;
+        }
+    }
+}
+
+/// The header on a line of an answer's head. Of a cookie only spaces, tabs and the line's end are trimmed: another
+/// control character around it refuses it, as in Chrome 148 (docs/diagnostics/2027-01-01/header_bytes).
+fn header_of(line: &[u8]) -> Option<(HeaderName, HeaderValue)> {
+    let colon = line.iter().position(|byte| *byte == b':')?;
+    let name = HeaderName::from_bytes(line[..colon].trim_ascii()).ok()?;
+    let mut value = line[colon + 1..].trim_ascii();
+    if name == http::header::SET_COOKIE {
+        value = &line[colon + 1..];
+        while let [b' ' | b'\t' | b'\r' | b'\n', rest @ ..] | [rest @ .., b' ' | b'\t' | b'\r' | b'\n'] = value {
+            value = rest;
+        }
+    }
+    Some((name, HeaderValue::from_bytes(value).ok()?))
+}
+
+/// A line with its end, taking its bytes from `room`: a server that never ends a line, or never ends its
 /// headers, gets an error and not all of memory.
 async fn read_head_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
-    line: &mut String,
+    line: &mut Vec<u8>,
     room: &mut usize,
 ) -> Result<usize, HttpError> {
-    let read = (&mut *reader).take(*room as u64).read_line(line).await?;
+    let read = (&mut *reader).take(*room as u64).read_until(b'\n', line).await?;
     *room -= read;
-    if *room == 0 && !line.ends_with('\n') {
+    if *room == 0 && !line.ends_with(b"\n") {
         return Err(HttpError::HeadersTooLarge(HEAD_MAX));
     }
     Ok(read)
@@ -1854,11 +1893,17 @@ struct SinkSlot {
     jar: std::sync::Mutex<Option<(Arc<CookieJar>, SiteAccess)>>,
 }
 
+/// A header line of an HTTP/1.1 request, with the value's bytes as they are. That no value ends its line is the type's
+/// doing: a [`HeaderValue`] cannot hold CR, LF, NUL or another control character but the tab.
+fn write_header(request: &mut Vec<u8>, name: &str, value: &HeaderValue) {
+    for part in [name.as_bytes(), b": ", value.as_bytes(), b"\r\n"] {
+        request.extend_from_slice(part);
+    }
+}
+
 fn keep_cookies(jar: &CookieJar, url: &Url, headers: &HeaderMap, access: SiteAccess) {
     for value in headers.get_all(http::header::SET_COOKIE) {
-        if let Ok(value) = value.to_str() {
-            jar.set(url, value, CookieSource::Http, access);
-        }
+        jar.set(url, value, CookieSource::Http, access);
     }
 }
 
@@ -1954,7 +1999,7 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
     let mut clean = false;
 
     loop {
-        let mut size_line = String::new();
+        let mut size_line = Vec::new();
         let mut room = CHUNK_LINE_MAX;
         if read_head_line(reader, &mut size_line, &mut room).await.map_err(chunk_line_error)? == 0 {
             // The peer closed before the terminating 0-size chunk. Keep what
@@ -1966,6 +2011,7 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
         }
 
         // RFC 9112 §7.1.1: chunk-size may be followed by chunk extensions.
+        let size_line = String::from_utf8_lossy(&size_line);
         let size_field = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_field, 16)
             .map_err(|_| HttpError::InvalidResponse("Invalid chunk size".to_string()))?;
@@ -1974,10 +2020,10 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
             // Drain any optional trailer lines up to the terminating empty CRLF.
             let mut trailer_room = HEAD_MAX;
             loop {
-                let mut trailer = String::new();
+                let mut trailer = Vec::new();
                 match read_head_line(reader, &mut trailer, &mut trailer_room).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) if trailer.trim().is_empty() => {
+                    Ok(_) if trailer.trim_ascii().is_empty() => {
                         clean = true;
                         break;
                     }
@@ -2143,28 +2189,10 @@ impl Client {
         let mut reader = BufReader::new(stream);
 
         let mut room = HEAD_MAX;
-        let mut status_line = String::new();
+        let mut status_line = Vec::new();
         read_head_line(&mut reader, &mut status_line, &mut room).await?;
-        let (_, status) = parse_status_line(&status_line)?;
-
-        let mut headers = HeaderMap::new();
-        loop {
-            let mut line = String::new();
-            read_head_line(&mut reader, &mut line, &mut room).await?;
-            let line = line.trim();
-            if line.is_empty() {
-                break;
-            }
-
-            if let Some((name, value)) = line.split_once(':') {
-                if let (Ok(n), Ok(v)) = (
-                    HeaderName::try_from(name.trim()),
-                    HeaderValue::try_from(value.trim()),
-                ) {
-                    add_header(&mut headers, n, v)?;
-                }
-            }
-        }
+        let (_, status) = parse_status_line(&String::from_utf8_lossy(&status_line))?;
+        let headers = read_headers(&mut reader, &mut room).await?;
 
         let content_length = headers
             .get("content-length")

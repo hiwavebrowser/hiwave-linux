@@ -951,7 +951,11 @@
         proto.cancel = function () { control(this, 'cancel'); cssGone(this, true); };
         proto.reverse = function () { __rk.unsupported('CSSAnimation', 'playbackRate'); };
         proto.updatePlaybackRate = function () { __rk.unsupported('CSSAnimation', 'playbackRate'); };
-        proto._relevant = function () { return !this._gone; };
+        // One that is over and no longer applies is not listed (Web Animations §4.5.5, "relevant").
+        proto._relevant = function () {
+            var c = this._css;
+            return !this._gone && (!c.ended || c.fill === 'forwards' || c.fill === 'both');
+        };
     }
     cssProto(CSSAnimation.prototype, 'animation');
     cssProto(CSSTransition.prototype, 'transition');
@@ -959,7 +963,7 @@
     // animations, in document order (Web Animations §5.4.1).
     function cssAnimations() {
         var out = [];
-        layer.css().forEach(function (info) {
+        layer.css(true).forEach(function (info) {
             var w = wrapCss(info);
             if (w) out.push(w);
         });
@@ -976,7 +980,7 @@
 
     function animationsOf(filter) {
         // Drop idle animations nobody can reach through getAnimations.
-        return cssAnimations().filter(filter).concat(all.filter(function (a) { return a._relevant() && filter(a); }));
+        return cssAnimations().concat(all).filter(function (a) { return a._relevant() && filter(a); });
     }
 
     g.Element.prototype.animate = function (keyframes, options) {

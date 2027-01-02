@@ -530,27 +530,28 @@ pub fn own_for_in_keys(scope: &Scope<Value>, shapes: &ShapeTable, object: Local,
         }
     }
     let id = shape(scope, object);
-    if shapes.is_dictionary(id) {
-        let mut has_shape_indices = false;
-        for (key, prop) in shapes.properties(id) {
-            if key.as_index().is_some() {
-                out.push((key, prop.attributes.contains(Attributes::ENUMERABLE)));
-                has_shape_indices = true;
-            }
-        }
-        if has_shape_indices {
-            out[start..].sort_unstable_by_key(|(key, _)| key.as_index());
-        }
-        for (key, prop) in shapes.properties(id) {
-            if key.as_index().is_none() && !key.is_symbol() && !key.is_private() {
-                out.push((key, prop.attributes.contains(Attributes::ENUMERABLE)));
-            }
-        }
-    } else {
-        shapes.visit_non_dict_entries(id, |key, _, attrs| {
+    if !shapes.is_dictionary(id) {
+        shapes.each_shared(id, |key, prop| {
             if !key.is_symbol() && !key.is_private() {
-                out.push((key, attrs.contains(Attributes::ENUMERABLE)));
+                out.push((key, prop.attributes.contains(Attributes::ENUMERABLE)));
             }
+            true
         });
+        return;
+    }
+    let mut has_shape_indices = false;
+    for (key, prop) in shapes.properties(id) {
+        if key.as_index().is_some() {
+            out.push((key, prop.attributes.contains(Attributes::ENUMERABLE)));
+            has_shape_indices = true;
+        }
+    }
+    if has_shape_indices {
+        out[start..].sort_unstable_by_key(|(key, _)| key.as_index());
+    }
+    for (key, prop) in shapes.properties(id) {
+        if key.as_index().is_none() && !key.is_symbol() && !key.is_private() {
+            out.push((key, prop.attributes.contains(Attributes::ENUMERABLE)));
+        }
     }
 }

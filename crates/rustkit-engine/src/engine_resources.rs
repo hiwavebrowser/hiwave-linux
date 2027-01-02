@@ -1424,8 +1424,12 @@ impl Engine {
             if bindings.media_load_pending(node) {
                 continue;
             }
-            let status = bindings.mse_status(source, now, held).ok().flatten();
-            resized |= media.mse_status(node, status.as_deref());
+            // Asked only when it may have changed: a playing element comes here at every step.
+            let told = bindings.mse_at(source, now).map(|revision| (revision, held));
+            if !media.mse_knows(node, told) {
+                media.mse_told(node, told, bindings.mse_status(source, held).ok().flatten().as_deref());
+            }
+            resized |= media.mse_status(node);
         }
         resized
     }
@@ -1434,6 +1438,7 @@ impl Engine {
     /// the next present: [`media::MediaElements::take_mse_posted`]); a MediaSource whose
     /// video failed to decode is told, so it takes no more appends.
     pub(crate) fn show_mse(media: &mut media::MediaElements, bindings: &DomBindings) {
+        let _decode = wgate::bucket(wgate::HoldBucket::Decode);
         media.show_mse_frames(|source, t, skip_pts, f| {
             bindings.with_mse_video_if_changed(source, t, skip_pts, |codec, gop, shown_idx, pts| {
                 f(codec, gop, shown_idx, pts)
@@ -1451,6 +1456,7 @@ impl Engine {
     pub(crate) fn fire_media_events(media: &mut media::MediaElements, bindings: &DomBindings, id: EngineViewId) -> usize {
         let events = media.take_events();
         let mut detaches = media.take_detaches();
+        let _script = (!events.is_empty()).then(wgate::script_turn);
         for event in &events {
             if event.kind == media::MSE_DETACH {
                 if let Some(source) = detaches.pop_front() {
@@ -1487,7 +1493,7 @@ impl Engine {
         // With no calls too: `autoplay` may need to know of a click, and a page need not have script.
         view.media.apply_calls(calls, activated);
         let Some(view) = self.views.get(&id) else { return none };
-        if !reload.is_empty() || view.media.synced_for != Some(generation) || view.media.lost_element(&document) {
+        if !reload.is_empty() || view.media.awaits_load() || view.media.synced_for != Some(generation) || view.media.lost_element(&document) {
             // `sync` resolves URLs through the engine: the elements are taken out and put back.
             let mut media = std::mem::take(&mut self.views.get_mut(&id).expect("checked").media);
             // MSE-M2: a blob: URL may name a MediaSource (the bindings keep them).
@@ -1506,6 +1512,7 @@ impl Engine {
                 &media::can_play_type,
                 &attach,
             );
+            media.apply_left_calls();
             media.synced_for = Some(generation);
             let view = self.views.get_mut(&id).expect("checked");
             view.media = media;
@@ -1602,10 +1609,12 @@ impl Engine {
         tick.resized |= view.media.poll(backend.as_ref());
         if let Some(bindings) = view.doc.bindings.as_ref().filter(|_| !view.doc.script_retired) {
             tick.resized |= Self::poll_mse(&mut view.doc.media, bindings);
-            view.doc.media.play_mse(|| bindings.clock_now_ms() / 1000.0);
-            view.doc.media.feed_mse_audio(|id, from, to, f| {
+            view.doc.media.play_mse(|| bindings.media_now_ms() / 1000.0);
+            let cut = |id, t| bindings.take_mse_audio_cut(id, t);
+            let sounds = view.doc.media.feed_mse_audio(&self.page_sound, cut, |id, from, to, f| {
                 bindings.with_mse_audio(id, from, to, |codec, frames| f(codec, frames));
             });
+            bindings.set_media_playing(sounds, view.doc.media.mse_moving());
             Self::show_mse(&mut view.doc.media, bindings);
         }
         tick.resized |= view.media.take_mse_resized();
@@ -1613,22 +1622,32 @@ impl Engine {
         if tick.resized {
             *view.lay.media_sizes.borrow_mut() = view.media.video_sizes();
         }
-        // A playing element's position moved with no event: pushed so its getters read
-        // it (taken before the events, which carry their own state).
-        let quiet = view.media.take_quiet_states();
-        if let Some(bindings) = view.doc.bindings.as_ref().filter(|_| !view.doc.script_retired) {
-            let fired = Self::fire_media_events(&mut view.doc.media, bindings, id);
-            for (node, state) in quiet {
-                if let Err(e) = bindings.fire_media_event(node, None, Some(&state)) {
-                    debug!(?id, error = %e, "media state failed");
-                }
-            }
-            if fired > 0 {
-                inspector_glue::drain_errors(bindings, &view.inspector, "media");
-            }
-        }
+        Self::tell_media(view, id);
         self.sync_tab_audible(id);
         tick
+    }
+
+    /// The page's elements read what the media came to: the events, and what changed with none (a playing
+    /// element's position).
+    fn tell_media(view: &mut ViewState, id: EngineViewId) {
+        // Taken before the events, which carry their own state.
+        let quiet = view.media.take_quiet_updates();
+        let Some(bindings) = view.doc.bindings.as_ref().filter(|_| !view.doc.script_retired) else { return };
+        let fired = Self::fire_media_events(&mut view.doc.media, bindings, id);
+        for (node, change) in quiet {
+            let told = match change {
+                media::Quiet::State(state) => bindings.fire_media_event(node, None, Some(&state)).map(|()| true),
+                media::Quiet::Position(at) => bindings.set_media_time(node, at),
+            };
+            match told {
+                Ok(true) => {}
+                Ok(false) => view.doc.media.untold(node),
+                Err(e) => debug!(?id, error = %e, "media state failed"),
+            }
+        }
+        if fired > 0 {
+            inspector_glue::drain_errors(bindings, &view.inspector, "media");
+        }
     }
 
     /// VT2: a tab playing sound keeps full-rate timers while hidden, as Chrome's does, whichever of

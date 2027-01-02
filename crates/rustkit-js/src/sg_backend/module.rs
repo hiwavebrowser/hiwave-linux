@@ -2,18 +2,19 @@
 //! integrity, dynamic `import()`, and evaluation surface on `sg_bytecode::compile_module` and
 //! `sg_vm::Vm::{add_module, link, evaluate}`.
 
-use super::convert::format_halt;
+use super::convert::{format_halt, Blobs};
 use super::events::{describe_value, describe_value_up_to, error_frames, text_with_frames, SgDiag, Uncaught};
 use super::host::SgHostState;
+use super::program_cache::ModuleCache;
 use crate::limits::{page_text, stop_text, ExecutionDeadline};
 use crate::module_rules::{
-    of_realm, DynamicImportFailure, FetchedModule, ModuleHandle, ModuleState, RealmModuleRules, WantedModule,
+    of_realm, BlobBody, DynamicImportFailure, FetchedModule, ModuleHandle, ModuleState, RealmModuleRules, WantedModule,
     ELEMENT_SRC,
 };
 use crate::{JsError, JsRuntime};
 use sg_bytecode::{compile_module, CompileError};
 use sg_store::HeapStore;
-use sg_vm::{Args, ErrorKind, Halt, Local, ModuleId, Persistent, RealmId, Scope, ScriptOrigin, ThrowSite, Vm};
+use sg_vm::{Args, ErrorKind, Halt, LoadedModule as LoadedCode, Local, ModuleId, Persistent, RealmId, Scope, ScriptOrigin, ThrowSite, Vm};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -41,6 +42,9 @@ pub(crate) struct SgModuleHost {
     dynamic_failures: VecDeque<DynamicImportFailure>,
     /// Realms waiting for each `(url, integrity)` request handed to the host.
     waiting_realms: HashMap<WantedModule, Vec<usize>>,
+    cache: ModuleCache,
+    blobs: Blobs,
+    diag: Option<Rc<SgDiag>>,
 }
 
 struct Evaluating {
@@ -98,6 +102,10 @@ enum RootEntry {
 }
 
 impl SgModuleHost {
+    pub(crate) fn with_blobs(blobs: Blobs, diag: Rc<SgDiag>) -> Self {
+        SgModuleHost { blobs, diag: Some(diag), ..Self::default() }
+    }
+
     pub(crate) fn drop_realm(&mut self, vm: &Vm<HeapStore>, realm: usize) {
         self.rules.forget_realm(&realm);
         self.modules.retain(|(r, _), _| *r != realm);
@@ -124,6 +132,11 @@ impl SgModuleHost {
             }
         }
         self.dynamic_waiters = keep;
+    }
+
+    /// How many module sources were parsed.
+    pub(crate) fn parses(&self) -> u64 {
+        self.cache.parses
     }
 
     pub(crate) fn take_waiting_realms(&mut self, wanted: &WantedModule) -> Vec<usize> {
@@ -180,6 +193,19 @@ impl SgModuleHost {
         of_realm(&maps, &realm).and_then(|m| m.integrity(url).map(str::to_owned))
     }
 
+    fn compile(&mut self, vm: &Vm<HeapStore>, served: &str, source: &str) -> Result<LoadedCode, LoadError> {
+        self.cache.parses += 1;
+        let code = vm.compile_text(|stack| compile_module(source, stack)).map_err(|e| {
+            LoadError::Syntax(match e {
+                CompileError::Syntax(msg) => format!("SyntaxError: {msg}"),
+                CompileError::TooDeep => "RangeError: Maximum call stack size exceeded".to_owned(),
+                CompileError::TooLarge => "RangeError: Script too large".to_owned(),
+                CompileError::Unsupported(what) => format!("Unsupported: {what}"),
+            })
+        })?;
+        vm.load_module(code, served).map_err(|e| LoadError::Syntax(format!("module verification failed: {e:?}")))
+    }
+
     fn load_source(
         &mut self,
         vm: &Vm<HeapStore>,
@@ -191,17 +217,17 @@ impl SgModuleHost {
         if let Some(existing) = self.modules.get(&(realm, url.to_owned())) {
             return Ok(existing.id);
         }
-        let code = vm.compile_text(|stack| compile_module(source, stack)).map_err(|e| {
-            LoadError::Syntax(match e {
-                CompileError::Syntax(msg) => format!("SyntaxError: {msg}"),
-                CompileError::TooDeep => "RangeError: Maximum call stack size exceeded".to_owned(),
-                CompileError::TooLarge => "RangeError: Script too large".to_owned(),
-                CompileError::Unsupported(what) => format!("Unsupported: {what}"),
-            })
-        })?;
+        let code = match self.cache.get(url, served, source) {
+            Some(code) => code,
+            None => {
+                let code = self.compile(vm, served, source)?;
+                self.cache.insert(url, served, &code);
+                code
+            }
+        };
         let id = vm
-            .add_module(code, served)
-            .map_err(|e| LoadError::Syntax(format!("module verification failed: {e:?}")))?;
+            .add_loaded_module(&code)
+            .ok_or_else(|| LoadError::Syntax("module verification failed: None".to_owned()))?;
         let requests = vm.module_requests(id);
         let mut resolved_all = Vec::with_capacity(requests.len());
         for req in requests {
@@ -244,10 +270,20 @@ impl SgModuleHost {
         };
         if should_ask {
             let integrity = self.integrity_for(realm, url);
-            let wanted = WantedModule { url: url.to_owned(), integrity };
+            let blob = self.blob_behind(realm, url);
+            let wanted = WantedModule { url: url.to_owned(), integrity, blob };
             self.rules.requested.borrow_mut().push(wanted.clone());
             self.waiting_realms.entry(wanted).or_default().push(realm);
         }
+    }
+
+    fn blob_behind(&self, realm: usize, url: &str) -> Option<BlobBody> {
+        let name = url.split('#').next().filter(|name| name.starts_with("blob:"))?;
+        let store = self.blobs.borrow();
+        // The store goes by the runtime's numbers of its realms, not the engine's.
+        let realm = self.diag.as_ref().and_then(|diag| diag.realm_index_for_sg(u16::try_from(realm).ok()?))?;
+        let record = store.get(realm, name)?;
+        Some(BlobBody { bytes: record.bytes.clone(), mime: record.mime.clone() })
     }
 
     fn wire_newly_loaded(&mut self, vm: &Vm<HeapStore>, realm: usize, dep_url: &str, dep_id: ModuleId) {
@@ -313,10 +349,10 @@ impl SgModuleHost {
         url: &str,
         served: &str,
         source: &str,
-    ) -> Result<ModuleHandle, String> {
+    ) -> Result<(), String> {
         let key = (realm, url.to_owned());
         if self.modules.contains_key(&key) && self.roots.contains_key(&key) {
-            return Ok(ModuleHandle(url.to_owned(), realm));
+            return Ok(());
         }
         match self.load_source(vm, realm, url, served, source) {
             Err(LoadError::Syntax(err)) => return Err(err),
@@ -325,7 +361,7 @@ impl SgModuleHost {
             Ok(_) => {}
         }
         self.roots.insert(key, RootEntry::Loading);
-        Ok(ModuleHandle(url.to_owned(), realm))
+        Ok(())
     }
 
     fn record_supply(

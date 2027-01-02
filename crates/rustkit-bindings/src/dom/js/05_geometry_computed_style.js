@@ -1,14 +1,15 @@
     // What web_animations.js drives the engine's animated-style layer
     // with, kept on the host object. write: the element's entries,
     // `[[property, value, composite], ...]`, or null for none. css: the
-    // engine's CSS animations and transitions as of the last layout.
+    // engine's CSS animations and transitions as of the last layout, which
+    // `getAnimations()` (`read`) brings up to date first.
     // control: pause/play/cancel/finish one of them.
     __rk.animatedStyle = {
         write: function (el, entries) {
             var s = slotOf(el);
             N.animate(s.gen, s.id, entries ? JSON.stringify(entries) : null);
         },
-        css: function () { return JSON.parse(N.cssAnimations()); },
+        css: function (read) { return JSON.parse(N.cssAnimations(!!read)); },
         control: function (el, kind, id, op) { var s = slotOf(el); N.cssControl(s.gen, s.id, kind, id, op); },
         byId: function (id) { return wrap(id); }
     };
@@ -26,15 +27,25 @@
             ? new g.DOMRect(x, y, w, h)
             : { x: x, y: y, width: w, height: h, top: y, left: x, right: x + w, bottom: y + h };
     }
-    Element.prototype.getBoundingClientRect = function () {
-        var b = geom(this);
-        if (!b) return rect(0, 0, 0, 0);
-        return rect(b.x - scrollOffset('x'), b.y - scrollOffset('y'), b.rw, b.rh);
-    };
+    // An element's rect in the window, in one host call; null where it has no box.
+    function windowRect(el) {
+        var raw = info(el, 'rect');
+        if (!raw) return null;
+        var p = raw.split(' ');
+        return rect(+p[0], +p[1], +p[2], +p[3]);
+    }
+    Element.prototype.getBoundingClientRect = function () { return windowRect(this) || rect(0, 0, 0, 0); };
     Element.prototype.getClientRects = function () {
-        var b = geom(this);
-        var out = b ? [rect(b.x - scrollOffset('x'), b.y - scrollOffset('y'), b.rw, b.rh)] : [];
-        return out;
+        var r = windowRect(this);
+        return r ? [r] : [];
+    };
+    // What an IntersectionObserver reads of a target, in one host call (OBSERVER-ONE-CALL): its rect,
+    // or null where it has no box.
+    __rk.observedBox = function (el) {
+        var raw = info(el, 'observed');
+        if (!raw) return null;
+        var p = raw.split(' ');
+        return { x: p[0] - p[4], y: p[1] - p[5], w: +p[2], h: +p[3] };
     };
     function round(v) { return Math.round(v); }
     getter(HTMLElement.prototype, 'offsetWidth', function () { return round(finite(info(this, 'offsetWidth'))); });

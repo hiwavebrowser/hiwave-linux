@@ -152,7 +152,7 @@ fn create_at<S: Store>(cx: &Scope<'_, S>, object: Local, index: u64, value: Loca
     let key = element(&scope, index)?;
     if scope.create(object, key, value)? {
         Ok(())
-    } else if scope.has_own(object, key)? {
+    } else if scope.has_own(object, key)? || scope.class(object).element_size().is_some() {
         Err(about_key(&scope, "Cannot redefine property: ", key, ""))
     } else if !scope.is_extensible(object)? {
         Err(about_key(&scope, "Cannot define property ", key, ", object is not extensible"))
@@ -407,6 +407,7 @@ fn each<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>, what: Each) -> Out<'
         Each::Map => "Array.map",
         Each::Filter => "Array.filter",
     };
+    let _named = cx.named(method);
     let out = match what {
         Each::Map => species_create(cx, o, length)?,
         Each::Filter => species_create(cx, o, 0)?,
@@ -417,7 +418,7 @@ fn each<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>, what: Each) -> Out<'
         let scope = cx.child();
         scope.charge(1)?;
         let Some(value) = find_at(&scope, o, k)? else { continue };
-        let answer = scope.callback(&args, method, f, this, &[value, scope.number(k as f64), o])?;
+        let answer = scope.callback(f, this, &[value, scope.number(k as f64), o])?;
         match what {
             Each::Visit => {}
             Each::Every => {

@@ -184,32 +184,6 @@ pub(crate) fn ch_advance_px(style: &ComputedStyle) -> f32 {
     }
 }
 
-/// Split CSS function arguments, respecting nested parentheses.
-fn split_css_args(s: &str) -> Vec<&str> {
-    let mut result = Vec::new();
-    let mut depth = 0;
-    let mut start = 0;
-
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                result.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-
-    // Don't forget the last argument
-    if start < s.len() {
-        result.push(&s[start..]);
-    }
-
-    result
-}
-
 /// Parse a shorthand value with 1-4 parts (like margin, padding).
 /// Returns (top, right, bottom, left).
 /// Zero the width of every `none`/`hidden` border side, and snap the others to whole device px as
@@ -1360,20 +1334,20 @@ pub(crate) fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, rustkit_css
     let mut basis = None;
     let mut basis_after_factor = false;
     for part in parts {
-        match part.parse::<f32>() {
-            Ok(n) if !n.is_finite() || n < 0.0 => return None,
+        match part.parse::<f32>().ok().or_else(|| rustkit_css::parse_calc_number(part).map(|n| n.max(0.0))) {
+            Some(n) if !n.is_finite() || n < 0.0 => return None,
             // A third bare number is a basis only when it is a unitless `0`
             // (`flex: 1 1 0`); `1 2 3` is invalid.
-            Ok(n) if factors.len() == 2 => {
+            Some(n) if factors.len() == 2 => {
                 if n != 0.0 || basis.is_some() {
                     return None;
                 }
                 basis = Some(parse_flex_basis(part));
             }
             // A basis has come between the two factors: `2 10px 3`.
-            Ok(_) if basis_after_factor => return None,
-            Ok(n) => factors.push(n),
-            Err(_) => {
+            Some(_) if basis_after_factor => return None,
+            Some(n) => factors.push(n),
+            None => {
                 if basis.is_some() || part.starts_with('-') || !is_flex_basis_value(part) {
                     return None;
                 }

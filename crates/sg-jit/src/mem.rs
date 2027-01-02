@@ -1,13 +1,10 @@
 //! Executable memory allocator (W^X, never RWX).
 //!
 //! This is the only module in the Striped Gorilla JIT that maps executable memory.
-//! - On macOS arm64 (Apple Silicon), it allocates `MAP_JIT` pages and toggles per-thread hardware
-//!   write protection via `pthread_jit_write_protect_np`, followed by `sys_icache_invalidate`.
-//! - On Linux (x86_64 and aarch64), it uses dual-mapped anonymous `memfd_create` chunks: one
-//!   `PROT_READ | PROT_WRITE` view for code emission and one `PROT_READ | PROT_EXEC` view for
-//!   execution (never RWX). If `memfd_create` is unavailable in a restricted sandbox, it falls
-//!   back to an anonymous mapping toggled between RW and RX via an RAII `mprotect` guard.
-//!   On Linux aarch64, instruction and data caches are synchronized after each emit.
+//! On macOS arm64 (Apple Silicon), it allocates `MAP_JIT` pages and toggles per-thread hardware
+//! write protection via `pthread_jit_write_protect_np`, followed by `sys_icache_invalidate`.
+//! An RAII [`WriteGuard`] ensures the thread is always returned to execute-only (RX) mode,
+//! even if a panic unwinds while writing code.
 
 use std::fmt;
 
@@ -32,11 +29,11 @@ impl fmt::Display for MemError {
 impl std::error::Error for MemError {}
 
 /// The most executable memory all arenas of the process may map together. Past it functions stay in the interpreter.
-pub const MAX_MAPPED_BYTES: usize = 256 << 20;
+pub const MAX_MAPPED_BYTES: usize = 512 << 20;
 
-/// The most that one arena maps unless it is given another limit. Tabs share the process: a quarter, so that no page
-/// takes all of it.
-pub const MAX_ARENA_BYTES: usize = MAX_MAPPED_BYTES / 4;
+/// The most that one arena maps unless it is given another limit. Tabs share the process, so no page may take all of
+/// it, but a page of many large scripts should find room for all of its functions.
+pub const MAX_ARENA_BYTES: usize = 192 << 20;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod platform {
@@ -158,6 +155,7 @@ mod platform {
         used: usize,
         total_bytes: usize,
         limit: usize,
+        refused: usize,
     }
 
     impl Default for JitArena {
@@ -173,7 +171,7 @@ mod platform {
 
         /// An arena that maps `limit` bytes at most.
         pub fn with_limit(limit: usize) -> Self {
-            Self { chunks: Vec::new(), used: 0, total_bytes: 0, limit }
+            Self { chunks: Vec::new(), used: 0, total_bytes: 0, limit, refused: 0 }
         }
 
         /// Total bytes of machine code emitted into this arena.
@@ -181,54 +179,49 @@ mod platform {
             self.total_bytes
         }
 
-        /// Writes raw machine-code bytes into W^X memory, restores RX protection, invalidates
-        /// the instruction cache, and returns the code.
-        pub(crate) fn emit_bytes(&mut self, code: &[u8]) -> Result<Code, MemError> {
-            if code.is_empty() {
+        /// How many functions got no memory.
+        pub fn refused(&self) -> usize {
+            self.refused
+        }
+
+        /// Writes `words` (AArch64 instructions) into W^X memory, restores RX protection,
+        /// invalidates the instruction cache, and returns the code.
+        pub(crate) fn emit(&mut self, words: &[u32]) -> Result<Code, MemError> {
+            if words.is_empty() {
                 return Err(MemError::EmptyCode);
             }
-            let bytes = code.len();
+            let bytes = words.len().checked_mul(4).ok_or(MemError::OutOfMemory)?;
             let place = self.chunks.last().and_then(|chunk| chunk.place(self.used, bytes));
             let (offset, end) = match place {
                 Some(place) => place,
                 None => {
                     let mapped: usize = self.chunks.iter().map(|chunk| chunk.len).sum();
-                    self.chunks.push(Rc::new(Chunk::alloc(bytes, self.limit.saturating_sub(mapped))?));
+                    let chunk = Chunk::alloc(bytes, self.limit.saturating_sub(mapped));
+                    self.chunks.push(Rc::new(chunk.inspect_err(|_| self.refused += 1)?));
                     (0, bytes)
                 }
             };
             let chunk = self.chunks.last().ok_or(MemError::OutOfMemory)?;
-            // SAFETY: `offset + bytes == end <= chunk.len`, `offset` is 16-byte aligned, and `WriteGuard`
-            // enables thread-local write access only for the duration of the copy.
+            // SAFETY: `offset + bytes == end <= chunk.len` (`Chunk::place`, or a new chunk made for `bytes`),
+            // `offset` is 16-byte aligned (and thus 4-byte aligned), and `WriteGuard` enables thread-local write
+            // access to this `MAP_JIT` chunk only for the duration of the copy, restoring RX immediately on drop.
             let dst = unsafe { chunk.base.add(offset) };
             {
                 let _guard = WriteGuard::enter();
-                // SAFETY: `dst` is inside the owned `MAP_JIT` chunk and non-overlapping with `code`.
+                // SAFETY: `dst` is inside the owned `MAP_JIT` chunk, non-overlapping with `words`,
+                // and properly aligned for `u32` copies.
                 unsafe {
-                    ptr::copy_nonoverlapping(code.as_ptr(), dst, bytes);
+                    ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), dst, bytes);
                 }
             }
             // SAFETY: flush instruction cache for the newly written RX region before execution.
             unsafe {
                 sys_icache_invalidate(dst.cast::<libc::c_void>(), bytes);
             }
-            let out = Code { start: dst, _chunk: Rc::clone(chunk) };
+            let code = Code { start: dst, _chunk: Rc::clone(chunk) };
             self.used = end;
             self.total_bytes += bytes;
-            Ok(out)
-        }
-
-        /// Writes `words` (AArch64 instructions) into W^X memory, restores RX protection,
-        /// invalidates the instruction cache, and returns the code.
-        pub(crate) fn emit(&mut self, words: &[u32]) -> Result<Code, MemError> {
-            let bytes = words.len().checked_mul(4).ok_or(MemError::OutOfMemory)?;
-            if bytes == 0 {
-                return Err(MemError::EmptyCode);
-            }
-            // SAFETY: `words` is a valid slice of `u32` (little-endian on aarch64); reinterpreting
-            // as immutable bytes of length `words.len() * 4` is sound.
-            let raw = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes) };
-            self.emit_bytes(raw)
+            Ok(code)
         }
     }
 }
@@ -492,6 +485,7 @@ mod platform {
         used: usize,
         total_bytes: usize,
         limit: usize,
+        refused: usize,
     }
 
     impl Default for JitArena {
@@ -507,12 +501,17 @@ mod platform {
 
         /// An arena that maps `limit` bytes at most.
         pub fn with_limit(limit: usize) -> Self {
-            Self { chunks: Vec::new(), used: 0, total_bytes: 0, limit }
+            Self { chunks: Vec::new(), used: 0, total_bytes: 0, limit, refused: 0 }
         }
 
         /// Total bytes of machine code emitted into this arena.
         pub fn emitted_bytes(&self) -> usize {
             self.total_bytes
+        }
+
+        /// How many functions got no memory.
+        pub fn refused(&self) -> usize {
+            self.refused
         }
 
         /// Writes machine-code `code` bytes into strict W^X memory, synchronizes instruction
@@ -527,7 +526,8 @@ mod platform {
                 Some(place) => place,
                 None => {
                     let mapped: usize = self.chunks.iter().map(|chunk| chunk.len).sum();
-                    self.chunks.push(Rc::new(Chunk::alloc(bytes, self.limit.saturating_sub(mapped))?));
+                    let chunk = Chunk::alloc(bytes, self.limit.saturating_sub(mapped));
+                    self.chunks.push(Rc::new(chunk.inspect_err(|_| self.refused += 1)?));
                     (0, bytes)
                 }
             };
@@ -614,8 +614,8 @@ mod platform {
             0
         }
 
-        pub(crate) fn emit_bytes(&mut self, _code: &[u8]) -> Result<Code, MemError> {
-            Err(MemError::UnsupportedTarget)
+        pub fn refused(&self) -> usize {
+            0
         }
 
         pub(crate) fn emit(&mut self, _words: &[u32]) -> Result<Code, MemError> {
@@ -627,25 +627,20 @@ mod platform {
 pub(crate) use platform::Code;
 pub use platform::JitArena;
 
-#[cfg(all(
-    test,
-    any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
-    )
-))]
+#[cfg(all(test, any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
 mod tests {
     use super::*;
 
     #[test]
     fn an_arena_takes_its_share_and_leaves_the_rest() {
         const { assert!(MAX_ARENA_BYTES < MAX_MAPPED_BYTES) };
-        // A mebibyte of nops: each has a chunk of its own.
-        let words = vec![0x9090_9090_u32; (1 << 20) / 4];
+        // A mebibyte of `nop`: each has a chunk of its own.
+        let words = vec![0xd503_201f_u32; (1 << 20) / 4];
         let mut arena = JitArena::new();
         let taken = std::iter::from_fn(|| arena.emit(&words).ok()).count();
         assert_eq!(taken, MAX_ARENA_BYTES >> 20);
         assert_eq!(arena.emit(&words[..1]).err(), Some(MemError::OutOfMemory));
+        assert_eq!(arena.refused(), 2);
         assert!(JitArena::new().emit(&words).is_ok(), "another arena has room");
     }
 }

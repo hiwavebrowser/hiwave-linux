@@ -396,6 +396,7 @@ fn classify_every_field(b: &LayoutBox) {
         awaits_containing_block: _,
         static_share_x: _,
         text_line_pitch: _,
+        content_height: _,
         inline_flow_end: _,
         starts_wrapped_line: _,
         // INLINE-MID-LINE: set by the block's inline loop on an inline just before laying it out and
@@ -434,7 +435,7 @@ fn settled(b: &LayoutBox) -> String {
     fn strip(b: &mut LayoutBox) {
         for c in &mut b.children {
             if c.awaits_containing_block {
-                *c = LayoutBox { dimensions: c.dimensions.clone(), ..LayoutBox::new(BoxType::Block, ComputedStyle::new()) };
+                *c = LayoutBox { dimensions: c.dimensions.clone(), ..LayoutBox::new(BoxType::Block, ComputedStyle::default()) };
             } else {
                 strip(c);
             }
@@ -529,6 +530,7 @@ impl LayoutBox {
                     if restore(self, &entry.outputs) {
                         count_hit(entry.outputs.len());
                         self.dimensions.content.height = entry.end_height;
+                        self.note_content_height(self.dimensions.content.height);
                         *margin_context = entry.end_margin.clone();
                         if entry.key.shares_floats {
                             // The recorded run left the shared context empty (see the store below).
@@ -557,6 +559,7 @@ impl LayoutBox {
                         let mut probe = self.clone();
                         if restore(&mut probe, &entry.outputs) {
                             probe.dimensions.content.height = entry.end_height;
+                            probe.note_content_height(entry.end_height);
                             // The restore must write back every field the snapshot holds.
                             let back = snapshot(&probe);
                             assert!(

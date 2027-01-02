@@ -198,7 +198,13 @@ fn try_emit_jump(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], epilogue: 
     true
 }
 
-fn try_emit_jump_compare(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], epilogue: Label) -> bool {
+fn try_emit_jump_compare(
+    a: &mut Asm,
+    pc: usize,
+    op: Op,
+    pc_labels: &[Label],
+    epilogue: Label,
+) -> bool {
     let (ra, rb, to, int_cond, fp_cond, same_non_double_takes) = match op {
         Op::JumpEq { a, b, to, .. } => (a, b, to, Cond::Eq, Cond::Eq, Some(true)),
         Op::JumpNe { a, b, to, .. } => (a, b, to, Cond::Ne, Cond::Ne, Some(false)),
@@ -258,7 +264,7 @@ fn try_emit_jump_compare(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], ep
     a.cmp_w_imm(W0, 1);
     a.b_cond(Cond::Eq, target);
     a.b_cond(Cond::Ls, done);
-    // W0 is 2 (throw) or 3 (interrupt). Those values collide with
+    // W0 is 2 (throw or panic) or 3 (interrupt). Those values collide with
     // EXIT_INTERRUPTED / EXIT_BAILOUT if a handler-less epilogue returns W0.
     emit_exit_kind(a, epilogue);
 
@@ -266,8 +272,8 @@ fn try_emit_jump_compare(a: &mut Asm, pc: usize, op: Op, pc_labels: &[Label], ep
     true
 }
 
-/// `for_in_next` / `iterator_step` return 0 (continue), 1 (loop done), 2 (throw),
-/// or 3 (interrupt). Reload `exit_kind` on the error path so the epilogue reports
+/// `for_in_next` / `iterator_step` return 0 (continue), 1 (loop done), 2 (throw or
+/// panic), or 3 (interrupt). Reload `exit_kind` on the error path so the epilogue reports
 /// `EXIT_THROW` rather than treating helper status 2 as an interrupt.
 fn emit_private_helper_status(a: &mut Asm, done: Label, epilogue: Label) {
     let ok = a.label();

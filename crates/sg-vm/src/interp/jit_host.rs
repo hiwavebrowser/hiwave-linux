@@ -1,7 +1,7 @@
 //! Safe `sg_jit::JitHost` implementation for [`Vm`] (zero `unsafe` in `sg-vm`).
 
 use super::origin::Under;
-use super::{as_number, intrinsic, power, seen, truthy, window, Bridge, CompiledCall, Failure, Frame, Halt, Loaded, Relation, Seen, Trace, Vm};
+use super::{as_number, intrinsic, power, seen, truthy, window, Bridge, Failure, Halt, Loaded, Relation, Seen, Vm};
 use crate::convert::to_int32;
 use crate::numeric::Operator;
 use crate::store::{Class, ErrorKind, Kind, Store, Word};
@@ -191,9 +191,6 @@ impl<S: Store> Vm<S> {
 /// What one run of machine code works for: the VM, and what is under the run.
 pub(super) struct Host<'a, S: Store> {
     pub(super) vm: &'a Vm<S>,
-    /// The frames of the interpreter that enters the machine code, without the one that goes on in it.
-    pub(super) callers: &'a [Frame<'a>],
-    pub(super) bridge: Bridge<'a>,
     pub(super) under: Under,
     /// Why the run was stopped, after [`sg_jit::JitExit::Stopped`].
     pub(super) stopped: Cell<Option<Halt>>,
@@ -220,11 +217,6 @@ impl<S: Store> Host<'_, S> {
         }
     }
 
-    /// `frame` and what is under it, for a call that it makes.
-    fn call<'c>(&'c self, frame: JitFrame<'c>) -> CompiledCall<'c> {
-        CompiledCall { frame, functions: &self.vm.functions, callers: self.callers, bridge: self.bridge }
-    }
-
     /// Does with `f` what `frame` is at, which may run any program and throw. The answer is `f`'s or the way to leave.
     #[inline]
     fn at(&self, frame: JitFrame<'_>, f: impl FnOnce() -> Result<u32, Halt>) -> u32 {
@@ -235,7 +227,7 @@ impl<S: Store> Host<'_, S> {
     #[cold]
     fn leave(&self, frame: JitFrame<'_>, halt: Halt) -> u32 {
         if halt == Halt::Throw {
-            self.note_throw(&Trace { bridge: Bridge::Compiled(&self.call(frame)), current: None, callers: &[] });
+            self.note_throw(None);
         }
         self.exit(halt)
     }
@@ -365,19 +357,6 @@ impl<S: Store> JitHost for Host<'_, S> {
         })
     }
 
-    #[inline]
-    fn jit_get_typed_elem(&self, obj_bits: u64, index: u32) -> u64 {
-        match self.store.ic_get_typed_elem(Vm::<S>::from_bits(obj_bits), index) {
-            Some(v) => v.bits(),
-            None => S::V::hole().bits(),
-        }
-    }
-
-    #[inline]
-    fn jit_set_typed_elem(&self, obj_bits: u64, index: u32, val_bits: u64) -> u32 {
-        u32::from(!self.store.ic_set_typed_elem(Vm::<S>::from_bits(obj_bits), index, Vm::<S>::from_bits(val_bits)))
-    }
-
     fn jit_load_global(&self, frame: JitFrame<'_>, d: u8, name: u16, _or_undef: bool) -> u32 {
         let at = self.loaded(frame.loaded_id);
         let r = window(self.store.registers(), frame.base as usize);
@@ -408,14 +387,27 @@ impl<S: Store> JitHost for Host<'_, S> {
         self.store.env_set(r[usize::from(env)].get(), depth, slot, r[usize::from(a)].get());
     }
 
+    fn jit_get_typed_elem(&self, base: u32, d: u8, o: u8, k: u8) -> bool {
+        let r = window(self.store.registers(), base as usize);
+        match self.own_element(r[usize::from(o)].get(), r[usize::from(k)].get()) {
+            Some(v) => r[usize::from(d)].set(v),
+            None => return false,
+        }
+        true
+    }
+
+    fn jit_set_typed_elem(&self, base: u32, o: u8, k: u8, a: u8) -> bool {
+        let r = window(self.store.registers(), base as usize);
+        self.save_primitive(r[usize::from(o)].get(), r[usize::from(k)].get(), r[usize::from(a)].get())
+    }
+
     fn jit_call_op(&self, frame: JitFrame<'_>, d: u8, w: u8, argc: u8, fb: u16, kind: u8) -> u32 {
         self.jit_helper_calls.set(self.jit_helper_calls.get() + 1);
-        let call = self.call(frame);
         self.at(frame, || {
             let at = self.loaded(frame.loaded_id);
             let registers = self.store.registers();
             let from = frame.base as usize + usize::from(w);
-            let (argc, construct, bridge) = (usize::from(argc), kind != 0, Bridge::Compiled(&call));
+            let (argc, construct, bridge) = (usize::from(argc), kind != 0, Bridge::Compiled(frame.depth + 1));
             if kind == 1 {
                 registers[from + 1].set(registers[from].get());
             }

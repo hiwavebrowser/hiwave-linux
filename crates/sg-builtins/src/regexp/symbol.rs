@@ -1,17 +1,15 @@
 //! `RegExp.prototype` symbol methods (`[Symbol.match]`, `[Symbol.matchAll]`, `[Symbol.replace]`,
 //! `[Symbol.search]`, `[Symbol.split]`), `%RegExpStringIteratorPrototype%`, and the `RegExpCreate`
 //! fallback used by `String.prototype.{match, matchAll, search}`.
-use super::last;
-use super::run::{find_raw, program, programs, record_last, record_last_from_memory, regexp_exec, result as exec_result, Program};
-use super::{checked, is_fast_regexp, read_fast_last_index, set_last, set_last_value, write_fast_last_index};
+use super::run::{executed, program, regexp_exec, Executed};
+use super::{checked, plain, set_last, set_last_value};
 use crate::buffer::species_constructor;
 use crate::iterator::{result as iter_result, wrong_receiver};
 use crate::message::wrong_value;
-use crate::string::text::{fill, lend, length, unit, work, MAX_LENGTH};
+use crate::string::text::{lend, length, unit, work, MAX_LENGTH};
 use crate::string::{cut, Gathered};
 use crate::{element, kept, length_of, Out};
 use sg_vm::{names, Args, Attrs, Class, Halt, Key, Local, NativeFn, Scope, Store};
-use std::ops::Range;
 
 /// Internal slots of a `RegExpStringIterator`.
 const ITER_REGEXP: u8 = 0;
@@ -67,7 +65,7 @@ fn has_flag<S: Store>(cx: &Scope<'_, S>, flags: Local, letter: u8) -> bool {
 }
 
 /// `AdvanceStringIndex(S, index, unicode)`.
-fn advance_string_index<S: Store>(cx: &Scope<'_, S>, text: Local, index: u64, unicode: bool) -> u64 {
+pub(super) fn advance_string_index<S: Store>(cx: &Scope<'_, S>, text: Local, index: u64, unicode: bool) -> u64 {
     if !unicode {
         return index + 1;
     }
@@ -88,45 +86,16 @@ fn advance_string_index<S: Store>(cx: &Scope<'_, S>, text: Local, index: u64, un
 
 // ---- [Symbol.match] ----
 
-fn snapshot_last<S: Store>(cx: &Scope<'_, S>, range: Range<usize>) -> Result<last::Last, Halt> {
-    let memory = programs(cx)?.memory.borrow();
-    let caps = memory.captures();
-    Ok(if caps.len() == 0 {
-        last::Last::from_whole(range)
-    } else {
-        last::Last::new(range, caps)
-    })
-}
-
-fn snapshot_caps_and_last<S: Store>(
-    cx: &Scope<'_, S>,
-    range: Range<usize>,
-    caps_buf: &mut Vec<Option<Range<usize>>>,
-) -> Result<last::Last, Halt> {
-    let memory = programs(cx)?.memory.borrow();
-    let caps = memory.captures();
-    caps_buf.clear();
-    if caps.len() == 0 {
-        Ok(last::Last::from_whole(range))
-    } else {
-        caps_buf.extend(caps);
-        Ok(last::Last::new(range, caps_buf.iter().cloned()))
-    }
-}
-
 fn match_<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s> {
     let rx = args.this();
     require_object(cx, rx, "RegExp.prototype.@@match")?;
     let s = cx.to_string(args.get(0))?;
-    if is_fast_regexp(cx, rx, false) {
-        if let Some((init_last, writable, _)) = read_fast_last_index(cx, rx) {
-            let prog = program(cx, rx)?;
-            let global = prog.flags.global();
-            let sticky = prog.flags.sticky();
-            if !(global || sticky) || writable {
-                return match_fast(cx, rx, s, &prog, init_last);
-            }
+    if plain::is_plain(cx, rx, false) {
+        let program = program(cx, rx)?;
+        if program.flags.global() {
+            return plain::match_global(cx, rx, s, program);
         }
+        return Ok(regexp_exec(cx, rx, s)?.unwrap_or_else(|| cx.null()));
     }
     let flags = cx.to_string(cx.get(rx, names::FLAGS)?)?;
     if !has_flag(cx, flags, b'g') {
@@ -151,75 +120,6 @@ fn match_<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s> {
         }
         n = n.checked_add(1).ok_or(Halt::Unsupported("too many RegExp matches"))?;
     }
-}
-
-fn match_fast<'s, S: Store>(
-    cx: &'s Scope<'_, S>,
-    rx: Local,
-    s: Local<'s>,
-    prog: &Program,
-    init_last: u64,
-) -> Out<'s> {
-    let global = prog.flags.global();
-    let sticky = prog.flags.sticky();
-    let full_unicode = prog.flags.reads_code_points();
-    let size = length(cx, s);
-    if !global {
-        let start = if sticky { usize::try_from(init_last).unwrap_or(usize::MAX) } else { 0 };
-        let found = if start > size { None } else { find_raw(cx, prog, s, start, sticky)? };
-        let Some(range) = found else {
-            if sticky {
-                write_fast_last_index(cx, rx, 0);
-            }
-            return Ok(cx.null());
-        };
-        if sticky {
-            write_fast_last_index(cx, rx, range.end as u64);
-        }
-        record_last_from_memory(cx, s, range.clone())?;
-        cx.charge(work(range.end.saturating_sub(start)))?;
-        return exec_result(cx, prog, s, range);
-    }
-    write_fast_last_index(cx, rx, 0);
-    let mut array: Option<Local<'s>> = None;
-    let mut n: u32 = 0;
-    let mut pos: usize = 0;
-    let mut last_match: Option<last::Last> = None;
-    let mut last_whole: Option<Range<usize>> = None;
-    let has_groups = prog.groups > 0;
-    while pos <= size {
-        let Some(range) = find_raw(cx, prog, s, pos, sticky)? else {
-            break;
-        };
-        if has_groups {
-            last_match = Some(snapshot_last(cx, range.clone())?);
-        } else {
-            last_whole = Some(range.clone());
-        }
-        let arr = match array {
-            Some(a) => a,
-            None => {
-                let a = cx.array()?;
-                array = Some(a);
-                a
-            }
-        };
-        let each = cx.child();
-        each.charge(1 + work(range.end.saturating_sub(pos)))?;
-        each.define(arr, Key::Index(n), cut(&each, s, range.start, range.end)?, Attrs::DATA)?;
-        n = n.checked_add(1).ok_or(Halt::Unsupported("too many RegExp matches"))?;
-        pos = if range.start == range.end {
-            advance_string_index(&each, s, range.end as u64, full_unicode) as usize
-        } else {
-            range.end
-        };
-    }
-    if let Some(lm) = last_match {
-        record_last(cx, s, lm)?;
-    } else if let Some(whole) = last_whole {
-        record_last(cx, s, last::Last::from_whole(whole))?;
-    }
-    Ok(array.unwrap_or_else(|| cx.null()))
 }
 
 // ---- [Symbol.matchAll] and %RegExpStringIteratorPrototype% ----
@@ -283,15 +183,8 @@ fn replace<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s> {
     let replace_value = args.get(1);
     let functional = cx.is_callable(replace_value);
     let replace_str = if functional { replace_value } else { cx.to_string(replace_value)? };
-    if is_fast_regexp(cx, rx, false) {
-        if let Some((init_last, writable, _)) = read_fast_last_index(cx, rx) {
-            let prog = program(cx, rx)?;
-            let global = prog.flags.global();
-            let sticky = prog.flags.sticky();
-            if !(global || sticky) || writable {
-                return replace_fast(cx, rx, s, len_s, replace_value, functional, replace_str, &prog, init_last);
-            }
-        }
+    if plain::is_plain(cx, rx, false) {
+        return plain::replace(cx, rx, s, replace_str, program(cx, rx)?);
     }
     let flags = cx.to_string(cx.get(rx, names::FLAGS)?)?;
     let global = has_flag(cx, flags, b'g');
@@ -590,453 +483,26 @@ fn push_substitution<S: Store>(
     Ok(())
 }
 
-enum ReplaceSpan {
-    Source(Range<usize>),
-    Template(Range<usize>),
-    Dollar,
-}
-
-enum FnReplaceSpan {
-    Source(Range<usize>),
-    Repl(u32),
-}
-
-#[inline]
-fn push_replace_span(
-    spans: &mut Vec<ReplaceSpan>,
-    span: ReplaceSpan,
-    span_len: usize,
-    total_len: &mut usize,
-    overflow: &mut bool,
-) {
-    if span_len == 0 || *overflow {
-        return;
-    }
-    match total_len.checked_add(span_len) {
-        Some(n) if n <= MAX_LENGTH => {
-            *total_len = n;
-            spans.push(span);
-        }
-        _ => {
-            *overflow = true;
-            spans.clear();
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn replace_fast<'s, S: Store>(
-    cx: &'s Scope<'_, S>,
-    rx: Local,
-    s: Local<'s>,
-    len_s: usize,
-    replace_value: Local<'s>,
-    functional: bool,
-    replace_str: Local<'s>,
-    prog: &Program,
-    init_last: u64,
-) -> Out<'s> {
-    let global = prog.flags.global();
-    let sticky = prog.flags.sticky();
-    let full_unicode = prog.flags.reads_code_points();
-    let has_groups = prog.groups > 0;
-    let mut pos: usize = if global {
-        0
-    } else if sticky {
-        usize::try_from(init_last).unwrap_or(usize::MAX)
-    } else {
-        0
-    };
-
-    if !functional {
-        let rep_len = length(cx, replace_str);
-        let has_dollar = rep_len > 0 && lend(cx, replace_str, |t| !t.all(|u| u != u16::from(b'$')));
-        let template_units = if has_dollar {
-            let u = cx.units(replace_str);
-            cx.charge(work(u.len()))?;
-            u
-        } else {
-            Vec::new()
-        };
-        let mut spans: Vec<ReplaceSpan> = Vec::new();
-        let mut total_len: usize = 0;
-        let mut overflow = false;
-        let mut next_source_pos: usize = 0;
-        let mut last_match: Option<last::Last> = None;
-        let mut last_whole: Option<Range<usize>> = None;
-        let mut final_last_index: u64 = 0;
-        let mut matched_any = false;
-        let mut caps_buf: Vec<Option<Range<usize>>> = Vec::new();
-
-        while pos <= len_s {
-            let Some(range) = find_raw(cx, prog, s, pos, sticky)? else {
-                break;
-            };
-            matched_any = true;
-            if has_dollar && has_groups {
-                last_match = Some(snapshot_caps_and_last(cx, range.clone(), &mut caps_buf)?);
-            } else if has_groups {
-                last_match = Some(snapshot_last(cx, range.clone())?);
-            } else {
-                last_whole = Some(range.clone());
-            }
-            cx.charge(1 + work(range.end.saturating_sub(pos)))?;
-            if range.start > next_source_pos {
-                let prefix_len = range.start - next_source_pos;
-                push_replace_span(&mut spans, ReplaceSpan::Source(next_source_pos..range.start), prefix_len, &mut total_len, &mut overflow);
-            }
-            if !has_dollar {
-                push_replace_span(&mut spans, ReplaceSpan::Template(0..rep_len), rep_len, &mut total_len, &mut overflow);
-            } else {
-                collect_substitution_spans(
-                    len_s,
-                    &range,
-                    &caps_buf,
-                    &prog.names,
-                    &template_units,
-                    &mut spans,
-                    &mut total_len,
-                    &mut overflow,
-                );
-            }
-            next_source_pos = range.end;
-            if !global {
-                if sticky {
-                    final_last_index = range.end as u64;
-                }
-                break;
-            }
-            pos = if range.start == range.end {
-                advance_string_index(cx, s, range.end as u64, full_unicode) as usize
-            } else {
-                range.end
-            };
-        }
-
-        if global {
-            write_fast_last_index(cx, rx, 0);
-        } else if sticky {
-            write_fast_last_index(cx, rx, final_last_index);
-        }
-        if let Some(lm) = last_match {
-            record_last(cx, s, lm)?;
-        } else if let Some(whole) = last_whole {
-            record_last(cx, s, last::Last::from_whole(whole))?;
-        }
-        if !matched_any {
-            return Ok(s);
-        }
-        if next_source_pos < len_s {
-            let tail_len = len_s - next_source_pos;
-            push_replace_span(&mut spans, ReplaceSpan::Source(next_source_pos..len_s), tail_len, &mut total_len, &mut overflow);
-        }
-        if overflow {
-            return Err(cx.range_error("Invalid string length"));
-        }
-        return fill(cx, total_len, true, |out| {
-            for span in spans {
-                match span {
-                    ReplaceSpan::Source(r) => lend(cx, s, |t| out.put(t.cut(r.start, r.end))),
-                    ReplaceSpan::Template(r) => lend(cx, replace_str, |t| out.put(t.cut(r.start, r.end))),
-                    ReplaceSpan::Dollar => out.push(u16::from(b'$')),
-                }
-            }
-            Ok(())
-        });
-    }
-
-    // Functional replacement: collect all matches first (zero JS match/captures array allocations),
-    // update `lastIndex` and legacy `RegExp.$1..$9` to match spec ordering, then invoke callback.
-    let mut matches: Vec<(Range<usize>, Vec<Option<Range<usize>>>)> = Vec::new();
-    let mut last_match: Option<last::Last> = None;
-    let mut last_whole: Option<Range<usize>> = None;
-    let mut final_last_index: u64 = 0;
-
-    while pos <= len_s {
-        let Some(range) = find_raw(cx, prog, s, pos, sticky)? else {
-            break;
-        };
-        let mut caps = Vec::new();
-        if has_groups {
-            last_match = Some(snapshot_caps_and_last(cx, range.clone(), &mut caps)?);
-        } else {
-            last_whole = Some(range.clone());
-        }
-        let m_start = range.start;
-        let m_end = range.end;
-        cx.charge(1 + work(m_end.saturating_sub(pos)))?;
-        matches.push((range, caps));
-        if !global {
-            if sticky {
-                final_last_index = m_end as u64;
-            }
-            break;
-        }
-        pos = if m_start == m_end {
-            advance_string_index(cx, s, m_end as u64, full_unicode) as usize
-        } else {
-            m_end
-        };
-    }
-
-    if global {
-        write_fast_last_index(cx, rx, 0);
-    } else if sticky {
-        write_fast_last_index(cx, rx, final_last_index);
-    }
-    if let Some(lm) = last_match {
-        record_last(cx, s, lm)?;
-    } else if let Some(whole) = last_whole {
-        record_last(cx, s, last::Last::from_whole(whole))?;
-    }
-    if matches.is_empty() {
-        return Ok(s);
-    }
-
-    let repls = cx.array()?;
-    let mut repl_count: u32 = 0;
-    let mut spans: Vec<FnReplaceSpan> = Vec::with_capacity(matches.len() * 2 + 1);
-    let mut total_len: usize = 0;
-    let mut overflow = false;
-    let mut next_source_pos: usize = 0;
-    let has_named = !prog.names.is_empty();
-
-    for (range, caps) in matches {
-        let each = cx.child();
-        each.charge(1)?;
-        if caps.len() > 65_530 {
-            return Err(Halt::Unsupported("more arguments than a call can take"));
-        }
-        let mut call_args = Vec::with_capacity(caps.len() + if has_named { 4 } else { 3 });
-        call_args.push(cut(&each, s, range.start, range.end)?);
-        for cap in &caps {
-            match cap {
-                Some(r) => call_args.push(cut(&each, s, r.start, r.end)?),
-                None => call_args.push(each.undefined()),
-            }
-        }
-        call_args.push(each.number(range.start as f64));
-        call_args.push(s);
-        if has_named {
-            let groups = each.object_with(each.null(), Class::Ordinary, 0)?;
-            for (name, group) in &prog.names {
-                let sub = each.child();
-                sub.charge(1)?;
-                let key = sub.key(name)?;
-                let cap_val = caps
-                    .get((*group as usize).saturating_sub(1))
-                    .and_then(|o| o.as_ref());
-                match cap_val {
-                    Some(r) => sub.define(groups, key, cut(&sub, s, r.start, r.end)?, Attrs::DATA)?,
-                    None if !sub.has_own(groups, key)? => {
-                        sub.define(groups, key, sub.undefined(), Attrs::DATA)?;
-                    }
-                    None => {}
-                }
-            }
-            call_args.push(groups);
-        }
-        let replacement = each.to_string(each.call(replace_value, each.undefined(), &call_args)?)?;
-        if !overflow {
-            let prefix_len = range.start - next_source_pos;
-            let rep_len = length(&each, replacement);
-            match total_len.checked_add(prefix_len).and_then(|n| n.checked_add(rep_len)) {
-                Some(n) if n <= MAX_LENGTH => {
-                    total_len = n;
-                    if prefix_len > 0 {
-                        spans.push(FnReplaceSpan::Source(next_source_pos..range.start));
-                    }
-                    if rep_len > 0 {
-                        each.define(repls, Key::Index(repl_count), replacement, Attrs::DATA)?;
-                        spans.push(FnReplaceSpan::Repl(repl_count));
-                        repl_count += 1;
-                    }
-                }
-                _ => {
-                    overflow = true;
-                    spans.clear();
-                }
-            }
-        }
-        next_source_pos = range.end;
-    }
-
-    if !overflow && next_source_pos < len_s {
-        let tail_len = len_s - next_source_pos;
-        match total_len.checked_add(tail_len) {
-            Some(n) if n <= MAX_LENGTH => {
-                total_len = n;
-                spans.push(FnReplaceSpan::Source(next_source_pos..len_s));
-            }
-            _ => {
-                overflow = true;
-                spans.clear();
-            }
-        }
-    }
-    if overflow {
-        return Err(cx.range_error("Invalid string length"));
-    }
-    fill(cx, total_len, true, |out| {
-        for span in spans {
-            match span {
-                FnReplaceSpan::Source(r) => lend(cx, s, |t| out.put(t.cut(r.start, r.end))),
-                FnReplaceSpan::Repl(idx) => {
-                    let each = cx.child();
-                    let text = each.get(repls, Key::Index(idx))?;
-                    lend(&each, text, |t| out.put(t));
-                }
-            }
-        }
-        Ok(())
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_substitution_spans(
-    text_len: usize,
-    matched_range: &Range<usize>,
-    caps: &[Option<Range<usize>>],
-    named_groups: &[(String, u32)],
-    units: &[u16],
-    spans: &mut Vec<ReplaceSpan>,
-    total_len: &mut usize,
-    overflow: &mut bool,
-) {
-    let len = units.len();
-    let cap_count = caps.len() as u32;
-    let position = matched_range.start;
-    let tail_pos = matched_range.end;
-    let mut written = 0;
-    let mut i = 0;
-
-    while i < len && !*overflow {
-        let Some(rel) = units[i..].iter().position(|&u| u == u16::from(b'$')) else {
-            break;
-        };
-        let at = i + rel;
-        if at + 1 >= len {
-            break;
-        }
-        let next = units[at + 1];
-        match u8::try_from(next) {
-            Ok(b'$') => {
-                push_replace_span(spans, ReplaceSpan::Template(written..at), at - written, total_len, overflow);
-                push_replace_span(spans, ReplaceSpan::Dollar, 1, total_len, overflow);
-                written = at + 2;
-                i = written;
-            }
-            Ok(b'&') => {
-                push_replace_span(spans, ReplaceSpan::Template(written..at), at - written, total_len, overflow);
-                push_replace_span(
-                    spans,
-                    ReplaceSpan::Source(matched_range.clone()),
-                    matched_range.end - matched_range.start,
-                    total_len,
-                    overflow,
-                );
-                written = at + 2;
-                i = written;
-            }
-            Ok(b'`') => {
-                push_replace_span(spans, ReplaceSpan::Template(written..at), at - written, total_len, overflow);
-                push_replace_span(spans, ReplaceSpan::Source(0..position), position, total_len, overflow);
-                written = at + 2;
-                i = written;
-            }
-            Ok(b'\'') => {
-                push_replace_span(spans, ReplaceSpan::Template(written..at), at - written, total_len, overflow);
-                if tail_pos < text_len {
-                    push_replace_span(spans, ReplaceSpan::Source(tail_pos..text_len), text_len - tail_pos, total_len, overflow);
-                }
-                written = at + 2;
-                i = written;
-            }
-            Ok(d @ b'0'..=b'9') => {
-                let d1 = u32::from(d - b'0');
-                let second = units.get(at + 2).copied().and_then(|u| u8::try_from(u).ok()).filter(u8::is_ascii_digit);
-                let chosen = match second {
-                    Some(d2) if (1..=cap_count).contains(&(d1 * 10 + u32::from(d2 - b'0'))) => {
-                        Some((d1 * 10 + u32::from(d2 - b'0'), 3))
-                    }
-                    _ if (1..=cap_count).contains(&d1) => Some((d1, 2)),
-                    _ => None,
-                };
-                if let Some((index, advance)) = chosen {
-                    push_replace_span(spans, ReplaceSpan::Template(written..at), at - written, total_len, overflow);
-                    if let Some(Some(r)) = caps.get((index - 1) as usize) {
-                        push_replace_span(spans, ReplaceSpan::Source(r.clone()), r.end - r.start, total_len, overflow);
-                    }
-                    written = at + advance;
-                    i = written;
-                } else {
-                    i = at + 1;
-                }
-            }
-            Ok(b'<') if !named_groups.is_empty() => {
-                if let Some(rel_gt) = units[at + 2..].iter().position(|&u| u == u16::from(b'>')) {
-                    let gt = at + 2 + rel_gt;
-                    push_replace_span(spans, ReplaceSpan::Template(written..at), at - written, total_len, overflow);
-                    let name = String::from_utf16_lossy(&units[at + 2..gt]);
-                    let matched_cap = named_groups.iter().find_map(|(gname, group)| {
-                        if *gname == name {
-                            caps.get((*group as usize).saturating_sub(1)).and_then(|o| o.as_ref())
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(r) = matched_cap {
-                        push_replace_span(spans, ReplaceSpan::Source(r.clone()), r.end - r.start, total_len, overflow);
-                    }
-                    written = gt + 1;
-                    i = written;
-                } else {
-                    i = at + 2;
-                }
-            }
-            _ => i = at + 1,
-        }
-    }
-    if written < len && !*overflow {
-        push_replace_span(spans, ReplaceSpan::Template(written..len), len - written, total_len, overflow);
-    }
-}
-
 // ---- [Symbol.search] ----
 
 fn search<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s> {
     let rx = args.this();
     require_object(cx, rx, "RegExp.prototype.@@search")?;
     let s = cx.to_string(args.get(0))?;
-    if is_fast_regexp(cx, rx, false) {
-        if let Some((_, writable, is_exact_pos_zero)) = read_fast_last_index(cx, rx) {
-            if writable || is_exact_pos_zero {
-                let prog = program(cx, rx)?;
-                let found = find_raw(cx, &prog, s, 0, prog.flags.sticky())?;
-                return match found {
-                    Some(range) => {
-                        let start = range.start;
-                        record_last_from_memory(cx, s, range)?;
-                        Ok(cx.number(start as f64))
-                    }
-                    None => Ok(cx.int(-1)),
-                };
-            }
-        }
-    }
     let prev_last = cx.get(rx, names::LAST_INDEX)?;
     if !cx.same_value(prev_last, cx.int(0))? {
         set_last_value(cx, rx, cx.int(0))?;
     }
-    let result = regexp_exec(cx, rx, s)?;
+    let result = executed(cx, rx, s)?;
     let curr_last = cx.get(rx, names::LAST_INDEX)?;
     if !cx.same_value(curr_last, prev_last)? {
         set_last_value(cx, rx, prev_last)?;
     }
-    let Some(result) = result else {
-        return Ok(cx.int(-1));
-    };
-    cx.get(result, names::INDEX)
+    match result {
+        Some(Executed::Object(result)) => cx.get(result, names::INDEX),
+        Some(Executed::Match(range, _)) => Ok(cx.number(range.start as f64)),
+        None => Ok(cx.int(-1)),
+    }
 }
 
 // ---- [Symbol.split] ----
@@ -1045,11 +511,11 @@ fn split<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s> {
     let rx = args.this();
     require_object(cx, rx, "RegExp.prototype.@@split")?;
     let s = cx.to_string(args.get(0))?;
-    let limit_arg = args.get(1);
-    if is_fast_regexp(cx, rx, true) && !cx.is_object(limit_arg) {
-        let prog = program(cx, rx)?;
-        let lim = if cx.is_undefined(limit_arg) { u32::MAX } else { cx.to_uint32(limit_arg)? };
-        return split_fast(cx, s, &prog, lim);
+    // A limit that is an object runs code after the splitter was made, and before the splitter's `exec` is read.
+    if !cx.is_object(args.get(1)) && plain::is_plain(cx, rx, true) {
+        let program = program(cx, rx)?;
+        let limit = if cx.is_undefined(args.get(1)) { u32::MAX } else { cx.to_uint32(args.get(1))? };
+        return plain::split(cx, s, program, limit);
     }
     let ctor = species_constructor(cx, rx)?.unwrap_or_else(|| cx.at(kept::REGEXP_CONSTRUCTOR));
     let flags = cx.to_string(cx.get(rx, names::FLAGS)?)?;
@@ -1115,94 +581,5 @@ fn split<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s> {
         q = p;
     }
     cx.define(array, Key::Index(length_a), cut(cx, s, p, size)?, Attrs::DATA)?;
-    Ok(array)
-}
-
-/// Fast path for `RegExp.prototype[Symbol.split]` on an unmodified built-in `RegExp`:
-/// scans directly to each match with a non-sticky matcher instead of executing sticky
-/// `set_last` + `RegExpExec` + match-array allocation at every character index `q`.
-fn split_fast<'s, S: Store>(cx: &'s Scope<'_, S>, s: Local<'s>, prog: &Program, lim: u32) -> Out<'s> {
-    let array = cx.array()?;
-    if lim == 0 {
-        return Ok(array);
-    }
-    let size = length(cx, s);
-    if size == 0 {
-        if let Some(range) = find_raw(cx, prog, s, 0, false)? {
-            record_last_from_memory(cx, s, range)?;
-            return Ok(array);
-        }
-        cx.define(array, Key::Index(0), s, Attrs::DATA)?;
-        return Ok(array);
-    }
-    let unicode_matching = prog.flags.reads_code_points();
-    let has_groups = prog.groups > 0;
-    let mut p: usize = 0;
-    let mut q: usize = 0;
-    let mut length_a: u32 = 0;
-    let mut last_match: Option<last::Last> = None;
-    let mut last_whole: Option<Range<usize>> = None;
-    let mut caps_buf: Vec<Option<Range<usize>>> = Vec::new();
-
-    while q < size {
-        let Some(range) = find_raw(cx, prog, s, q, false)? else {
-            break;
-        };
-        // The spec loop condition is `while q < size`: a match starting at `size` is never tested.
-        if range.start >= size {
-            break;
-        }
-        let m_start = range.start;
-        let m_end = range.end.min(size);
-        if has_groups {
-            last_match = Some(snapshot_caps_and_last(cx, range, &mut caps_buf)?);
-        } else {
-            last_whole = Some(range);
-        }
-        if m_end == p {
-            q = advance_string_index(cx, s, m_start as u64, unicode_matching) as usize;
-            cx.charge(1)?;
-            continue;
-        }
-        let each = cx.child();
-        each.charge(1 + work(m_end.saturating_sub(q)))?;
-        each.define(array, Key::Index(length_a), cut(&each, s, p, m_start)?, Attrs::DATA)?;
-        length_a += 1;
-        if length_a == lim {
-            if let Some(lm) = last_match {
-                record_last(cx, s, lm)?;
-            } else if let Some(whole) = last_whole {
-                record_last(cx, s, last::Last::from_whole(whole))?;
-            }
-            return Ok(array);
-        }
-        p = m_end;
-        for cap in &caps_buf {
-            let sub = each.child();
-            sub.charge(1)?;
-            let val = match cap {
-                Some(r) => cut(&sub, s, r.start, r.end)?,
-                None => sub.undefined(),
-            };
-            sub.define(array, Key::Index(length_a), val, Attrs::DATA)?;
-            length_a += 1;
-            if length_a == lim {
-                if let Some(lm) = last_match {
-                    record_last(cx, s, lm)?;
-                } else if let Some(whole) = last_whole {
-                    record_last(cx, s, last::Last::from_whole(whole))?;
-                }
-                return Ok(array);
-            }
-        }
-        q = p;
-    }
-
-    cx.define(array, Key::Index(length_a), cut(cx, s, p, size)?, Attrs::DATA)?;
-    if let Some(lm) = last_match {
-        record_last(cx, s, lm)?;
-    } else if let Some(whole) = last_whole {
-        record_last(cx, s, last::Last::from_whole(whole))?;
-    }
     Ok(array)
 }

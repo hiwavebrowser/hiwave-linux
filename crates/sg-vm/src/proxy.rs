@@ -4,7 +4,7 @@ mod error;
 pub use error::Refusal;
 use crate::interp::{truthy, Failure, Halt, Vm};
 use crate::registers::intrinsic;
-use crate::runtime::Descriptor;
+use crate::runtime::{Descriptor, Found};
 use crate::scope::{Args, Local, Scope};
 use crate::store::{names, Attrs, Class, ErrorKind, Key, Kind, OutOfMemory, Own, Store, Word};
 use std::cell::Cell;
@@ -48,22 +48,22 @@ impl<S: Store> Vm<S> {
         self.store.set_slot(proxy, HANDLER, S::V::null());
     }
 
-    /// `GetPrototypeFromConstructor` for a script constructor's `new.target`, firing proxy `get` traps when needed.
+    /// `GetPrototypeFromConstructor` for a script constructor's `new.target`. Script functions that construct have a plain
+    /// one of their own; a proxy is asked for it, and a bound function may have a getter or inherit it.
     pub(crate) fn construct_proto(&self, target: S::V) -> R<S::V> {
-        if self.store.class(target) == Class::Proxy {
-            let registers = self.store.registers();
-            let cx = Scope::open(self);
-            let saved = cx.root(registers[intrinsic::SCRATCH].get())?;
-            let rooted = cx.root(target)?;
-            let res = self.get(cx.cell(rooted)?, names::PROTOTYPE);
-            registers[intrinsic::SCRATCH].set(cx.peek(saved));
-            return res;
+        if self.store.class(target) != Class::Proxy {
+            if let Some(own) = self.store.own(target, names::PROTOTYPE).filter(|p| !p.attrs.accessor()) {
+                return Ok(own.value);
+            }
         }
-        let own = self.store.own(target, names::PROTOTYPE);
-        if own.as_ref().is_some_and(|p| p.attrs.accessor()) {
-            return Err(Halt::Unsupported("a getter for prototype"));
-        }
-        Ok(own.map(|p| p.value).unwrap_or(S::V::undefined()))
+        let _frame = self.origin.enter_aside();
+        let registers = self.store.registers();
+        let cx = Scope::open(self);
+        let saved = cx.root(registers[intrinsic::SCRATCH].get())?;
+        let rooted = cx.root(target)?;
+        let res = self.get(cx.cell(rooted)?, names::PROTOTYPE);
+        registers[intrinsic::SCRATCH].set(cx.peek(saved));
+        res
     }
 
     fn proxy_parts(&self, proxy: S::V, trap: &str) -> R<(S::V, S::V)> {
@@ -491,6 +491,7 @@ impl<S: Store> Vm<S> {
 
     #[inline(never)]
     pub(crate) fn proxy_define_own(&self, proxy: &Cell<S::V>, key: Key, desc: &Descriptor<'_, S::V>) -> R<bool> {
+        let _frame = self.origin.enter_aside();
         if matches!(key, Key::Private(_)) {
             return Ok(false);
         }
@@ -721,53 +722,20 @@ impl<S: Store> Vm<S> {
     /// The state of a `for-in` loop over `value`, or `undefined` when there is nothing to go through.
     #[inline(never)]
     pub(crate) fn for_in_start(&self, value: &Cell<S::V>) -> R<S::V> {
-        let raw = value.get();
-        if raw.is_nullish() {
+        if value.get().is_nullish() {
             return Ok(S::V::undefined());
-        }
-        // Fast path: ordinary non-dictionary object with no dense elements and a prototype chain
-        // with zero enumerable string properties or dense elements (e.g. plain object -> Object.prototype).
-        if raw.is_object() {
-            let mut atoms = Vec::new();
-            if let Some(shape_bits) = self.store.fast_for_in_atoms(raw, &mut atoms) {
-                if atoms.is_empty() {
-                    return Ok(S::V::undefined());
-                }
-                self.charge(atoms.len() as u32)?;
-                let cx = Scope::open(self);
-                let object = cx.root(raw)?;
-                let list = match self.store.new_atom_array(cx.cell(cx.at(intrinsic::ARRAY_PROTO))?, &atoms).map_err(Failure::halt)? {
-                    Some(arr) => cx.root(arr)?,
-                    None => {
-                        let arr = cx.array()?;
-                        let (list_cell, val_cell) = (cx.cell(arr)?, cx.cell(cx.undefined())?);
-                        for (n, &atom) in atoms.iter().enumerate() {
-                            val_cell.set(self.store.atom(atom));
-                            if !self.store.put_element(list_cell, n as u32, val_cell).map_err(Failure::halt)? {
-                                let each = cx.child();
-                                let rooted = each.root(val_cell.get())?;
-                                each.define(arr, Key::Index(n as u32), rooted, Attrs::DATA)?;
-                            }
-                        }
-                        arr
-                    }
-                };
-                let state = cx.object_with(cx.null(), Class::Ordinary, 4)?;
-                self.store.set_slot(cx.peek(state), 0, cx.peek(object));
-                self.store.set_slot(cx.peek(state), 1, cx.peek(list));
-                self.store.set_slot(cx.peek(state), 2, S::V::int32(0));
-                // Slot 3 holds `int32(shape_bits)` for shape-guarded fast `for_in_next`
-                // (distinct from `bool(has_proxy)` used by the generic path).
-                self.store.set_slot(cx.peek(state), 3, S::V::int32(shape_bits as i32));
-                return Ok(cx.peek(state));
-            }
         }
         let cx = Scope::open(self);
         let object = cx.root(self.to_object(value)?)?;
+        if let Some(state) = self.plain_for_in(&cx, object)? {
+            return Ok(state);
+        }
         let holder = cx.root(cx.peek(object))?;
         let (mut out_keys, mut pairs, mut prev_keys): (Vec<Key>, Vec<(Key, bool)>, Vec<Vec<Key>>) = Default::default();
         let mut seen: Option<HashSet<Key>> = None;
-        let (mut first, mut has_proxy, mut steps) = (true, false, 0usize);
+        let (mut first, mut steps) = (true, 0usize);
+        // A proxy further up the chain is the last object whose names are listed, as in V8.
+        let to_the_end = self.store.class(cx.peek(object)) == Class::Proxy;
         loop {
             steps += 1;
             if steps > MAX_CHAIN {
@@ -775,7 +743,6 @@ impl<S: Store> Vm<S> {
             }
             let cur = cx.peek(holder);
             let is_proxy = self.store.class(cur) == Class::Proxy;
-            has_proxy |= is_proxy;
             pairs.clear();
             if !is_proxy && self.store.own_for_in_keys(cur, &mut pairs) {
                 let next_proto = cx.root(self.proto_of(cur)?)?;
@@ -802,7 +769,7 @@ impl<S: Store> Vm<S> {
             }
             let keys = self.own_keys(cx.cell(holder)?)?;
             let next_proto = cx.root(self.proto_of(cx.peek(holder))?)?;
-            let last = !cx.is_object(next_proto);
+            let last = !cx.is_object(next_proto) || (is_proxy && !to_the_end);
             for key in keys {
                 if matches!(key, Key::Symbol(_)) {
                     continue;
@@ -852,38 +819,18 @@ impl<S: Store> Vm<S> {
                 each.define(list, Key::Index(n as u32), rooted, Attrs::DATA)?;
             }
         }
-        let state = cx.object_with(cx.null(), Class::Ordinary, 4)?;
-        self.store.set_slot(cx.peek(state), 0, cx.peek(object));
-        self.store.set_slot(cx.peek(state), 1, cx.peek(list));
-        self.store.set_slot(cx.peek(state), 2, S::V::int32(0));
-        self.store.set_slot(cx.peek(state), 3, S::V::bool(has_proxy));
-        Ok(cx.peek(state))
+        self.for_in_state(&cx, object, list, None)
     }
 
     /// The next key of a `for-in` loop, or `None` at the end.
     #[inline(never)]
     pub(crate) fn for_in_next(&self, state: &Cell<S::V>) -> R<Option<S::V>> {
-        let st = state.get();
-        if !st.is_object() {
+        if !state.get().is_object() {
             return Ok(None);
         }
-        let guard = self.store.slot(st, 3);
-        if let Some(saved_shape) = guard.as_int32() {
-            let list = self.store.slot(st, 1);
-            let done = self.store.slot(st, 2).as_int32().unwrap_or(0) as u32;
-            if done >= self.store.length(list) {
-                return Ok(None);
-            }
-            let obj = self.store.slot(st, 0);
-            if self.store.fast_shape_bits(obj) == saved_shape as u32 {
-                if let Some(name) = self.store.ic_get_elem(list, done) {
-                    self.store.set_slot(st, 2, S::V::int32(done as i32 + 1));
-                    self.charge(1)?;
-                    return Ok(Some(name));
-                }
-            }
+        if let Some(name) = self.plain_for_in_next(state.get())? {
+            return Ok(Some(name));
         }
-        let has_proxy = guard.as_bool().unwrap_or(false);
         loop {
             let list = self.store.slot(state.get(), 1);
             let done = self.store.slot(state.get(), 2).as_int32().unwrap_or(0) as u32;
@@ -900,31 +847,35 @@ impl<S: Store> Vm<S> {
             let Some(name) = name else { continue };
             let name = cx.root(name)?;
             let key = cx.to_key(name)?;
-            if !has_proxy {
-                if self.has(self.store.slot(state.get(), 0), key)? {
-                    return Ok(Some(cx.peek(name)));
-                }
-                continue;
-            }
-            let mut cur = cx.root(self.store.slot(state.get(), 0))?;
-            let mut steps = 0usize;
-            let mut keep = false;
-            while cx.is_object(cur) {
-                steps += 1;
-                if steps > MAX_CHAIN {
-                    return Err(self.error(ErrorKind::Range, "Maximum call stack size exceeded"));
-                }
-                if let Some(own) = self.own_property(cx.cell(cur)?, key)? {
-                    keep = own.attrs.enumerable();
-                    break;
-                }
-                let next = self.proto_of(cx.peek(cur))?;
-                cur = cx.root(next)?;
-            }
-            if keep {
+            if self.for_in_has(&cx, cx.root(self.store.slot(state.get(), 0))?, key)? {
                 return Ok(Some(cx.peek(name)));
             }
         }
+    }
+
+    /// Whether a name that was listed still counts: one that an object of the chain has, enumerable or not, unless a
+    /// proxy comes first. That is asked for the property, and says no with one that is not enumerable.
+    fn for_in_has(&self, cx: &Scope<'_, S>, object: Local, key: Key) -> R<bool> {
+        let holder = cx.root(cx.peek(object))?;
+        for _ in 0..=MAX_CHAIN {
+            let each = cx.child();
+            let next = match self.has_before_proxy(each.peek(holder), key)? {
+                Found::Yes => return Ok(true),
+                Found::No => return Ok(false),
+                Found::Proxy(proxy) => {
+                    each.assign(holder, each.root(proxy)?);
+                    if let Some(own) = self.own_property(each.cell(holder)?, key)? {
+                        return Ok(own.attrs.enumerable());
+                    }
+                    each.root(self.proto_of(each.peek(holder))?)?
+                }
+            };
+            if !each.is_object(next) {
+                return Ok(false);
+            }
+            each.assign(holder, next);
+        }
+        Err(self.error(ErrorKind::Range, "Maximum call stack size exceeded"))
     }
 }
 

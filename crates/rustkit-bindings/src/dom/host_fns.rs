@@ -12,7 +12,7 @@ use super::query::{
 };
 use super::serialize::is_descendant;
 use super::types::{scrolling_chain_ids, CssAnimationControl, StyleScope};
-use super::{node_apis, shadow, wrappers_js};
+use super::{node_apis, shadow, written, wrappers_js};
 use crate::{inner_text, DomDirty, MutationKind, MutationLog, MutationRecord, ScriptMutations};
 use rustkit_dom::{Node, NodeId, NodeType, QuerySelector};
 use rustkit_js::{JsError, JsRuntime, JsValue};
@@ -259,15 +259,10 @@ pub(crate) fn install(
             args.first().and_then(|g| host.document_for(g)),
             string_arg(args, 1),
         ) {
-            // The id table is first-come and keeps removed nodes, so a
-            // stale entry (say, content replaced by innerHTML that
-            // reuses the id) falls back to the first match in tree order.
-            // A connected hit is trusted: with duplicate ids (invalid
-            // HTML) it may not be the first in tree order.
+            // An id the document was not told of falls back to a walk.
             (Some(document), Some(id)) if !id.is_empty() => node_id(
                 document
-                    .get_element_by_id(id)
-                    .filter(|n| is_connected(n, document))
+                    .first_element_with_id(id)
                     .or_else(|| first_with_id(document, id)),
             ),
             _ => JsValue::Null,
@@ -326,9 +321,8 @@ pub(crate) fn install(
                 }
                 if first {
                     if let Some(hit) = exact_id_selector(arg).and_then(|id| {
-                        document.get_element_by_id(id).filter(|h| {
-                            h.get_attribute("id") == Some(id)
-                                && is_descendant(h, &scope)
+                        document.first_element_with_id(id).filter(|h| {
+                            is_descendant(h, &scope)
                                 && matcher(h, arg, &host.checked) == Some(true)
                         })
                     }) {
@@ -441,7 +435,7 @@ pub(crate) fn install(
                 (Some("offsetWidth" | "offsetHeight"), _) | (Some("geom"), Some("offset")) => Some("offset"),
                 (Some("geom"), Some("client")) => Some("client"),
                 (Some("geom"), Some("scroll_size")) => Some("scroll_size"),
-                (Some("geom"), _) => Some("rect"),
+                (Some("geom" | "observed" | "rect"), _) => Some("rect"),
                 (Some("laidout"), _) => Some("laid_out"),
                 (Some("computed"), _) => Some("computed_style"),
                 (Some("scroll"), _) => Some("element_scroll"),
@@ -517,6 +511,8 @@ pub(crate) fn install(
                     let laid = !host.geometry.is_empty() || host.geometry_source.is_some();
                     JsValue::String(if laid { "1".into() } else { String::new() })
                 }
+                (Some(node), Some("observed")) => JsValue::String(host.observed_box(&node)),
+                (Some(node), Some("rect")) => JsValue::String(host.client_rect(&node)),
                 (Some(node), Some("cstyle")) => JsValue::String(host.style_of(fresh, node.id.raw()).unwrap_or_default()),
                 (Some(_), Some("laidout")) => {
                     JsValue::String(if host.geometry.is_empty() { String::new() } else { "1".into() })
@@ -660,13 +656,17 @@ pub(crate) fn install(
         }
         JsValue::Undefined
     })?;
-    // cssAnimations(): the engine's CSS animations and transitions as of
-    // the last layout, as JSON, for `getAnimations()`.
-    reg.with_host("__rustkit_dom_css_animations", 0, |h, _| {
+    // cssAnimations(read): the engine's CSS animations and transitions as of
+    // the last layout, as JSON. `read` is `getAnimations()`, which sees what
+    // script wrote before it, as a computed read does.
+    reg.with_host_dirty("__rustkit_dom_css_animations", 1, |h, d, args| {
+        if let Some(JsValue::Boolean(true)) = args.first() {
+            DomHost::ensure_fresh_style(h, d, "animations", &StyleScope { node: None, subtree: true });
+        }
         let host = h.borrow();
-        let layer = host.animated.borrow();
-        let items: Vec<String> = layer
-            .css
+        let css = host.animated.borrow().css.clone();
+        let items: Vec<String> = css
+            .map_or_else(Vec::new, |css| css.list())
             .iter()
             .map(|a| {
                 format!(
@@ -707,11 +707,7 @@ pub(crate) fn install(
             .script
             .get(&raw)
             .is_some_and(|entries| entries.iter().any(|(p, _, _)| p == property));
-        let by_css = layer
-            .css_props
-            .get(&raw)
-            .is_some_and(|props| props.iter().any(|p| p == property));
-        JsValue::Boolean(by_script || by_css)
+        JsValue::Boolean(by_script || layer.css.as_ref().is_some_and(|css| css.animates(raw, property)))
     })?;
     // cssControl(gen, id, kind, animationId, op): script's pause/play/
     // cancel/finish of one of them, by the engine's animation id; the
@@ -843,8 +839,9 @@ pub(crate) fn install(
         let records = mutate_records(&host, args);
         let (reach, cause) = mutate_reach(&host, args, d);
         match mutate(&host, args) {
+            // A fragment without children: nothing came and nothing went.
+            Ok(no_frames) if records.is_empty() => JsValue::Boolean(no_frames),
             Ok(no_frames) => {
-                let logged = if records.is_empty() { crate::Logged::No } else { crate::Logged::Yes };
                 let mut log = l.borrow_mut();
                 for record in records {
                     log.push(record);
@@ -855,7 +852,7 @@ pub(crate) fn install(
                     node_label(&host, args, 2)
                 });
                 // Pin §3.3: a structure insert/remove/move restyles.
-                reach.mark(d, DomDirty::Style, cause, logged);
+                reach.mark(d, DomDirty::Style, cause, crate::Logged::Yes);
                 JsValue::Boolean(no_frames)
             }
             Err(name) => JsValue::String(name.to_string()),
@@ -1146,6 +1143,8 @@ pub(crate) fn install(
         d.mark(DomDirty::Style, "sheet", crate::Logged::No);
         JsValue::Null
     })?;
+
+    reg.with_host_dirty("__rustkit_dom_writing", 2, |h, d, args| written::call(&mut h.borrow_mut(), d, args))?;
 
     // Its listener and handler errors go to the host natives (`__rk`).
     reg.runtime.install_with_host(wrappers_js())?;

@@ -393,7 +393,9 @@ pub enum Callable<V> {
     /// Function `code` of the program, and the realm it was created in. An arrow function brings the `this` it was
     /// created with.
     Script { code: u32, realm: u16, this: Option<V> },
-    Native(u32),
+    /// Native code, by its number, and the realm the function was created in: what [`Store::function_realm`]
+    /// says of it, told with the same read.
+    Native { code: u32, realm: u32 },
 }
 
 macro_rules! names {
@@ -542,9 +544,9 @@ impl Room {
 
 pub use sg_jit::{
     CallIc, CallIcSlot, PropIc, PropIcSlot, CALL_IC_LEXICAL, CALL_IC_NEEDS_THIS_OBJ, IC_ARRAY_LENGTH, IC_ELEM_DENSE,
-    IC_ELEM_TYPED, IC_EMPTY, IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW,
-    IC_OWN_INLINE, IC_OWN_OVERFLOW, IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER,
-    IC_TRANSITION_INLINE, IC_TRANSITION_OVERFLOW,
+    IC_ELEM_TYPED, IC_EMPTY, IC_FLAG_OVERFLOW, IC_FLAG_WRITABLE, IC_KEYED_OWN_INLINE, IC_KEYED_OWN_OVERFLOW, IC_OWN_INLINE,
+    IC_OWN_OVERFLOW, IC_PROTO_DATA, IC_PROTO_GETTER, IC_PROTO_MISSING, IC_PROTO_SETTER, IC_TRANSITION_INLINE,
+    IC_TRANSITION_OVERFLOW,
 };
 
 /// The most bytes a store lets one buffer have. A program can see where that ends, so it is the same in every store.
@@ -788,8 +790,9 @@ pub trait Store {
     fn function_realm(&self, function: Self::V) -> u32;
     /// The realm currently loaded in registers `0..intrinsic::FLOOR`.
     fn active_realm(&self) -> u32;
-    /// Allocates a new realm slot with empty per-realm registers and globals, returning its ID.
-    fn new_realm(&self) -> u32;
+    /// Allocates a new realm slot with empty per-realm registers and globals, returning its ID. An ID is never used
+    /// again, and a function has 16 bits for its own: `None` when they are used up.
+    fn new_realm(&self) -> Option<u32>;
     /// Swaps per-realm registers and active globals to `realm`.
     fn switch_realm(&self, realm: u32);
     /// Releases `realm`'s registers and globals so GC can reclaim them. Must not be 0 or active.
@@ -912,27 +915,17 @@ pub trait Store {
         None
     }
 
-    /// Fast dense element read for `object[index]` on plain `Array`/`Ordinary` objects (and numeric TypedArrays).
+    /// Fast dense element read for `object[index]` on plain `Array`/`Ordinary` objects.
     fn ic_get_elem(&self, _object: Self::V, _index: u32) -> Option<Self::V> {
         None
     }
 
-    /// Fast in-place dense element overwrite for `object[index] = value` on plain `Array`/`Ordinary` objects (and numeric TypedArrays).
+    /// Fast in-place dense element overwrite for `object[index] = value` on plain `Array`/`Ordinary` objects.
     fn ic_set_elem(&self, _object: Self::V, _index: u32, _value: Self::V) -> bool {
         false
     }
 
-    /// Fast guarded typed-array indexed read for `IC_ELEM_TYPED`. Returns `None` to fall back to generic dispatch.
-    fn ic_get_typed_elem(&self, _object: Self::V, _index: u32) -> Option<Self::V> {
-        None
-    }
-
-    /// Fast guarded typed-array indexed write for `IC_ELEM_TYPED`. Returns `false` to fall back to generic dispatch.
-    fn ic_set_typed_elem(&self, _object: Self::V, _index: u32, _value: Self::V) -> bool {
-        false
-    }
-
-    /// Computes an element [`PropIc`] (`IC_ELEM_DENSE` or `IC_ELEM_TYPED`) for JIT fast paths.
+    /// Computes a dense-element [`PropIc`] for `object` (`Class::Array` or `Class::Ordinary`) for JIT fast paths.
     fn ic_plan_elem(&self, _object: Self::V) -> Option<PropIc> {
         None
     }
@@ -1009,68 +1002,60 @@ pub trait Store {
         0
     }
 
-    /// Raw 32-bit `ShapeId` bits of an object for O(1) shape guards (`0` if unsupported/non-object).
-    fn fast_shape_bits(&self, _object: Self::V) -> u32 {
-        0
-    }
-
-    /// Allocates a packed `Class::Array` whose elements are the interned string values for `atoms`.
-    /// Returns `Ok(None)` when the store wants the caller to fall back to the generic path.
-    fn new_atom_array(&self, _proto: &Cell<Self::V>, _atoms: &[u32]) -> Result<Option<Self::V>, OutOfMemory> {
-        Ok(None)
-    }
-
-    /// Allocates a packed `Class::Array` populated by reading encoded slots (from `fast_plain_data_props`)
-    /// directly from `source`. Never holds unrooted values across GC; returns `Ok(None)` on fallback.
-    fn new_dense_array_from_slots(
-        &self,
-        _proto: &Cell<Self::V>,
-        _source: Self::V,
-        _slots: &[u32],
-    ) -> Result<Option<Self::V>, OutOfMemory> {
-        Ok(None)
-    }
-
-    /// Fast `for..in` enumeration for an ordinary non-dictionary object with no dense elements whose
-    /// prototype chain has no enumerable string properties or dense elements. Appends enumerable string
-    /// atom IDs into `out_atoms` and returns `Some(shape_bits)` (guaranteed `<= i32::MAX`) for shape-guarded
-    /// `for_in_next`, or `None` to fall back.
-    fn fast_for_in_atoms(&self, _object: Self::V, _out_atoms: &mut Vec<u32>) -> Option<u32> {
+    /// Which own properties `object` has, and where: the same answer twice means that none was added, removed or
+    /// given other attributes in between. `None` when the store cannot tell.
+    fn shape_now(&self, _object: Self::V) -> Option<ShapeNow> {
         None
     }
 
-    /// Fast own enumerable string key collection for `Object.keys` on non-dictionary objects with no
-    /// dense elements. Returns `true` if handled.
-    fn fast_own_enum_atoms(&self, _object: Self::V, _out_atoms: &mut Vec<u32>) -> bool {
+    /// The enumerable own properties of `object` in the order a script sees them, each with the place
+    /// [`Store::listed_value`] reads. `None`, whatever `out` got, when it has elements, runs code to answer, or has
+    /// something `what` cannot take from the places: the caller then goes key by key.
+    fn listing(&self, _object: Self::V, _what: Listed, _out: &mut Vec<(Key, u32)>) -> Option<ShapeNow> {
+        None
+    }
+
+    /// Whether no object `object` inherits from adds a key to a `for-in` loop over it. `false` if it is not known.
+    fn inherits_no_names(&self, _object: Self::V) -> bool {
         false
     }
 
-    /// Fast own property snapshot for objects whose shape contains only enumerable, non-symbol,
-    /// non-private data properties and no dense elements. Appends `(Key, encoded_slot)` pairs and
-    /// returns `Some(shape_bits)` for shape-guarded reads (`fast_read_slot`).
-    fn fast_plain_data_props(&self, _object: Self::V, _out: &mut Vec<(Key, u32)>) -> Option<u32> {
+    /// The value at a place that [`Store::listing`] gave, while `object` still has the shape it answered with.
+    fn listed_value(&self, _object: Self::V, _place: u32) -> Self::V {
+        unreachable!("this store lists nothing")
+    }
+
+    /// The [`DESCRIPTOR_FIELDS`] of an ordinary object that inherits at most from `object_proto`, when no code can
+    /// run to read them: all its own, and data. `None` when that is not so.
+    fn descriptor_fields(&self, _object: Self::V, _object_proto: Self::V) -> Option<[Option<Self::V>; 6]> {
         None
     }
 
-    /// Reads a property slot encoded by `fast_plain_data_props` directly from `object` without shape lookup.
-    fn fast_read_slot(&self, _object: Self::V, _encoded_slot: u32) -> Option<Self::V> {
-        None
-    }
-
-    /// Single-pass extraction of property-descriptor fields from a plain ordinary non-dictionary object
-    /// whose prototype is `null` or an unmodified `obj_proto` lacking descriptor keys.
-    fn fast_plain_descriptor(&self, _object: Self::V, _obj_proto: Self::V) -> Option<PlainDescriptor<Self::V>> {
+    /// An array of `values`, if there is room for one without a collection. It never collects.
+    fn packed_array(&self, _proto: &Cell<Self::V>, _values: &[Cell<Self::V>]) -> Option<Self::V> {
         None
     }
 }
 
-/// Fields extracted in a single pass from a plain ordinary property-descriptor object.
-#[derive(Clone, Copy, Debug)]
-pub struct PlainDescriptor<V> {
-    pub enumerable: Option<V>,
-    pub configurable: Option<V>,
-    pub value: Option<V>,
-    pub writable: Option<V>,
-    pub getter: Option<V>,
-    pub setter: Option<V>,
+/// See [`Store::shape_now`]. The number of a shape is used again after it was swept, so the count of sweeps is in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeNow {
+    pub shape: i32,
+    pub sweeps: i32,
 }
+
+/// What a [`Store::listing`] is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listed {
+    /// The string keys alone.
+    Names,
+    /// Their values: a getter cannot be listed.
+    Values,
+    /// Everything `Object.assign` copies: neither can a symbol, nor what is not enumerable, which a setter of the target
+    /// may make enumerable before its turn.
+    Copy,
+}
+
+/// The fields of a property descriptor in the order `ToPropertyDescriptor` reads them.
+pub const DESCRIPTOR_FIELDS: [Key; 6] =
+    [names::ENUMERABLE, names::CONFIGURABLE, names::VALUE, names::WRITABLE, names::GET, names::SET];

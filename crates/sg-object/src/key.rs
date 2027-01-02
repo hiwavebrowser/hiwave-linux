@@ -51,12 +51,4 @@ impl PropertyKey {
             None
         }
     }
-
-    pub const fn as_atom(self) -> Option<u32> {
-        if self.0 & (INDEX | SYMBOL | PRIVATE) == 0 {
-            Some(self.0 as u32)
-        } else {
-            None
-        }
-    }
 }

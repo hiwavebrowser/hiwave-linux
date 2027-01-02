@@ -4,7 +4,10 @@
 use sg_store::HeapStore;
 use sg_vm::{Halt, ThrowFrame, Vm};
 
-const COMPILED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+const COMPILED: bool = cfg!(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+));
 
 fn vm(jit: bool, gc_stress: u32) -> Vm<HeapStore> {
     let vm = Vm::new(HeapStore::new(1 << 18, gc_stress)).expect("vm");

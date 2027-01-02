@@ -9,6 +9,7 @@ use crate::compile::{
     OFF_OVERFLOW, OFF_PAIR_GETTER, OFF_PAIR_SETTER, OFF_PROTO, OFF_SHAPE_ID, OFF_STRING_LEN,
     T_HOLE, T_UNDEFINED,
 };
+use crate::trampolines::ELEM_SLOW;
 use crate::x86_64::*;
 use crate::{
     JitHelpers, PropIc, PropIcSlot, IC_ARRAY_LENGTH, IC_ELEM_DENSE, IC_ELEM_TYPED, IC_FLAG_OVERFLOW,
@@ -459,6 +460,22 @@ fn emit_define_prop(a: &mut Asm, pc: usize, o: u8, name: u16, ra: u8, fb: u16, e
     a.bind(done);
 }
 
+/// Has a typed array's element read or written by a helper that neither runs code nor collects, so the frame is not
+/// noted and the registers this code keeps its state in are not read again.
+fn emit_typed_elem(a: &mut Asm, helper: usize, registers: [u8; 3], slow: Label, done: Label, epilogue: Label) {
+    a.mov64(RDI, RBX);
+    for (to, register) in [RSI, RDX, RCX].into_iter().zip(registers) {
+        a.mov_imm32(to, u32::from(register));
+    }
+    a.load64(RAX, RBX, OFF_HELPERS);
+    a.call_mem(RAX, helper as i32);
+    a.test32(RAX, RAX);
+    a.jcc(Cond::E, done);
+    a.cmp32_imm(RAX, ELEM_SLOW as i32);
+    a.jcc(Cond::Ne, epilogue);
+    a.jmp(slow);
+}
+
 fn emit_get_elem(a: &mut Asm, pc: usize, d: u8, o: u8, k: u8, fb: u16, epilogue: Label) {
     let slow = a.label();
     let check_str = a.label();
@@ -503,16 +520,7 @@ fn emit_get_elem(a: &mut Asm, pc: usize, d: u8, o: u8, k: u8, fb: u16, epilogue:
     a.jmp(dense_probe);
 
     a.bind(typed_hit);
-    a.mov64(RDI, RBX);
-    a.mov64(RSI, R8);
-    a.mov32(RDX, RCX);
-    a.load64(RAX, RBX, OFF_HELPERS);
-    a.call_mem(RAX, offset_of!(JitHelpers, get_typed_elem) as i32);
-    a.mov_imm64(RDX, T_HOLE);
-    a.cmp64(RAX, RDX);
-    a.jcc(Cond::E, slow);
-    a.store64(RBP, i32::from(d) * 8, RAX);
-    a.jmp(done);
+    emit_typed_elem(a, offset_of!(JitHelpers, get_typed_elem), [d, o, k], slow, done, epilogue);
 
     a.bind(dense_hit);
     a.load64(R11, R9, OFF_ELEMENTS as i32);
@@ -634,15 +642,7 @@ fn emit_set_elem(a: &mut Asm, pc: usize, o: u8, k: u8, ra: u8, fb: u16, strict: 
     a.jmp(dense_probe);
 
     a.bind(typed_hit);
-    a.mov64(RDI, RBX);
-    a.mov64(RSI, R8);
-    a.mov32(RDX, RCX);
-    a.load64(RCX, RBP, i32::from(ra) * 8);
-    a.load64(RAX, RBX, OFF_HELPERS);
-    a.call_mem(RAX, offset_of!(JitHelpers, set_typed_elem) as i32);
-    a.test32(RAX, RAX);
-    a.jcc(Cond::Ne, slow);
-    a.jmp(done);
+    emit_typed_elem(a, offset_of!(JitHelpers, set_typed_elem), [o, k, ra], slow, done, epilogue);
 
     a.bind(dense_hit);
     a.mov32(RAX, RCX); // RAX = index

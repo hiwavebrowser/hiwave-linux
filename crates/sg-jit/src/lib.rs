@@ -1,22 +1,25 @@
-//! `sg-jit`: W^X baseline + inline-cache JIT compiler for Striped Gorilla (ARM64 + x86-64).
+//! `sg-jit`: W^X baseline + inline-cache JIT compiler for Striped Gorilla (ARM64, and x86-64 on Linux).
 //!
 //! Safety & security posture:
-//! - Executable memory allocation is strictly isolated to [`mem::JitArena`] (never RWX:
-//!   `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate` on macOS arm64;
-//!   dual-mapped anonymous `memfd_create` RW/RX views or RAII `mprotect` fallback on Linux).
+//! - Executable memory allocation is strictly isolated to [`mem::JitArena`] (`MAP_JIT` +
+//!   `pthread_jit_write_protect_np` + `sys_icache_invalidate`; on Linux one `memfd_create` file mapped twice, RW and RX,
+//!   or `mprotect` where there is none; never RWX).
 //! - Kill switch: `HIWAVE_JS_JIT=0` disables JIT compilation globally.
-//! - Exposes a completely safe Rust API (`JitHost`, `JitArena`, `CompiledFn`, `execute`) so
-//!   `sg-vm` retains `#![forbid(unsafe_code)]`.
+//! - `sg-vm` keeps `#![forbid(unsafe_code)]`: nothing here is an `unsafe fn`. Machine code still relies on its one
+//!   caller, the VM, for what neither the types nor a check at entry give. That is listed under "The caller keeps" at
+//!   [`compile_function`], [`CallIc::new`], [`JitHost`] and [`execute`].
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod arm64;
 pub mod compile;
-pub mod compile_x86_64;
-mod frames;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod compile_x86_64;
 pub mod mem;
+mod frames;
 mod trampolines;
-pub mod x86_64;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod x86_64;
 
 use sg_bytecode::Function;
 use sg_value::Value;
@@ -41,6 +44,7 @@ pub const IC_PROTO_SETTER: u8 = 9;
 pub const IC_PROTO_MISSING: u8 = 10;
 pub const IC_KEYED_OWN_INLINE: u8 = 11;
 pub const IC_KEYED_OWN_OVERFLOW: u8 = 12;
+/// The elements of a typed array of numbers, whatever its buffer has become.
 pub const IC_ELEM_TYPED: u8 = 13;
 
 /// Inline-cache flag bits for [`PropIc::flags`].
@@ -88,8 +92,7 @@ impl PropIcSlot {
                 || (e.shape == entry.shape
                     && e.p1_shape == entry.p1_shape
                     && e.kind == entry.kind
-                    && (!matches!(entry.kind, IC_KEYED_OWN_INLINE | IC_KEYED_OWN_OVERFLOW)
-                        || e.to_shape == entry.to_shape))
+                    && (entry.kind < IC_KEYED_OWN_INLINE || e.to_shape == entry.to_shape))
             {
                 *e = entry;
                 return;
@@ -104,28 +107,30 @@ impl PropIcSlot {
 
 const _: () = assert!(std::mem::size_of::<PropIcSlot>() == 80);
 
-/// JIT execution exit codes (returned in `w0`/`eax` and stored in `JitCtx::exit_kind`).
+/// JIT execution exit codes (returned in `w0` and stored in `JitCtx::exit_kind`).
 pub const EXIT_RETURN: u32 = 0;
 pub const EXIT_THROW: u32 = 1;
 pub const EXIT_INTERRUPTED: u32 = 2;
+/// The function has an instruction that machine code does not do; nothing of it has been done.
 pub const EXIT_BAILOUT: u32 = 3;
-/// Internal exit code set when a Rust panic occurred inside a host trampoline; never returned
-/// as a `JitExit` because [`execute`] resumes unwinding immediately after returning from JIT code.
+/// A host method panicked. Never a [`JitExit`]: [`execute`] raises the panic again.
 pub(crate) const EXIT_PANIC: u32 = 4;
 /// The host stops the run for good, for a reason that it keeps. The instruction may have been done in part, so nobody
 /// does it again.
 pub const EXIT_STOPPED: u32 = 5;
 
-/// Returns whether the current OS + CPU target has a native W^X JIT backend.
+/// Whether this target has a compiler to machine code.
 pub const fn is_platform_supported() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        || cfg!(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))
+    cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))
 }
 
-/// Returns whether the native JIT is enabled for this process.
+/// Returns whether the JIT is enabled for this process.
 ///
 /// Controlled by `HIWAVE_JS_JIT`: `"0"` / `"false"` / `"off"` disables it; otherwise enabled
-/// on supported platforms (`macos/aarch64`, `linux/x86_64`, `linux/aarch64`).
+/// on supported platforms ([`is_platform_supported`]).
 pub fn jit_enabled_by_env() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -350,8 +355,8 @@ pub struct JitHelpers {
     pub set_prop_slow: extern "C" fn(*mut JitCtx, u32, u32, u32, u32, u32, u32) -> u32,
     pub get_elem_slow: extern "C" fn(*mut JitCtx, u32, u32, u32, u32, u32) -> u32,
     pub set_elem_slow: extern "C" fn(*mut JitCtx, u32, u32, u32, u32, u32, u32) -> u32,
-    pub get_typed_elem: extern "C" fn(*mut JitCtx, u64, u32) -> u64,
-    pub set_typed_elem: extern "C" fn(*mut JitCtx, u64, u32, u64) -> u32,
+    pub get_typed_elem: extern "C" fn(*mut JitCtx, u32, u32, u32) -> u32,
+    pub set_typed_elem: extern "C" fn(*mut JitCtx, u32, u32, u32) -> u32,
     pub load_global: extern "C" fn(*mut JitCtx, u32, u32, u32, u32) -> u32,
     pub store_global: extern "C" fn(*mut JitCtx, u32, u32, u32, u32) -> u32,
     /// 0, or `EXIT_PANIC`; so do `store_env` and `write_barrier`.
@@ -415,14 +420,6 @@ pub trait JitHost {
         fb: u16,
         strict: bool,
     ) -> u32;
-    /// Leaf fast path for `IC_ELEM_TYPED` indexed reads (`object[index]`): returns NaN-boxed value bits
-    /// (including `T_UNDEFINED` for out-of-bounds/detached), or `T_HOLE` to fall back to `jit_get_elem_slow`.
-    /// Must not allocate, trigger GC, invoke JS, or panic.
-    fn jit_get_typed_elem(&self, obj_bits: u64, index: u32) -> u64;
-    /// Leaf fast path for `IC_ELEM_TYPED` indexed writes (`object[index] = value`): returns `0` if handled
-    /// (written or detached/OOB no-op after side-effect-free conversion), or `1` to fall back to `jit_set_elem_slow`.
-    /// Must not allocate, trigger GC, invoke JS, or panic.
-    fn jit_set_typed_elem(&self, obj_bits: u64, index: u32, val_bits: u64) -> u32;
     /// Executes `LoadGlobal` / `LoadGlobalOrUndefined`.
     fn jit_load_global(&self, frame: JitFrame<'_>, d: u8, name: u16, or_undef: bool) -> u32;
     /// Executes `StoreGlobal` / `StoreGlobalStrict`.
@@ -431,6 +428,11 @@ pub trait JitHost {
     fn jit_load_env(&self, base: u32, d: u8, env: u8, depth: u8, slot: u16);
     /// Executes `StoreEnv`.
     fn jit_store_env(&self, base: u32, env: u8, depth: u8, slot: u16, a: u8);
+    /// `r[d] = r[o][r[k]]` for `IC_ELEM_TYPED`, where the key is an int32 that is not negative. `false`, and nothing is
+    /// done, where the slow path has to see to it. Runs no code of the program and does not collect.
+    fn jit_get_typed_elem(&self, base: u32, d: u8, o: u8, k: u8) -> bool;
+    /// `r[o][r[k]] = r[a]`, as [`JitHost::jit_get_typed_elem`]. `false` also for a value whose conversion runs code.
+    fn jit_set_typed_elem(&self, base: u32, o: u8, k: u8, a: u8) -> bool;
     /// Slow path for `Call` (`kind=0`), `Construct` (`kind=1`), `ConstructAs` (`kind=2`).
     /// Also populates `CallIc[fb]` when the callee is a fast-callable compiled script function.
     #[allow(clippy::too_many_arguments)]
@@ -468,22 +470,33 @@ pub trait JitHost {
     fn jit_nursery_range(&self) -> (u64, u64);
 }
 
-/// Compiles `func` into native machine code inside `arena`, returning `None` if the function
-/// is ineligible (e.g. generator/async/direct-eval/too large) or on unsupported targets.
+/// Compiles `func` into machine code inside `arena`, returning `None` if the function
+/// is ineligible (e.g. generator/async/direct-eval/too large), on unsupported targets, or when `arena` has no room left.
+///
+/// The caller keeps: `func` has passed [`sg_bytecode::verify`]. Machine code takes the numbers of registers, constants,
+/// cache slots and jump targets in it as they are.
 pub fn compile_function(arena: &mut JitArena, func: &Function) -> Option<CompiledFn> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        compile_x86_64::compile_function(arena, func)
-    }
+    return compile_x86_64::compile_function(arena, func);
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    {
-        compile::compile_function(arena, func)
-    }
+    compile::compile_function(arena, func)
 }
 
 /// Executes `compiled` starting at `entry_pc` (`0` for function entry, or a loop target for OSR).
 ///
-/// Safe wrapper: all raw pointers stay within the stack lifetime of this call.
+/// All raw pointers stay within the stack lifetime of this call, `compiled` keeps its code mapped, and the lengths that
+/// machine code relies on are checked here, once.
+///
+/// The caller keeps:
+/// - `compiled`, `ic` and `call_ic` are those of the function `loaded_id`, and what the caches hold is true of the store
+///   that `host` and `registers` belong to;
+/// - the registers hold values of that store, and `nursery_range` is its nursery;
+/// - `top` is not below the end of the frame, `base` and the function's frame size: what is above `top` can be written over.
+///
+/// `depth` is how many frames are under this one, `stack_limit` the address on the native stack below which compiled
+/// code no longer calls compiled code itself but asks the host.
+///
+/// A panic of `host` goes on from here, after the machine code has left in the ordinary way.
 #[allow(clippy::too_many_arguments)]
 pub fn execute<H: JitHost>(
     compiled: &CompiledFn,
@@ -529,9 +542,7 @@ pub fn execute<H: JitHost>(
         ic_ptr: ic.as_ptr().cast::<PropIcSlot>(),
         call_ic_ptr: call_ic.as_ptr().cast::<CallIcSlot>(),
         loaded_id,
-        constructing: u32::from(constructing),
         fuel: *fuel,
-        expected_fn_tag,
         depth,
         depth_limit: frames::depth_limit(depth, stack_limit),
         entry_depth: depth,
@@ -547,13 +558,15 @@ pub fn execute<H: JitHost>(
         return_value: Value::undefined().bits(),
         frame_base: base,
         frame_top: top,
+        constructing: u32::from(constructing),
+        expected_fn_tag,
         panic: None,
     };
 
     // Entry signature: extern "C" fn(ctx: *mut JitCtx, entry_off_bytes: u64) -> u32
     // SAFETY: `compiled.code` was emitted by `compile::compile_function` into `JitArena` memory that it keeps mapped,
-    // following AAPCS64/System V AMD64, with prologue saving callee-saved regs and dispatching to
-    // `entry + entry_off_bytes` (which is a verified instruction boundary within the same function).
+    // following AAPCS64, with prologue saving x19-x28/fp/lr and dispatching to `entry + entry_off_bytes`
+    // (which is a verified instruction boundary within the same function).
     let status = unsafe {
         let f: extern "C" fn(*mut JitCtx, u64) -> u32 = std::mem::transmute(compiled.code.start());
         f(&mut ctx, u64::from(byte_off))
@@ -564,6 +577,8 @@ pub fn execute<H: JitHost>(
     *calls += ctx.calls;
     *remaining = ctx.remaining;
 
+    // The machine code is off the stack and the caller has its counts: from here the panic unwinds Rust frames only.
+    // It does not run the panic hook a second time.
     if let Some(payload) = ctx.panic {
         std::panic::resume_unwind(payload);
     }

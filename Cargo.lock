@@ -5573,6 +5573,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "ruzstd",
+ "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
@@ -6157,6 +6158,7 @@ dependencies = [
  "sg-bytecode",
  "sg-engine-api",
  "sg-intl",
+ "sg-store",
  "sg-vm",
 ]
 

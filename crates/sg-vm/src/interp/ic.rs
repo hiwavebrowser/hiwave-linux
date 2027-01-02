@@ -1,7 +1,7 @@
 //! Inline-cache epoch synchronization, IC fast/slow ops, and ARM64 JIT tier-up entry for [`Vm`].
 
 use super::{jit_host::Host, realm::sync_realm, Bridge, Failure, Frame, Halt, Loaded, Vm, FUEL, JIT_TIER_THRESHOLD, MAX_FRAMES, RESERVE};
-use crate::store::{Attrs, PropIcSlot, Store, Word, IC_PROTO_GETTER, IC_PROTO_SETTER};
+use crate::store::{Attrs, PropIcSlot, Store, Word, IC_ELEM_DENSE, IC_ELEM_TYPED, IC_PROTO_GETTER, IC_PROTO_SETTER};
 use sg_bytecode::NEAR;
 use std::cell::Cell;
 
@@ -39,7 +39,7 @@ impl Loaded {
 const STOPPED: Halt = Halt::Unsupported("compiled code stopped");
 
 impl<S: Store> Vm<S> {
-    /// Enables or disables the native JIT on this VM (useful for differential interpreter-vs-JIT tests).
+    /// Enables or disables the JIT on this VM (useful for differential interpreter-vs-JIT tests).
     pub fn set_jit_enabled(&self, on: bool) {
         self.jit_enabled.set(on && sg_jit::is_platform_supported());
     }
@@ -49,15 +49,30 @@ impl<S: Store> Vm<S> {
         self.jit_enabled.get()
     }
 
+    /// Has every function loaded from now on compiled at its first call, so that a test's short programs run as machine
+    /// code too.
+    pub fn compile_at_first_call(&self) {
+        self.jit_head_start.set(JIT_TIER_THRESHOLD);
+    }
+
     /// Gives machine code `bytes` of memory at most. Functions compiled before keep what they have.
     pub fn set_jit_memory_limit(&self, bytes: usize) {
         self.jit.replace(sg_jit::JitArena::with_limit(bytes));
     }
 
+    /// The bytes of machine code made since the limit was set, and how many functions stay in the interpreter because
+    /// there was no memory for theirs.
+    pub fn jit_memory(&self) -> (usize, usize) {
+        let jit = self.jit.borrow();
+        (jit.emitted_bytes(), jit.refused())
+    }
+
     /// Lazily compiles `at` into the VM's W^X `JitArena`, returning its compiled code if eligible. The answer is final:
     /// a function for which there was no memory stays in the interpreter, also when another VM gives memory back.
     pub(super) fn ensure_compiled<'a>(&self, at: &'a Loaded) -> Option<&'a sg_jit::CompiledFn> {
-        if !self.jit_enabled.get() {
+        // Machine code reads its caches by slot number without a bound: a function with places past its last
+        // slot ([`sg_bytecode::SHARED_FEEDBACK`], which no table of caches has an entry for) stays in the interpreter.
+        if !self.jit_enabled.get() || at.f.feedback == sg_bytecode::SHARED_FEEDBACK {
             return None;
         }
         at.compiled
@@ -91,11 +106,12 @@ impl<S: Store> Vm<S> {
         for id in populated.drain(..) {
             self.functions.get(id).clear_ic(epoch);
         }
+        self.keyed_ways.clear();
         self.ic_epoch.set(epoch);
     }
 
-    /// The running function, for the getter, setter or proxy trap an access of its may call: such a call has no
-    /// [`Trace`](super::Trace) to say who made it. Only the slow paths take one, and it holds no text.
+    /// The running function, for the getter, setter or proxy trap an access of its may call: nothing else says who
+    /// made such a call. Only the slow paths take one, and it holds no text.
     pub(super) fn accessor_frame(&self, at: &Loaded, op: &sg_bytecode::Op) -> super::origin::OriginGuard<'_> {
         let into = std::ptr::from_ref(op).addr().wrapping_sub(at.f.code.as_ptr().addr());
         self.origin.enter_interpreted(at.id, (into / size_of::<sg_bytecode::Op>()) as u32)
@@ -113,7 +129,7 @@ impl<S: Store> Vm<S> {
     ) -> Result<S::V, Halt> {
         self.sync_all_ics();
         if let Some(slots) = at.ic.get() {
-            let bucket = slots[usize::from(fb)].get();
+            let bucket = slots.get(usize::from(fb)).map_or_else(PropIcSlot::default, Cell::get);
             let obj = r[usize::from(o)].get();
             for entry in bucket.entries {
                 if entry.kind == 0 {
@@ -151,7 +167,7 @@ impl<S: Store> Vm<S> {
     ) -> Result<(), Halt> {
         self.sync_all_ics();
         if let Some(slots) = at.ic.get() {
-            let bucket = slots[usize::from(fb)].get();
+            let bucket = slots.get(usize::from(fb)).map_or_else(PropIcSlot::default, Cell::get);
             let (obj, val) = (r[usize::from(o)].get(), r[usize::from(a)].get());
             for entry in bucket.entries {
                 if entry.kind == 0 {
@@ -192,7 +208,7 @@ impl<S: Store> Vm<S> {
     ) -> Result<(), Halt> {
         self.sync_all_ics();
         if let Some(slots) = at.ic.get() {
-            let bucket = slots[usize::from(fb)].get();
+            let bucket = slots.get(usize::from(fb)).map_or_else(PropIcSlot::default, Cell::get);
             let (obj, val) = (r[usize::from(o)].get(), r[usize::from(a)].get());
             for entry in bucket.entries {
                 if entry.kind == 0 {
@@ -206,6 +222,26 @@ impl<S: Store> Vm<S> {
         self.define_prop_slow(r, at, o, name, a, fb)
     }
 
+    /// Notes for machine code at `fb` how `object` has its elements. An interpreted loop over a typed array comes here at
+    /// each round, mostly with a shape that is noted already.
+    #[inline]
+    fn note_elements(&self, at: &Loaded, fb: u16, object: S::V) {
+        let shape = self.store.object_shape(object);
+        if shape == 0 {
+            return;
+        }
+        let Some(cell) = at.ensure_ic().get(usize::from(fb)) else { return };
+        let mut bucket = cell.get();
+        if bucket.entries.iter().any(|e| e.shape == shape && matches!(e.kind, IC_ELEM_DENSE | IC_ELEM_TYPED)) {
+            return;
+        }
+        if let Some(plan) = self.store.ic_plan_elem(object) {
+            bucket.insert(plan);
+            cell.set(bucket);
+            self.note_ic_populated(at);
+        }
+    }
+
     #[inline(always)]
     pub(super) fn op_get_elem(&self, op: &sg_bytecode::Op, r: &[Cell<S::V>; NEAR], at: &Loaded, o: u8, k: u8, fb: u16) -> Result<S::V, Halt> {
         self.sync_all_ics();
@@ -216,19 +252,12 @@ impl<S: Store> Vm<S> {
             }
             let v = self.get_elem_noted(op, r, at, o, k)?;
             self.sync_all_ics();
-            if let Some(plan) = self.store.ic_plan_elem(r[usize::from(o)].get()) {
-                if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
-                    let mut bucket = cell.get();
-                    bucket.insert(plan);
-                    cell.set(bucket);
-                    self.note_ic_populated(at);
-                }
-            }
+            self.note_elements(at, fb, r[usize::from(o)].get());
             return Ok(v);
         }
         if key_val.kind() == crate::store::Kind::String {
             if let Some(slots) = at.ic.get() {
-                let bucket = slots[usize::from(fb)].get();
+                let bucket = slots.get(usize::from(fb)).map_or_else(PropIcSlot::default, Cell::get);
                 let obj = r[usize::from(o)].get();
                 for entry in bucket.entries {
                     if entry.kind == 0 {
@@ -239,8 +268,17 @@ impl<S: Store> Vm<S> {
                     }
                 }
             }
+            let awake = self.keyed_ways.awake();
+            if awake {
+                if let Some(v) = self.keyed_way_get(r[usize::from(o)].get(), &r[usize::from(k)]) {
+                    return Ok(v);
+                }
+            }
             let v = self.get_elem_noted(op, r, at, o, k)?;
             self.sync_all_ics();
+            if awake {
+                self.keyed_way_note_get(r[usize::from(o)].get(), &r[usize::from(k)]);
+            }
             if let Some(plan) = self.store.ic_plan_keyed_get(r[usize::from(o)].get(), r[usize::from(k)].get()) {
                 if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
                     let mut bucket = cell.get();
@@ -275,19 +313,12 @@ impl<S: Store> Vm<S> {
             }
             self.set_elem_noted(op, r, at, o, k, a, strict)?;
             self.sync_all_ics();
-            if let Some(plan) = self.store.ic_plan_elem(r[usize::from(o)].get()) {
-                if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
-                    let mut bucket = cell.get();
-                    bucket.insert(plan);
-                    cell.set(bucket);
-                    self.note_ic_populated(at);
-                }
-            }
+            self.note_elements(at, fb, r[usize::from(o)].get());
             return Ok(());
         }
         if key_val.kind() == crate::store::Kind::String {
             if let Some(slots) = at.ic.get() {
-                let bucket = slots[usize::from(fb)].get();
+                let bucket = slots.get(usize::from(fb)).map_or_else(PropIcSlot::default, Cell::get);
                 let (obj, val) = (r[usize::from(o)].get(), r[usize::from(a)].get());
                 for entry in bucket.entries {
                     if entry.kind == 0 {
@@ -298,8 +329,19 @@ impl<S: Store> Vm<S> {
                     }
                 }
             }
+            let awake = self.keyed_ways.awake();
+            if awake && self.keyed_way_set(r[usize::from(o)].get(), &r[usize::from(k)], r[usize::from(a)].get()) {
+                return Ok(());
+            }
+            let before = if awake { self.keyed_way_before_set(r[usize::from(o)].get(), &r[usize::from(k)]) } else { None };
+            let epoch_before = self.store.shape_epoch();
             self.set_elem_noted(op, r, at, o, k, a, strict)?;
             self.sync_all_ics();
+            match before.filter(|_| self.store.shape_epoch() == epoch_before) {
+                Some(before) => self.keyed_way_note_set(r[usize::from(o)].get(), before),
+                None if awake => self.keyed_ways.spent_one(),
+                None => {}
+            }
             if let Some(plan) = self.store.ic_plan_keyed_set(r[usize::from(o)].get(), r[usize::from(k)].get()) {
                 if let Some(cell) = at.ensure_ic().get(usize::from(fb)) {
                     let mut bucket = cell.get();
@@ -394,7 +436,6 @@ impl<S: Store> Vm<S> {
 
     #[inline(never)]
     pub(super) fn get_elem_slow(&self, r: &[Cell<S::V>; NEAR], o: u8, k: u8) -> Result<S::V, Halt> {
-        self.get_elem_slow_count.set(self.get_elem_slow_count.get() + 1);
         let (object, key) = (&r[usize::from(o)], &r[usize::from(k)]);
         match self.own_element(object.get(), key.get()) {
             Some(v) => Ok(v),
@@ -404,7 +445,6 @@ impl<S: Store> Vm<S> {
 
     #[inline(never)]
     pub(super) fn set_elem_slow(&self, r: &[Cell<S::V>; NEAR], o: u8, k: u8, a: u8, strict: bool) -> Result<(), Halt> {
-        self.set_elem_slow_count.set(self.set_elem_slow_count.get() + 1);
         let (object, key, value) = (&r[usize::from(o)], &r[usize::from(k)], &r[usize::from(a)]);
         if !self.save_primitive(object.get(), key.get(), value.get()) {
             self.write_element(object, key, value, strict)?;
@@ -415,7 +455,6 @@ impl<S: Store> Vm<S> {
     /// [`Vm::get_elem_slow`] for the interpreter, which notes itself where the element is not simply there.
     #[inline(never)]
     fn get_elem_noted(&self, op: &sg_bytecode::Op, r: &[Cell<S::V>; NEAR], at: &Loaded, o: u8, k: u8) -> Result<S::V, Halt> {
-        self.get_elem_slow_count.set(self.get_elem_slow_count.get() + 1);
         let (object, key) = (&r[usize::from(o)], &r[usize::from(k)]);
         if let Some(v) = self.own_element(object.get(), key.get()) {
             return Ok(v);
@@ -434,7 +473,6 @@ impl<S: Store> Vm<S> {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn set_elem_noted(&self, op: &sg_bytecode::Op, r: &[Cell<S::V>; NEAR], at: &Loaded, o: u8, k: u8, a: u8, strict: bool) -> Result<(), Halt> {
-        self.set_elem_slow_count.set(self.set_elem_slow_count.get() + 1);
         let (object, key, value) = (&r[usize::from(o)], &r[usize::from(k)], &r[usize::from(a)]);
         if !self.save_primitive(object.get(), key.get(), value.get()) {
             let _frame = self.accessor_frame(at, op);
@@ -459,8 +497,7 @@ impl<S: Store> Vm<S> {
         calls: &mut u64,
         bounded: bool,
         remaining: &mut u64,
-        callers: &[Frame<'_>],
-        bridge: Bridge<'_>,
+        under: usize,
     ) -> Option<(sg_jit::JitExit, Option<Halt>)> {
         let hot = at.hotness.get().saturating_add(1);
         at.hotness.set(hot);
@@ -473,7 +510,7 @@ impl<S: Store> Vm<S> {
         }
         self.sync_all_ics();
         let mut jit_rem = if bounded { *remaining } else { u64::MAX };
-        let host = Host { vm: self, callers, bridge, under: self.origin.under(), stopped: Cell::new(None) };
+        let host = Host { vm: self, under: self.origin.under(), stopped: Cell::new(None) };
         let exit = sg_jit::execute(
             compiled,
             &host,
@@ -491,7 +528,7 @@ impl<S: Store> Vm<S> {
             self.loop_limit,
             &mut jit_rem,
             self.store.nursery_range(),
-            (bridge.frames() + callers.len()) as u32,
+            under as u32,
             self.stack_limit(),
             self.store.script_function_tag(self.store.active_realm()),
         );
@@ -513,7 +550,7 @@ impl<S: Store> Vm<S> {
         base: usize,
         argc: usize,
         construct: bool,
-        bridge: Bridge<'_>,
+        bridge: Bridge,
     ) -> Result<S::V, Halt> {
         if !construct
             && !self.counting.get()
@@ -551,8 +588,12 @@ impl<S: Store> Vm<S> {
         base: usize,
         argc: usize,
         end: usize,
-        bridge: Bridge<'_>,
+        bridge: Bridge,
     ) -> Result<S::V, Halt> {
+        // A run of compiled code begun while a stop is being unwound draws on the stop's allowance as any run does.
+        if !self.draw_on_stop() {
+            return Err(Halt::Interrupted);
+        }
         self.jit_windows.set(self.jit_windows.get() + 1);
         let registers = self.store.registers();
         if let Some(t) = this {
@@ -566,12 +607,12 @@ impl<S: Store> Vm<S> {
         let top = prev_top.max(end);
         self.store.set_top(top);
         self.sync_all_ics();
-        let _call_guard = self.origin.enter_calls(base as u32, at.id, argc as u32, matches!(bridge, Bridge::Method(..)));
+        let _call_guard = self.origin.enter_calls(base as u32, at.id, argc as u32, false, bridge == Bridge::Method);
         let mut fuel = FUEL;
         let mut refuels = 0u64;
         let mut calls = 0u64;
         let mut remaining = self.loop_limit;
-        let host = Host { vm: self, callers: &[], bridge, under: self.origin.under(), stopped: Cell::new(None) };
+        let host = Host { vm: self, under: self.origin.under(), stopped: Cell::new(None) };
         let exit = sg_jit::execute(
             compiled,
             &host,
@@ -647,10 +688,10 @@ impl<S: Store> Vm<S> {
         bounded: bool,
         remaining: &mut u64,
         frames: &mut Vec<Frame<'a>>,
-        bridge: Bridge<'_>,
+        bridge: Bridge,
     ) -> Option<JitStep<S::V>> {
         let (exit, stopped) = self.try_enter_jit(
-            at, val_regs, *pc, *base, *top, *constructing, fuel, refuels, calls, bounded, remaining, frames, bridge,
+            at, val_regs, *pc, *base, *top, *constructing, fuel, refuels, calls, bounded, remaining, bridge.frames() + frames.len(),
         )?;
         Some(match exit {
             sg_jit::JitExit::Return(bits) => {

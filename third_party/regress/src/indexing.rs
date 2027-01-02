@@ -57,17 +57,9 @@ where
     /// This is true for ASCII and UTF8, but not for UCS2 or UTF16.
     const CODE_UNITS_ARE_BYTES: bool;
 
-    /// HIWAVE PATCH (regex-one-byte-startpred): raw Latin-1 slice when input is `Ucs2Input<'_, u8>`.
+    /// HIWAVE PATCH (regex-first-unit): the whole input, if it is of two-byte units.
     #[cfg(feature = "utf16")]
-    #[inline(always)]
-    fn one_byte_slice(&self) -> Option<&[u8]> {
-        None
-    }
-
-    /// HIWAVE PATCH (regex-u16-startpred): raw `&[u16]` slice when input is `Ucs2Input<'_, u16>` or `Utf16Input<'_>`.
-    #[cfg(feature = "utf16")]
-    #[inline(always)]
-    fn u16_slice(&self) -> Option<&[u16]> {
+    fn units(&self) -> Option<&[u16]> {
         None
     }
 
@@ -922,8 +914,7 @@ impl<'a> InputIndexer for Utf16Input<'a> {
     type CharProps = matchers::Utf16CharProperties;
     const CODE_UNITS_ARE_BYTES: bool = false;
 
-    #[inline(always)]
-    fn u16_slice(&self) -> Option<&[u16]> {
+    fn units(&self) -> Option<&[u16]> {
         Some(self.input)
     }
 
@@ -1150,30 +1141,20 @@ impl<'a> InputIndexer for Utf16Input<'a> {
 #[cfg(feature = "utf16")]
 /// A unit of a [`Ucs2Input`]: two bytes, or one for a text whose characters are all below U+0100.
 /// HIWAVE PATCH (regex-one-byte)
-pub trait CodeUnit: core::fmt::Debug + Copy + Eq + Into<u32> + Sized {
-    fn as_one_byte_slice(slice: &[Self]) -> Option<&[u8]>;
-    fn as_u16_slice(slice: &[Self]) -> Option<&[u16]>;
+pub trait CodeUnit: core::fmt::Debug + Copy + Eq + Into<u32> {
+    /// HIWAVE PATCH (regex-first-unit)
+    fn two_bytes(units: &[Self]) -> Option<&[u16]>;
 }
 #[cfg(feature = "utf16")]
 impl CodeUnit for u8 {
-    #[inline(always)]
-    fn as_one_byte_slice(slice: &[Self]) -> Option<&[u8]> {
-        Some(slice)
-    }
-    #[inline(always)]
-    fn as_u16_slice(_slice: &[Self]) -> Option<&[u16]> {
+    fn two_bytes(_: &[Self]) -> Option<&[u16]> {
         None
     }
 }
 #[cfg(feature = "utf16")]
 impl CodeUnit for u16 {
-    #[inline(always)]
-    fn as_one_byte_slice(_slice: &[Self]) -> Option<&[u8]> {
-        None
-    }
-    #[inline(always)]
-    fn as_u16_slice(slice: &[Self]) -> Option<&[u16]> {
-        Some(slice)
+    fn two_bytes(units: &[Self]) -> Option<&[u16]> {
+        Some(units)
     }
 }
 
@@ -1205,14 +1186,8 @@ impl<'a, U: CodeUnit> InputIndexer for Ucs2Input<'a, U> {
     type CharProps = matchers::Utf16CharProperties;
     const CODE_UNITS_ARE_BYTES: bool = false;
 
-    #[inline(always)]
-    fn one_byte_slice(&self) -> Option<&[u8]> {
-        U::as_one_byte_slice(self.input)
-    }
-
-    #[inline(always)]
-    fn u16_slice(&self) -> Option<&[u16]> {
-        U::as_u16_slice(self.input)
+    fn units(&self) -> Option<&[u16]> {
+        U::two_bytes(self.input)
     }
 
     #[inline(always)]

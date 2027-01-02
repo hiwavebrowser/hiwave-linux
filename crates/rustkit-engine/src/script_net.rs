@@ -346,34 +346,14 @@ pub(crate) type LiveFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 /// A script request that is out: its id and, in the end, its outcome.
 pub(crate) type LiveRequest = LiveFuture<(u64, NetDelivery)>;
 
-/// Number of `rustkit-net` worker threads for live script requests, subresources, and media (T8).
-fn net_worker_count() -> usize {
-    std::thread::available_parallelism()
-        .map_or(2, |n| n.get().clamp(2, 4))
-}
-
-/// The process's network runtime (T7): `rustkit-net` workers that run live script requests,
-/// subresources, and media range fetches while the page thread is busy. Built on first use and
-/// stored directly in a static `OnceLock` (no extra parked keeper OS thread).
+/// The process's network runtime ([`rustkit_http::network`]) for the page's own work on it: live script
+/// requests, subresources and media range fetches, while the page thread is busy.
 fn net_runtime() -> Option<&'static tokio::runtime::Handle> {
-    static NET: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
     #[cfg(test)]
     if PAGE_POLLED.with(std::cell::Cell::get) {
         return None;
     }
-    NET.get_or_init(|| {
-        let mut builder = tokio::runtime::Builder::new_multi_thread();
-        builder
-            .worker_threads(net_worker_count())
-            .thread_name("rustkit-net");
-        builder
-            .enable_all()
-            .build()
-            .map_err(|e| tracing::warn!(error = %e, "network runtime not built; the page polls its requests"))
-            .ok()
-    })
-    .as_ref()
-    .map(tokio::runtime::Runtime::handle)
+    rustkit_http::network::runtime()
 }
 
 /// A task on the network runtime, aborted when its page side is dropped (a
@@ -1092,7 +1072,7 @@ pub(crate) async fn pump_modules(
                     return answer;
                 }
             }
-            fetch_module(policy, loader, &wanted.url, wanted.integrity.as_deref(), document, deadline, inspector).await
+            fetch_module(policy, loader, wanted, document, deadline, inspector).await
         }))
         .await;
 
@@ -1110,23 +1090,27 @@ pub(crate) async fn pump_modules(
 }
 
 /// One module through the policy's module entry point, as the page gets
-/// it: its source, or why there is none. `integrity` is what the body must match, if anything.
-#[allow(clippy::too_many_arguments)]
+/// it: its source, or why there is none. A `blob:` module is in `wanted` already.
 pub(crate) async fn fetch_module(
     policy: &FetchPolicy,
     loader: &ResourceLoader,
-    url: &str,
-    integrity: Option<&str>,
+    wanted: &rustkit_js::WantedModule,
     document: &Url,
     deadline: tokio::time::Instant,
     inspector: &Arc<Inspector>,
 ) -> Result<rustkit_bindings::FetchedModule, String> {
+    let (url, integrity) = (wanted.url.as_str(), wanted.integrity.as_deref());
     let parsed = Url::parse(url).map_err(|_| "unparseable module url".to_string())?;
     let guard = inspector
         .begin_request(&parsed, "GET", ResourceType::Module, Some("script"))
         .map(|g| g.waits_on(&rustkit_net::policy::SlotWait::new()).deadline(deadline));
     let wait = guard.as_ref().and_then(|g| g.slot()).cloned();
-    let fetch = policy.fetch_module_waited(loader, &parsed, document, wait.as_ref(), integrity);
+    let fetch = async {
+        match &wanted.blob {
+            Some(blob) => policy.blob_module(&parsed, &blob.bytes, &blob.mime, integrity),
+            None => policy.fetch_module_waited(loader, &parsed, document, wait.as_ref(), integrity).await,
+        }
+    };
     let fetched = tokio::time::timeout_at(deadline, fetch).await;
     inspector::answer_module(guard, &fetched);
     match fetched {
@@ -1172,8 +1156,7 @@ pub(crate) fn start_live_modules(
             let (policy, loader, document, inspector) =
                 (policy.clone(), loader.clone(), document.clone(), inspector.clone());
             Box::pin(async move {
-                let integrity = wanted.integrity.as_deref();
-                let outcome = fetch_module(&policy, &loader, &wanted.url, integrity, &document, deadline, &inspector).await;
+                let outcome = fetch_module(&policy, &loader, &wanted, &document, deadline, &inspector).await;
                 (wanted, outcome)
             })
         })

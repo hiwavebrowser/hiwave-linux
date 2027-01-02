@@ -1,14 +1,11 @@
 //! From an object to its compiled program, and from a match to what `exec` returns.
-use super::{
-    flags_of, is_fast_exec, is_ours, last, read_fast_last_index, regexp_fast_path_enabled, set_last,
-    write_fast_last_index, FLAGS, PROGRAM, SOURCE,
-};
+use super::{flags_of, is_ours, last, set_last, FLAGS, PROGRAM, SOURCE};
 use crate::iterator::wrong_receiver;
 use crate::string::cut;
 use crate::string::text::{lend, length, work, Lent};
 use crate::{kept, Out};
 use sg_regexp::{Compiled, Flags, Matcher, Memory, Refused, Stopped, Text};
-use sg_vm::{names, Args, Attrs, Class, Halt, Key, Local, Scope, Store, Word};
+use sg_vm::{names, Args, Attrs, Class, Halt, Key, Local, Scope, Store};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -19,8 +16,6 @@ const _: () = assert!(SOURCE == 0 && FLAGS == 1, "`Scope::regexp` fills these");
 pub(super) struct Program {
     matcher: Compiled,
     pub(super) flags: Flags,
-    /// Number of capturing groups in the pattern.
-    pub(super) groups: u32,
     /// Its named groups in the order they open.
     pub(super) names: Vec<(String, u32)>,
 }
@@ -31,7 +26,7 @@ struct Entry {
     source: Box<[u16]>,
     program: Rc<Program>,
     /// When it was last looked for.
-    used: Cell<u64>,
+    used: u64,
 }
 
 /// The programs compiled last, whatever object they were compiled for, and what a match works in. An object knows its
@@ -41,7 +36,7 @@ pub(super) struct Programs {
     entries: RefCell<Vec<Option<Entry>>>,
     made: Cell<u64>,
     clock: Cell<u64>,
-    pub(super) memory: RefCell<Memory>,
+    memory: RefCell<Memory>,
     pub(super) last: RefCell<Vec<(u16, last::Last)>>,
 }
 
@@ -51,23 +46,22 @@ const MOST_TEXT: usize = 1 << 20;
 
 impl Programs {
     fn tick(&self) -> u64 {
-        let next = self.clock.get() + 1;
-        self.clock.set(next);
-        next
+        self.clock.set(self.clock.get() + 1);
+        self.clock.get()
     }
 
     /// `number` is NaN for an object that has none.
     fn by_number(&self, number: f64) -> Option<Rc<Program>> {
-        let entries = self.entries.borrow();
-        let entry = entries.get(number as usize % MOST)?.as_ref().filter(|entry| entry.number as f64 == number)?;
-        entry.used.set(self.tick());
+        let mut entries = self.entries.borrow_mut();
+        let entry = entries.get_mut(number as usize % MOST)?.as_mut().filter(|entry| entry.number as f64 == number)?;
+        entry.used = self.tick();
         Some(entry.program.clone())
     }
 
     fn by_text(&self, source: &[u16], flags: Flags) -> Option<(u64, Rc<Program>)> {
-        let entries = self.entries.borrow();
-        let entry = entries.iter().flatten().find(|entry| entry.program.flags == flags && *entry.source == *source)?;
-        entry.used.set(self.tick());
+        let mut entries = self.entries.borrow_mut();
+        let entry = entries.iter_mut().flatten().find(|entry| entry.program.flags == flags && *entry.source == *source)?;
+        entry.used = self.tick();
         Some((entry.number, entry.program.clone()))
     }
 
@@ -82,7 +76,7 @@ impl Programs {
                 let free = entries.iter().position(Option::is_none).unwrap_or(entries.len());
                 if free < MOST {
                     let number = self.made.get() * MOST as u64 + free as u64;
-                    let entry = Some(Entry { number, source: source.into(), program, used: Cell::new(used) });
+                    let entry = Some(Entry { number, source: source.into(), program, used });
                     match entries.get_mut(free) {
                         Some(place) => *place = entry,
                         None => entries.push(entry),
@@ -90,7 +84,7 @@ impl Programs {
                     return number;
                 }
             }
-            if let Some(oldest) = entries.iter_mut().filter(|entry| entry.is_some()).min_by_key(|entry| entry.as_ref().map(|entry| entry.used.get())) {
+            if let Some(oldest) = entries.iter_mut().filter(|entry| entry.is_some()).min_by_key(|entry| entry.as_ref().map(|entry| entry.used)) {
                 *oldest = None;
             }
         }
@@ -114,15 +108,11 @@ pub(super) fn check<S: Store>(cx: &Scope<'_, S>, source: Local, flags: Flags) ->
 
 /// The program of `regexp`, compiled if it has none that is still kept.
 pub(super) fn program<S: Store>(cx: &Scope<'_, S>, regexp: Local) -> Result<Rc<Program>, Halt> {
-    let programs = programs(cx)?;
-    let slot_val = cx.store().slot(cx.peek(regexp), PROGRAM);
-    let cached_num = slot_val.as_int32().map(f64::from).or_else(|| slot_val.as_f64());
-    if let Some(num) = cached_num {
-        if let Some(program) = programs.by_number(num) {
-            return Ok(program);
-        }
-    }
     let scope = cx.child();
+    let programs = programs(&scope)?;
+    if let Some(program) = programs.by_number(scope.to_number(scope.slot(regexp, PROGRAM)?)?) {
+        return Ok(program);
+    }
     let (source, flags) = (scope.slot(regexp, SOURCE)?, flags_of(&scope, regexp)?);
     scope.charge(work(length(&scope, source)).saturating_mul(64))?;
     let units = scope.units(source);
@@ -133,98 +123,59 @@ pub(super) fn program<S: Store>(cx: &Scope<'_, S>, regexp: Local) -> Result<Rc<P
             let refused = |_| Halt::Unsupported("this regular expression");
             let checked = sg_regexp::check(&units, flags).map_err(refused)?;
             let matcher = Compiled::compile(&units, flags).map_err(refused)?;
-            let groups = checked.groups;
             let names = checked.names.into_iter().map(|(name, group)| (String::from_utf16_lossy(&name), group)).collect();
-            let program = Rc::new(Program { matcher, flags, groups, names });
+            let program = Rc::new(Program { matcher, flags, names });
             (programs.add(&units, program.clone()), program)
         }
     };
-    let num_local = if number <= i32::MAX as u64 { scope.int(number as i32) } else { scope.number(number as f64) };
-    scope.set_slot(regexp, PROGRAM, num_local);
+    scope.set_slot(regexp, PROGRAM, scope.number(number as f64));
     Ok(program)
 }
 
-/// Records `last_entry` and `text` for legacy `RegExp.$1..$9` / `RegExp.lastMatch` / `RegExp.input`.
-pub(super) fn record_last<S: Store>(cx: &Scope<'_, S>, text: Local, entry: last::Last) -> Result<(), Halt> {
-    let programs = programs(cx)?;
-    let realm = cx.active_realm_id();
-    let mut last = programs.last.borrow_mut();
-    if let Some((_, slot)) = last.iter_mut().find(|(r, _)| *r == realm) {
-        *slot = entry;
-    } else {
-        last.push((realm, entry));
-    }
-    drop(last);
-    cx.keep(kept::REGEXP_SUBJECT, text);
-    cx.keep(kept::REGEXP_INPUT, text);
-    Ok(())
-}
-
-/// Records legacy `RegExp.$1..$9` / `RegExp.lastMatch` from `Programs::memory` after a match.
-pub(super) fn record_last_from_memory<S: Store>(cx: &Scope<'_, S>, text: Local, range: Range<usize>) -> Result<(), Halt> {
-    let entry = {
-        let memory = programs(cx)?.memory.borrow();
-        let caps = memory.captures();
-        if caps.len() == 0 {
-            last::Last::from_whole(range)
-        } else {
-            last::Last::new(range, caps)
-        }
-    };
-    record_last(cx, text, entry)
-}
-
-/// Runs `program` in `text` starting at `start` with explicit `sticky`, leaving captures in `Programs::memory`
-/// without updating legacy `RegExp.$1..$9` state (caller updates once on final match when looping).
-pub(super) fn find_raw<S: Store>(
-    cx: &Scope<'_, S>,
-    program: &Program,
-    text: Local,
-    start: usize,
-    sticky: bool,
-) -> Result<Option<Range<usize>>, Halt> {
-    let programs = programs(cx)?;
-    let mut memory = programs.memory.borrow_mut();
+/// The first match in `text` from unit `start` on, or with `sticky` the one there. [`captures`] gives its groups until the
+/// next one, and it is not remembered.
+pub(super) fn find<S: Store>(cx: &Scope<'_, S>, program: &Program, text: Local, start: usize, sticky: bool) -> Result<Option<Range<usize>>, Halt> {
+    let mut memory = programs(cx)?.memory.borrow_mut();
     let found = lend(cx, text, |text| {
         let text = match text {
             Lent::One(units) => Text::OneByte(units),
             Lent::Two(units) if program.flags.reads_code_points() => Text::CodePoints(units),
             Lent::Two(units) => Text::Units(units),
         };
-        program.matcher.find_with_sticky(text, start, sticky, &mut memory, &|| cx.stopped())
+        program.matcher.find_as(text, start, sticky, &mut memory, &|| cx.stopped())
     });
     drop(memory);
-    match found {
-        Ok(range) => Ok(range),
-        Err(Stopped::Interrupted) => Err(Halt::Interrupted),
+    found.map_err(|stopped| match stopped {
+        Stopped::Interrupted => Halt::Interrupted,
         // As in Chrome, whose limit is another one.
-        Err(Stopped::OutOfMemory) => Err(cx.range_error("Maximum call stack size exceeded")),
-    }
+        Stopped::OutOfMemory => cx.range_error("Maximum call stack size exceeded"),
+    })
 }
 
-/// The first match in `text` from unit `start` on. Its groups are in `Programs::memory` until the next match.
-fn find<S: Store>(cx: &Scope<'_, S>, program: &Program, text: Local, start: usize) -> Result<Option<Range<usize>>, Halt> {
-    let found = find_raw(cx, program, text, start, program.flags.sticky())?;
-    if let Some(range) = found {
-        record_last_from_memory(cx, text, range.clone())?;
-        Ok(Some(range))
-    } else {
-        Ok(None)
+/// Puts the groups of the match found last into `groups`.
+pub(super) fn captures<S: Store>(cx: &Scope<'_, S>, groups: &mut Vec<Option<Range<usize>>>) -> Result<(), Halt> {
+    groups.clear();
+    groups.extend(programs(cx)?.memory.borrow().captures());
+    Ok(())
+}
+
+/// Keeps a match in `text` for `RegExp.$1` and its like.
+pub(super) fn record<S: Store>(cx: &Scope<'_, S>, text: Local, entry: last::Last) -> Result<(), Halt> {
+    let realm = cx.active_realm_id();
+    let mut last = programs(cx)?.last.borrow_mut();
+    match last.iter_mut().find(|(r, _)| *r == realm) {
+        Some((_, slot)) => *slot = entry,
+        None => last.push((realm, entry)),
     }
+    cx.keep(kept::REGEXP_SUBJECT, text);
+    cx.keep(kept::REGEXP_INPUT, text);
+    Ok(())
 }
 
 /// `RegExpBuiltinExec` as far as the match: `regexp` is one, `text` a string.
-fn matched<S: Store>(cx: &Scope<'_, S>, regexp: Local, text: Local) -> Result<Option<(Range<usize>, Rc<Program>)>, Halt> {
-    let fast = regexp_fast_path_enabled();
-    // Fast path when `lastIndex` is a plain numeric data property; falls back to full `Get` + `ToLength` otherwise.
-    let from = if fast {
-        if let Some((len, _, _)) = read_fast_last_index(cx, regexp) {
-            len
-        } else {
-            let scope = cx.child();
-            scope.to_length(scope.get(regexp, names::LAST_INDEX)?)?
-        }
-    } else {
+pub(super) fn matched<S: Store>(cx: &Scope<'_, S>, regexp: Local, text: Local) -> Result<Option<(Range<usize>, Rc<Program>)>, Halt> {
+    // This may run code of the program, which may make it another regular expression.
+    let from = {
         let scope = cx.child();
         scope.to_length(scope.get(regexp, names::LAST_INDEX)?)?
     };
@@ -232,14 +183,16 @@ fn matched<S: Store>(cx: &Scope<'_, S>, regexp: Local, text: Local) -> Result<Op
     let moves = program.flags.global() || program.flags.sticky();
     let from = if moves { usize::try_from(from).unwrap_or(usize::MAX) } else { 0 };
     let units = length(cx, text);
-    let found = if from > units { None } else { find(cx, &program, text, from)? };
+    let found = if from > units { None } else { find(cx, &program, text, from, program.flags.sticky())? };
     let Some(range) = found else {
-        if moves && (!fast || !write_fast_last_index(cx, regexp, 0)) {
+        if moves {
             set_last(cx, regexp, 0)?;
         }
         return Ok(None);
     };
-    if moves && (!fast || !write_fast_last_index(cx, regexp, range.end as u64)) {
+    let entry = last::Last::new(range.clone(), programs(cx)?.memory.borrow().captures());
+    record(cx, text, entry)?;
+    if moves {
         set_last(cx, regexp, range.end as u64)?;
     }
     cx.charge(work(range.end.saturating_sub(from)))?;
@@ -258,19 +211,21 @@ pub(super) fn exec<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s
     }
 }
 
-/// `RegExpExec(regexp, text)`: calls a custom `exec` if callable, otherwise [`matched`] and [`result`].
-pub(super) fn regexp_exec<'s, S: Store>(cx: &'s Scope<'_, S>, regexp: Local, text: Local) -> Result<Option<Local<'s>>, Halt> {
-    if is_fast_exec(cx, regexp) {
-        return match matched(cx, regexp, text)? {
-            Some((range, program)) => Ok(Some(result(cx, &program, text, range)?)),
-            None => Ok(None),
-        };
-    }
+/// What `RegExpExec` found.
+pub(super) enum Executed<'s> {
+    /// By an `exec` of the program's: what it returned.
+    Object(Local<'s>),
+    /// By the realm's own, whose groups are in `Programs::memory` until the next match.
+    Match(Range<usize>, Rc<Program>),
+}
+
+/// `RegExpExec(regexp, text)`: calls a custom `exec` if callable, otherwise [`matched`].
+pub(super) fn executed<'s, S: Store>(cx: &'s Scope<'_, S>, regexp: Local, text: Local) -> Result<Option<Executed<'s>>, Halt> {
     let exec = cx.get(regexp, names::EXEC)?;
     if cx.is_callable(exec) && !cx.same(exec, cx.at(kept::REGEXP_EXEC)) {
         let result = cx.call(exec, regexp, &[text])?;
         if cx.is_object(result) {
-            return Ok(Some(result));
+            return Ok(Some(Executed::Object(result)));
         }
         if cx.same(result, cx.null()) {
             return Ok(None);
@@ -280,10 +235,16 @@ pub(super) fn regexp_exec<'s, S: Store>(cx: &'s Scope<'_, S>, regexp: Local, tex
     if !is_ours(cx, regexp) {
         return Err(wrong_receiver(cx, regexp, "RegExp.prototype.exec"));
     }
-    match matched(cx, regexp, text)? {
-        Some((range, program)) => Ok(Some(result(cx, &program, text, range)?)),
-        None => Ok(None),
-    }
+    Ok(matched(cx, regexp, text)?.map(|(range, program)| Executed::Match(range, program)))
+}
+
+/// [`executed`], with the object that `exec` returns for a match.
+pub(super) fn regexp_exec<'s, S: Store>(cx: &'s Scope<'_, S>, regexp: Local, text: Local) -> Result<Option<Local<'s>>, Halt> {
+    Ok(match executed(cx, regexp, text)? {
+        Some(Executed::Object(object)) => Some(object),
+        Some(Executed::Match(range, program)) => Some(result(cx, &program, text, range)?),
+        None => None,
+    })
 }
 
 pub(super) fn test<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s> {
@@ -292,27 +253,13 @@ pub(super) fn test<'s, S: Store>(cx: &'s Scope<'_, S>, args: Args<'s>) -> Out<'s
         return Err(wrong_receiver(cx, this, "RegExp.prototype.test"));
     }
     let text = cx.to_string(args.get(0))?;
-    if is_fast_exec(cx, this) {
-        return Ok(cx.boolean(matched(cx, this, text)?.is_some()));
-    }
-    let exec = cx.get(this, names::EXEC)?;
-    if cx.is_callable(exec) && !cx.same(exec, cx.at(kept::REGEXP_EXEC)) {
-        let result = cx.call(exec, this, &[text])?;
-        if !cx.is_object(result) && !cx.same(result, cx.null()) {
-            return Err(cx.type_error("RegExp exec method returned something other than an Object or null"));
-        }
-        return Ok(cx.boolean(cx.is_object(result)));
-    }
-    if !is_ours(cx, this) {
-        return Err(wrong_receiver(cx, this, "RegExp.prototype.exec"));
-    }
-    Ok(cx.boolean(matched(cx, this, text)?.is_some()))
+    Ok(cx.boolean(executed(cx, this, text)?.is_some()))
 }
 
 // ---- what `exec` returns ----
 
 /// The array for the match just found. None of the program's code runs, so the groups stay where they are.
-pub(super) fn result<'s, S: Store>(cx: &'s Scope<'_, S>, program: &Program, text: Local, range: Range<usize>) -> Out<'s> {
+fn result<'s, S: Store>(cx: &'s Scope<'_, S>, program: &Program, text: Local, range: Range<usize>) -> Out<'s> {
     let memory = programs(cx)?.memory.borrow();
     let groups = || std::iter::once(Some(range.clone())).chain(memory.captures());
     let part = |each: &Scope<'_, S>, to: Local, key: Key, range: Range<usize>| each.define(to, key, cut(each, text, range.start, range.end)?, Attrs::DATA);

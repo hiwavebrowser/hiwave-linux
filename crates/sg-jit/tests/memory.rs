@@ -19,12 +19,12 @@ impl JitHost for Host {
     fn jit_set_prop_slow(&self, _: JitFrame<'_>, _: u8, _: u16, _: u8, _: u16, _: bool) -> u32 { EXIT_STOPPED }
     fn jit_get_elem_slow(&self, _: JitFrame<'_>, _: u8, _: u8, _: u8, _: u16) -> u32 { EXIT_STOPPED }
     fn jit_set_elem_slow(&self, _: JitFrame<'_>, _: u8, _: u8, _: u8, _: u16, _: bool) -> u32 { EXIT_STOPPED }
-    fn jit_get_typed_elem(&self, _: u64, _: u32) -> u64 { 0xFFF5_0000_0000_0000 }
-    fn jit_set_typed_elem(&self, _: u64, _: u32, _: u64) -> u32 { 1 }
     fn jit_load_global(&self, _: JitFrame<'_>, _: u8, _: u16, _: bool) -> u32 { EXIT_STOPPED }
     fn jit_store_global(&self, _: JitFrame<'_>, _: u16, _: u8, _: bool) -> u32 { EXIT_STOPPED }
     fn jit_load_env(&self, _: u32, _: u8, _: u8, _: u8, _: u16) {}
     fn jit_store_env(&self, _: u32, _: u8, _: u8, _: u16, _: u8) {}
+    fn jit_get_typed_elem(&self, _: u32, _: u8, _: u8, _: u8) -> bool { false }
+    fn jit_set_typed_elem(&self, _: u32, _: u8, _: u8, _: u8) -> bool { false }
     fn jit_call_op(&self, _: JitFrame<'_>, _: u8, _: u8, _: u8, _: u16, _: u8) -> u32 { EXIT_STOPPED }
     fn jit_call_getter(&self, _: JitFrame<'_>, _: u8, _: u8, _: u64) -> u32 { EXIT_STOPPED }
     fn jit_call_setter(&self, _: JitFrame<'_>, _: u8, _: u8, _: u64) -> u32 { EXIT_STOPPED }

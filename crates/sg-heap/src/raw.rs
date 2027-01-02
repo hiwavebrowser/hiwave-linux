@@ -24,16 +24,6 @@ impl Loans {
     pub(crate) fn assert_no_writer(&self) {
         assert_ne!(self.0.get(), TO_A_WRITER, "bytes are lent to a writer (Heap::lend_bytes_mut)");
     }
-
-    #[inline(always)]
-    pub(crate) fn is_lent(&self) -> bool {
-        self.0.get() != 0
-    }
-
-    #[inline(always)]
-    pub(crate) fn has_writer(&self) -> bool {
-        self.0.get() == TO_A_WRITER
-    }
 }
 
 /// One lending, until it is dropped: also when the borrower panics.
