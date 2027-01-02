@@ -7368,7 +7368,7 @@ mod computed_style_field_guards {
             content_none, content_counters, webkit_box_reverse, webkit_box_align, webkit_box_pack,
             webkit_box_flex, webkit_box_ordinal, webkit_box_authored, min_width_min_content,
             min_width_max_content, min_height_min_content, min_height_max_content,
-            align_items_stretch, explicit_inherits,
+            align_items_stretch, explicit_inherits, pseudo_has_own_color,
         } = ComputedStyle::new();
 
         // THE PARTITION IS CHECKED, NOT MERELY DOCUMENTED - and every
@@ -7543,12 +7543,13 @@ mod computed_style_field_guards {
             counter_reset, counter_increment, counter_set, list_hints, quotes, content_none,
             content_counters, webkit_box_reverse, webkit_box_align, webkit_box_pack, webkit_box_flex,
             webkit_box_ordinal, webkit_box_authored, min_width_min_content, min_width_max_content,
-            min_height_min_content, min_height_max_content, align_items_stretch, explicit_inherits,
+            min_height_min_content, min_height_max_content, align_items_stretch, explicit_inherits, pseudo_has_own_color,
         } = ComputedStyle::new();
 
         // S22 sync additions (upstream fields): their initial values as upstream's `new()` sets them.
         assert_eq!(font_size_keyword, 4, "the font-size keyword step starts at medium");
         assert!(!font_size_absolute, "font-size absoluteness starts false");
+        assert!(!pseudo_has_own_color, "only a pseudo-element's own rules set this");
         assert_eq!(font_smoothing, FontSmoothing::Auto, "-webkit-font-smoothing initial is auto");
         assert!(!text_rendering_geometric_precision, "text-rendering initial is auto");
         assert_eq!(size_declared, [false; 2], "no size declared initially");
