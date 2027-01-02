@@ -119,11 +119,12 @@ pub(crate) const EXIT_PANIC: u32 = 4;
 /// does it again.
 pub const EXIT_STOPPED: u32 = 5;
 
-/// Whether this target has a compiler to machine code.
+/// Whether this target has a compiler to machine code. Linux on ARM64 is not one until a machine of that kind runs the
+/// suites: the ARM64 compiler is built there, and nothing has run what it makes.
 pub const fn is_platform_supported() -> bool {
     cfg!(any(
         all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+        all(target_os = "linux", target_arch = "x86_64")
     ))
 }
 
@@ -565,8 +566,9 @@ pub fn execute<H: JitHost>(
 
     // Entry signature: extern "C" fn(ctx: *mut JitCtx, entry_off_bytes: u64) -> u32
     // SAFETY: `compiled.code` was emitted by `compile::compile_function` into `JitArena` memory that it keeps mapped,
-    // following AAPCS64, with prologue saving x19-x28/fp/lr and dispatching to `entry + entry_off_bytes`
-    // (which is a verified instruction boundary within the same function).
+    // following the C calling convention of the target: AAPCS64 on ARM64, where the prologue saves x19-x28/fp/lr, and
+    // System V on x86-64, where it saves RBX, RBP and R12-R15 and keeps the stack aligned to 16 bytes at every call.
+    // Either prologue dispatches to `entry + entry_off_bytes` (a verified instruction boundary within the same function).
     let status = unsafe {
         let f: extern "C" fn(*mut JitCtx, u64) -> u32 = std::mem::transmute(compiled.code.start());
         f(&mut ctx, u64::from(byte_off))

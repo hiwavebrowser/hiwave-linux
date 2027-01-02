@@ -166,7 +166,8 @@ impl Asm {
     /// Emits ModRM + SIB + displacement for `[base + index * (1 << scale_pow2) + disp]`.
     /// `index` must NOT be `RSP` (reg 4); `R12` (reg 12) IS valid.
     fn modrm_sib(&mut self, reg_code: u8, base: Reg, index: Reg, scale_pow2: u8, disp: i32) {
-        debug_assert!(index.0 != RSP.0, "RSP cannot be used as SIB index");
+        // In every build: with RSP here the bytes would say "no index", and the code would read another address.
+        assert!(index.0 != RSP.0, "RSP cannot be used as SIB index");
         let b = base.0 & 7;
         let x = index.0 & 7;
         let r = reg_code & 7;
@@ -297,6 +298,9 @@ impl Asm {
     }
 
     /// `mov dst32, imm32` (zero-extends to 64 bits).
+    ///
+    /// Zero is loaded with `xor`, which changes the flags where `mov` would not: never between a compare and the jump or
+    /// `setcc` that reads it. No caller does so today.
     pub fn mov_imm32(&mut self, dst: Reg, imm: u32) {
         if imm == 0 {
             self.xor32(dst, dst);

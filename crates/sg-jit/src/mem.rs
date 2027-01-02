@@ -430,7 +430,8 @@ mod platform {
             Ok(Backing::SingleMprotect { base: ptr.cast::<u8>() })
         }
 
-        fn alloc(min_bytes: usize, room: usize) -> Result<Self, MemError> {
+        /// `one_mapping`: as if the file mapped twice could not be had.
+        fn alloc(min_bytes: usize, room: usize, one_mapping: bool) -> Result<Self, MemError> {
             let page = page_size();
             let len = min_bytes.max(CHUNK_SIZE).checked_next_multiple_of(page).filter(|len| *len <= room);
             let len = len.ok_or(MemError::OutOfMemory)?;
@@ -439,7 +440,8 @@ mod platform {
                     all.checked_add(len).filter(|all| *all <= MAX_MAPPED_BYTES)
                 })
                 .map_err(|_| MemError::OutOfMemory)?;
-            let backing = match Self::alloc_dual_memfd(len) {
+            let dual = if one_mapping { None } else { Self::alloc_dual_memfd(len) };
+            let backing = match dual {
                 Some(b) => b,
                 None => match Self::alloc_mprotect(len) {
                     Ok(b) => b,
@@ -486,6 +488,8 @@ mod platform {
         total_bytes: usize,
         limit: usize,
         refused: usize,
+        /// Every chunk is the one mapping that `mprotect` opens for a write. Only a test sets it.
+        one_mapping: bool,
     }
 
     impl Default for JitArena {
@@ -501,7 +505,13 @@ mod platform {
 
         /// An arena that maps `limit` bytes at most.
         pub fn with_limit(limit: usize) -> Self {
-            Self { chunks: Vec::new(), used: 0, total_bytes: 0, limit, refused: 0 }
+            Self { chunks: Vec::new(), used: 0, total_bytes: 0, limit, refused: 0, one_mapping: false }
+        }
+
+        /// An arena on the second way to map its memory, which is otherwise taken only where `memfd_create` fails.
+        #[cfg(test)]
+        pub(crate) fn with_one_mapping() -> Self {
+            Self { one_mapping: true, ..Self::default() }
         }
 
         /// Total bytes of machine code emitted into this arena.
@@ -526,7 +536,7 @@ mod platform {
                 Some(place) => place,
                 None => {
                     let mapped: usize = self.chunks.iter().map(|chunk| chunk.len).sum();
-                    let chunk = Chunk::alloc(bytes, self.limit.saturating_sub(mapped));
+                    let chunk = Chunk::alloc(bytes, self.limit.saturating_sub(mapped), self.one_mapping);
                     self.chunks.push(Rc::new(chunk.inspect_err(|_| self.refused += 1)?));
                     (0, bytes)
                 }
@@ -546,7 +556,14 @@ mod platform {
                     }
                 }
                 Backing::SingleMprotect { base } => {
-                    let _guard = MprotectGuard::enter(base, chunk.len)?;
+                    let _guard = match MprotectGuard::enter(base, chunk.len) {
+                        Ok(guard) => guard,
+                        Err(e) => {
+                            // A function that got no memory, like the others.
+                            self.refused += 1;
+                            return Err(e);
+                        }
+                    };
                     // SAFETY: `_guard` holds the chunk as `PROT_READ | PROT_WRITE` and restores
                     // `PROT_READ | PROT_EXEC` on drop.
                     let rx = unsafe {
@@ -685,6 +702,36 @@ mod linux_wx_tests {
         // SAFETY: `code` is a valid C-ABI function returning 42.
         let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(entry) };
         assert_eq!(f(), 42);
+    }
+
+    /// The second way to map the arena, which the first never leaves a turn on a machine with `memfd_create`: two
+    /// functions in one chunk, each written while the chunk is not executable, both run afterwards.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn the_one_mapping_arena_runs_what_it_is_given_and_is_never_writable_at_rest() {
+        let mut arena = JitArena::with_one_mapping();
+        let first = arena.emit_bytes(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]).expect("mov eax, 42; ret");
+        let second = arena.emit_bytes(&[0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3]).expect("mov eax, 7; ret");
+        assert_eq!(arena.refused(), 0);
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        for entry in [first.start() as usize, second.start() as usize] {
+            let perms: Vec<&str> = maps
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let (lo, hi) = parts.next()?.split_once('-')?;
+                    let perms = parts.next()?;
+                    let inside = usize::from_str_radix(lo, 16).ok()? <= entry && entry < usize::from_str_radix(hi, 16).ok()?;
+                    inside.then_some(perms)
+                })
+                .collect();
+            assert_eq!(perms, ["r-xp"], "one private mapping, executable and not writable");
+        }
+        // SAFETY: each is a whole C function of no arguments that returns a `u32`, in memory the handles keep mapped.
+        let run = |code: &Code| unsafe { std::mem::transmute::<*const u8, extern "C" fn() -> u32>(code.start())() };
+        assert_eq!((run(&first), run(&second)), (42, 7));
+        drop(arena);
+        assert_eq!(run(&first), 42, "the code outlives its arena");
     }
 
     #[test]
