@@ -86,6 +86,10 @@ mod webview_rustkit;
 mod downloads;
 #[cfg(all(target_os = "linux", feature = "rustkit"))]
 mod page_dialog;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+mod context_menu_tests;
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+mod page_ids_tests;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
 mod rustkit_content;
 #[cfg(all(target_os = "linux", feature = "rustkit", not(feature = "native-linux")))]
@@ -908,6 +912,18 @@ pub(crate) fn tab_storage_closed(tab: u64) {
     rustkit_engine::close_storage_tab(tab);
     #[cfg(not(target_os = "macos"))]
     let _ = tab;
+}
+
+/// A document of the app's own, as the tests load one into a RustKit view.
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+fn load_app_document(view: &webview_rustkit::RustKitView, document: &str) -> hiwave_core::HiWaveResult<()> {
+    view.set_app_owned();
+    view.load_html_internal(document)
+}
+
+#[cfg(all(test, target_os = "linux", feature = "rustkit"))]
+fn html_with_bridge(html: &str, tail: &str) -> String {
+    rustkit_chrome::html_with_bridge(html, JS_BRIDGE, tail)
 }
 
 #[cfg(not(feature = "native-linux"))]
@@ -5838,6 +5854,158 @@ mod script_string_tests {
             ("InspectorConsoleMessage", "inspector_payload::console_entry("),
         ] {
             assert!(arm(name).contains(reader), "{name} must go through {reader}");
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "native-linux")))]
+mod settings_save_tests {
+    use super::*;
+
+    /// The keys `collectSettingsFromUI()` in settings.html puts in the
+    /// `save_settings` payload, read from the page the app ships.
+    fn page_save_keys() -> Vec<String> {
+        let start = SETTINGS_HTML
+            .find("function collectSettingsFromUI()")
+            .expect("settings.html has collectSettingsFromUI");
+        let body = &SETTINGS_HTML[start..];
+        let open = body.find("return {").expect("collectSettingsFromUI returns an object literal") + "return {".len();
+        let close = open + body[open..].find("};").expect("the object literal ends");
+        body[open..close]
+            .lines()
+            .filter_map(|line| {
+                let key = line.trim().split(':').next()?.trim();
+                (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| key.to_string())
+            })
+            .collect()
+    }
+
+    fn state_in(dir: &std::path::Path) -> AppState {
+        let config = crate::state::AppConfig {
+            data_dir: dir.to_path_buf(),
+            download_dir: dir.join("downloads"),
+            ..Default::default()
+        };
+        AppState::new(config).expect("app state in a temp dir")
+    }
+
+    /// CH2.B11: 'Save Settings' with the payload the page sends writes
+    /// settings.json (it was rejected for missing focus_* fields while the
+    /// page said 'Settings saved!').
+    #[test]
+    fn the_settings_pages_save_payload_is_written() {
+        let keys = page_save_keys();
+        assert!(keys.contains(&"sidebar_default_open".to_string()), "page keys {keys:?}");
+        // The page's payload: its keys, each with a value of the field's type,
+        // and the toggle the person flipped.
+        let defaults = serde_json::to_value(crate::state::UserSettings::default()).unwrap();
+        let mut payload = serde_json::Map::new();
+        for key in &keys {
+            if let Some(value) = defaults.get(key) {
+                payload.insert(key.clone(), value.clone());
+            }
+        }
+        payload.insert("sidebar_default_open".into(), serde_json::Value::Bool(false));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_in(dir.path());
+        let _ = std::fs::remove_file(state.settings_path());
+        let reply = save_settings_reply(&mut state, serde_json::Value::Object(payload));
+        assert_eq!(reply["type"], "settings_saved");
+        assert!(reply.get("error").is_none(), "the save was rejected: {reply}");
+        assert_eq!(reply["ok"], true);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(state.settings_path()).expect("settings.json written")).unwrap();
+        assert_eq!(written["sidebar_default_open"], false);
+    }
+
+    /// A save the app cannot apply is answered with ok:false and the reason,
+    /// so the page does not say 'Settings saved!'; nothing is written.
+    #[test]
+    fn a_rejected_save_replies_not_ok_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_in(dir.path());
+        let _ = std::fs::remove_file(state.settings_path());
+        let reply = save_settings_reply(&mut state, serde_json::json!({ "theme": "dark" }));
+        assert_eq!(reply["type"], "settings_saved");
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains("missing field")), "{reply}");
+        assert!(!state.settings_path().exists());
+    }
+
+    /// Every field the app's settings need is in the page's payload, so a
+    /// field added to one side and not the other fails here.
+    #[test]
+    fn the_page_sends_every_settings_field() {
+        let keys = page_save_keys();
+        let defaults = serde_json::to_value(crate::state::UserSettings::default()).unwrap();
+        let fields: Vec<&String> = defaults.as_object().unwrap().keys().collect();
+        let missing: Vec<&&String> = fields.iter().filter(|f| !keys.contains(f)).collect();
+        let unknown: Vec<&String> = keys.iter().filter(|k| !fields.contains(k)).collect();
+        assert!(missing.is_empty() && unknown.is_empty(), "page omits {missing:?}, sends unknown {unknown:?}");
+    }
+}
+
+#[cfg(all(test, not(feature = "native-linux")))]
+mod page_command_tests {
+    use super::*;
+
+    fn state_at(url: &str) -> (tempfile::TempDir, Arc<Mutex<AppState>>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = crate::state::AppConfig {
+            data_dir: dir.path().to_path_buf(),
+            download_dir: dir.path().join("downloads"),
+            ..Default::default()
+        };
+        let state = Arc::new(Mutex::new(AppState::new(config).expect("app state")));
+        let _ = ipc::commands::handle_message(&state, IpcMessage::CreateTab { url: Some(url.into()) });
+        (dir, state)
+    }
+
+    /// Excepting the shown page's site reloads it, and from then on nothing on it is blocked by the WebKit view's
+    /// handlers; another site's exception leaves the page alone.
+    #[test]
+    fn an_exception_for_the_shown_site_reloads_it_and_lets_it_through() {
+        let (_dir, state) = state_at("https://www.shown.test/a");
+        let tracker = url::Url::parse("https://tracker.test/t.js").unwrap();
+        let set = |site: &str, allowed| {
+            let response = ipc::commands::handle_message(&state, IpcMessage::SetShieldSiteException { site: site.into(), allowed });
+            shield_exception_events(&state, &response).iter().any(|event| matches!(event, UserEvent::Reload))
+        };
+        let excepted = || shield_excepted(&state.lock().unwrap(), &tracker);
+        assert!(!excepted());
+        assert!(!set("other.test", true), "another site's page is not reloaded");
+        assert!(!excepted());
+        assert!(set("shown.test", true));
+        assert!(excepted());
+        assert!(set("shown.test", false));
+        assert!(!excepted());
+    }
+
+    /// The copy of a tab is the active tab, and its page is what the view loads.
+    #[test]
+    fn the_copy_of_a_tab_loads_its_page() {
+        let (_dir, state) = state_at("https://copied.test/a");
+        let (id, tabs) = {
+            let s = state.lock().unwrap();
+            (s.shell.get_active_tab().expect("a tab").id, s.shell.list_tabs(None).len())
+        };
+        let response = ipc::commands::handle_message(&state, IpcMessage::DuplicateTab { id: id.0.to_string() });
+        assert!(matches!(response, ipc::IpcResponse::Success { .. }), "{response:?}");
+        assert_eq!(state.lock().unwrap().shell.list_tabs(None).len(), tabs + 1);
+        assert_ne!(state.lock().unwrap().shell.get_active_tab().map(|tab| tab.id), Some(id));
+        let event = active_tab_event(&state);
+        assert!(matches!(&event, Some(UserEvent::Navigate(url, NavInitiator::Shown)) if url == "https://copied.test/a"), "{event:?}");
+    }
+
+    /// Every command the app's own pages send has an arm of its own here or is answered by the shared dispatcher alone.
+    /// The ones below need the shell to act as well: each was once sent and dropped.
+    #[test]
+    fn what_the_pages_ask_of_the_shell_has_an_arm() {
+        let main = include_str!("main.rs");
+        let arms = &main[..main.find("mod page_command_tests").unwrap()];
+        for command in ["DuplicateTab { .. } =>", "SetShieldSiteException { .. } =>", "SetShieldSiteException { site, allowed } =>", "GetShieldExceptions =>", "DeleteCrashReports =>"] {
+            assert!(arms.contains(&format!("IpcMessage::{command}")), "{command}");
         }
     }
 }
